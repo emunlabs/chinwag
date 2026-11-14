@@ -22,7 +22,16 @@ path = "src/main.rs"
 [features]
 # `server` is the default so `cargo build --workspace` stays native-only and light.
 default = ["server"]
-server = ["dioxus/server", "dep:reqwest", "dep:axum"]
+server = [
+  "dioxus/server",
+  "dep:reqwest",
+  "dep:axum",
+  "dep:getrandom",
+  "dep:libc",
+  "dep:rusqlite",
+  "dep:subtle",
+  "dep:zeroize",
+]
 web = ["dioxus/web"]
 desktop = ["dioxus/desktop"]
 
@@ -34,10 +43,20 @@ serde_json = "=1.0.154"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 reqwest = { version = "=0.12.28", default-features = false, features = ["json", "rustls-tls"], optional = true }
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"], optional = true }
+getrandom = { version = "=0.3.4", optional = true }
+# `bundled` compiles the SQLite amalgamation so the credit ledger never depends on a system library.
+rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled"], optional = true }
+subtle = { version = "=2.6.1", optional = true }
+zeroize = { version = "=1.9.1", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+# Constants only (`O_NOFOLLOW`, `O_NONBLOCK`, `ELOOP`); the crate forbids unsafe code.
+libc = { version = "=0.2.191", optional = true }
 
 [dev-dependencies]
 dioxus-ssr = "=0.7.10"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 axum = "=0.8.9"
+tempfile = "=3.27.0"
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "time", "sync"] }
