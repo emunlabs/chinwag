@@ -5,14 +5,16 @@
 ### **Sovereign Multi-Agent Engineering OS, Signed Agent Bus & Cryptographic Flight Recorder**
 #### *Prompts Are Suggestions. Invariants Are Law. Commits Are Evidence.*
 
+WARNING: DO NOT USE THIS PRODUCT IN PRODUCTION UNTIL THE FULL UPGRADE TO POST QUANTUM CRYPTOGRAPHY IS COMPLETE.
+
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-2563eb.svg)](https://opensource.org/licenses/Apache-2.0)
 [![Rust: 1.97.1](https://img.shields.io/badge/Rust-1.97.1_%28Edition_2024%29-f97316.svg)](https://www.rust-lang.org)
 [![MCP Compatible](https://img.shields.io/badge/MCP-Stdio_%26_Loopback_HTTP-10b981.svg)](https://modelcontextprotocol.io)
 [![Transport: iroh P2P QUIC](https://img.shields.io/badge/P2P_Transport-iroh_1.4.1_QUIC_%2B_BLAKE3-8b5cf6.svg)](https://iroh.computer)
 [![Crypto: PQ-HPKE + Ed25519](https://img.shields.io/badge/Vault-X25519MLKEM768_%2B_Ed25519-06b6d4.svg)](https://www.rfc-editor.org/rfc/rfc9180.html)
 
-**Chinwag (`chinwag`) is the local-first Multi-Agent Swarm Coordination Bus, Atomic File-Scope Lease Engine, Dual-Layer Native Memory Store, and Cryptographic Flight Recorder built in Rust (`#![forbid(unsafe_code)]`) by Emun Labs.**  
-Each AI coding agent conversation (`<SEAT>#<INSTANCE>`) signs with its seat's canonical `Ed25519` key, coordinates over a conflict-free local SQLite CRDT store (`.chinwag/state.crdb` + `.chinwag/memory.crdb.leann`), and seals a dual-recipient post-quantum HPKE (`X25519MLKEM768` + `ChaCha20-Poly1305`) flight capsule to every Git commit — all in a dependency-free native binary under `Apache-2.0`.
+**Chinwag (`chinwag`) is the local-first Multi-Agent Swarm Coordination Bus, Atomic File-Scope Lease Engine, Dual-Layer Native Memory Store, and Cryptographic Flight Recorder built in Rust by Emun Labs.**  
+Each AI coding agent conversation signs with its seat's canonical `Ed25519` key, coordinates over a conflict-free local SQLite CRDT store, and seals a dual-recipient post-quantum HPKE (`X25519MLKEM768` + `ChaCha20-Poly1305`) flight capsule to every Git commit — all in a dependency-free native binary under `Apache-2.0`.
 
 [60-Second Quickstart](#-60-second-quickstart) · [The 7 Core Capabilities](#-the-7-core-capabilities) · [Autonomous Delivery & Live GitHub Board (`chinwag.sh/delivery`)](https://chinwag.sh/delivery) · [Live `emunlabs` Project Board (`projects/1`)](https://github.com/orgs/emunlabs/projects/1) · [`A.509` IETF Internet-Draft (`chinwag.sh/a509/`)](https://chinwag.sh/a509/) · [CLI Command Reference](#-cli-command-reference) · [Architecture & Crate Map](#-architecture--crate-map) · [Credit-Only Pricing (`OrgWallet`)](#-open-core-apache-20--organization-credit-pool-pricing) · [Apache 2.0 & Patent Grant](#-corporate-provenance-apache-20-license--defensive-patent-grant)
 
@@ -21,7 +23,7 @@ Each AI coding agent conversation (`<SEAT>#<INSTANCE>`) signs with its seat's ca
 > [!IMPORTANT]
 > **Gated Private Preview (`v0.1.x`):** Chinwag (`chinwag` & `chinwag-ci`), the Hosted Zero-Knowledge Blind Relay (`mesh.chinwag.sh`), and `docs.chinwag.sh` are currently in **gated Private Preview** as we onboard initial engineering organizations. While the `Apache-2.0` Rust source code is open for inspection and local cleanroom builds, cloud relay enrollment (`chinwag enroll --github`) and hosted `brew install` distribution require an active Private Preview organization token.
 >
-> **Request Private Preview access & 500 Free Starter Credits:** **[https://chinwag.sh/pricing#access](https://chinwag.sh/pricing#access)** (`$0` per human developer seat · `$0` per AI agent seat).
+> **Request Private Preview access & 500 Free Starter Credits:** **[Request Access]([https://chinwag.sh/pricing#access](https://emunlabs.com/contact))** (`$0` per human developer seat · `$0` per AI agent seat).
 
 ---
 
