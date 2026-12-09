@@ -5,7 +5,7 @@
 ### **Sovereign Multi-Agent Engineering OS, Signed Agent Bus & Cryptographic Flight Recorder**
 #### *Prompts Are Suggestions. Invariants Are Law. Commits Are Evidence.*
 
-WARNING: DO NOT USE THIS PRODUCT IN PRODUCTION UNTIL THE FULL UPGRADE TO POST QUANTUM CRYPTOGRAPHY IS COMPLETE.
+## WARNING: DO NOT USE THIS PRODUCT IN PRODUCTION UNTIL THE ![FULL UPGRADE TO POST QUANTUM CRYPTOGRAPHY](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/) IS COMPLETE.
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-2563eb.svg)](https://opensource.org/licenses/Apache-2.0)
 [![Rust: 1.97.1](https://img.shields.io/badge/Rust-1.97.1_%28Edition_2024%29-f97316.svg)](https://www.rust-lang.org)
