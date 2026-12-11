@@ -53,6 +53,6 @@ Clone the repository and build locally with `cargo build --release --bin chinwag
 
 ## License and Patent Notice
 
-Maintained by **Emun Labs, Inc.** (Austin, TX) and licensed under the **Apache License, Version 2.0** ([LICENSE](LICENSE)).
+Maintained by **[Emun Labs, Inc.](https://emunlabs.com)** (Austin, TX) and licensed under the **Apache License, Version 2.0** ([LICENSE](LICENSE)). For security disclosures, see [SECURITY.md](SECURITY.md) or [emunlabs.com/contact](https://emunlabs.com/contact).
 
 Under Section 3 of the Apache License 2.0, users and contributors receive the standard defensive patent grant for this software, which includes technology covered by 7 provisional patent applications filed in 2026.
