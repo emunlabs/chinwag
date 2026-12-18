@@ -48,14 +48,14 @@ fn split_headers_and_body(raw: &[u8]) -> (String, &[u8]) {
     }
 }
 
-fn extract_cookie_and_csrf(headers: &str, html_body: &str, port: u16) -> (String, String) {
-    let cookie_prefix = format!("__chinwag_ui_{port}=");
+fn extract_cookie_and_csrf(headers: &str, html_body: &str) -> (String, String) {
+    let cookie_prefix = "__chinwag_ui_session=";
     let mut cookie_pair = String::new();
     for line in headers.lines() {
         if let Some(rest) = line
             .strip_prefix("Set-Cookie: ")
             .or_else(|| line.strip_prefix("set-cookie: "))
-            && rest.starts_with(&cookie_prefix)
+            && rest.starts_with(cookie_prefix)
         {
             cookie_pair = rest.split(';').next().unwrap_or("").trim().to_string();
             break;
@@ -345,7 +345,7 @@ fn ui_v4_server_static_assets_scrubber_workflows_credits_and_telemetry_pass_end_
     let root_html = String::from_utf8_lossy(root_body_bytes);
     assert_zero_customer_jargon("GET /", &root_html);
     assert_verified_chinwag_sh_routes_and_no_404s("GET /", &root_html);
-    let (cookie_pair, csrf) = extract_cookie_and_csrf(&root_hdr, &root_html, ui_port);
+    let (cookie_pair, csrf) = extract_cookie_and_csrf(&root_hdr, &root_html);
 
     for text_asset in [
         "/assets/v4/theme-boot.js",
@@ -1740,7 +1740,7 @@ fn ui_v4_4_delivery2_panel_routes_scrubber_csrf_and_phase1_contracts_pass_end_to
             "index.html shell must mount Duplex Voice dynamically via app.js ('{voice_inline_stub}')"
         );
     }
-    let (cookie_pair, csrf) = extract_cookie_and_csrf(&root_hdr, &root_html, ui_port);
+    let (cookie_pair, csrf) = extract_cookie_and_csrf(&root_hdr, &root_html);
 
     // 2. Verify CSRF & Cross-Origin protection on /api/v1/delivery2/message
     let missing_csrf_raw = send_raw_http(

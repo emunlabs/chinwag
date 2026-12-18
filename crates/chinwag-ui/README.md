@@ -80,12 +80,29 @@ check verifies compilation only; it does not produce the browser glue or bundle.
 - `api.rs`: same-origin Dioxus server functions at GET `/api/ui/comms` and POST
   `/api/ui/comms/send`. The latter's Dioxus transport wraps the payload in
   `{"request":{...}}`; this does not change the planner's plain JSON protocol.
-- `guard.rs`: server-only. Refuses to start on a non-loopback `IP`; requires `Host`
-  to be this loopback listener (DNS rebinding); requires a matching `Origin` on
-  non-GET requests and rejects `Sec-Fetch-Site: cross-site`; adds CSP,
-  `X-Content-Type-Options`, `X-Frame-Options` and `Referrer-Policy`. The CSP still
+- `guard.rs`: server-only. Listens on `127.0.0.1` only; requires `Host` to be exactly
+  `127.0.0.1:<port>` (DNS rebinding; `localhost` and `[::1]` are refused); requires
+  `Origin: http://127.0.0.1:<port>` exactly on every non-GET/HEAD/OPTIONS request, so a
+  missing, `null` or mismatched `Origin` is a `403`; rejects `Sec-Fetch-Site: cross-site`;
+  adds CSP, `X-Content-Type-Options`, `X-Frame-Options` and `Referrer-Policy`.
+  `Policy::with_session` additionally issues the `__chinwag_ui_session` cookie
+  (`HttpOnly; SameSite=Strict; Path=/`, 256 random bits held only in memory) and requires
+  it together with `X-Chinwag-CSRF` on state-changing requests. The dev binary uses
+  `Policy::origin_only`, because the legacy client cannot send that header. The CSP still
   allows inline scripts until nonces are verified in a browser. Planner
   `sessions`/`summary` telemetry is stripped before it reaches the browser.
+- `secret_store.rs`: server-only. Credentials live in one owner-only (`0600`) file and are
+  named in workflow and spec files by `secret_ref:<name>`. A credential is attached to an
+  outbound request only over `https`, only to a host and port listed for that handle
+  (exact match, no wildcards, no raw addresses), only in its configured header, and
+  redirects are refused rather than followed. Plain `http` to `127.0.0.1` exists solely as
+  an explicit test transport.
+- `credit_escrow.rs`: server-only. SQLite ledger that holds credits before a paid step
+  runs: `Reserved -> Executing -> Settled | Refunded`, keyed by
+  `(run, node, attempt, hop_seq)`. Reservations that would exceed the run's limit are
+  refused inside one write transaction, a key is never held twice, and settled or refunded
+  steps cannot change again. `recover_orphaned_reservations` refunds steps that never
+  started and reports steps whose outcome is unknown.
 - `view_model.rs`: selection, draft validation, and send lifecycle. Planner order
   is preserved. Validation counts UTF-16 units to match the planner's JS limit.
 - `app.rs`: routing, async load/send controller, explicit refresh. Each channel
