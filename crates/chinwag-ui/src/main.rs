@@ -16,16 +16,17 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let policy = chinwag_ui::guard::Policy {
-        port: address.port(),
-    };
-    dioxus::serve(move || async move {
-        Ok(
-            dioxus::server::router(chinwag_ui::App).layer(axum::middleware::from_fn_with_state(
-                policy,
-                chinwag_ui::guard::guard,
-            )),
-        )
+    // Origin-only: this legacy client has no channel for the CSRF token `with_session` needs.
+    let policy = chinwag_ui::guard::Policy::origin_only(address.port());
+    dioxus::serve(move || {
+        let policy = policy.clone();
+        async move {
+            Ok(
+                dioxus::server::router(chinwag_ui::App).layer(
+                    axum::middleware::from_fn_with_state(policy, chinwag_ui::guard::guard),
+                ),
+            )
+        }
     });
 }
 

@@ -8,10 +8,15 @@
 //!   - Layer 1: Exact `Host: 127.0.0.1:<port>` check (`421 Misdirected Request` on `localhost`,
 //!     mismatched port, or DNS-rebound external hostnames; strict `https://chinwag.sh` CORS
 //!     solely on `GET /api/bus/ping` for zero-knowledge desktop bounce probes).
-//!   - Layer 2: `Sec-Fetch-Site: same-origin` isolation + `Origin: http://127.0.0.1:<port>` and
-//!     `Content-Type: application/json` enforcement on `POST /api/*`.
-//!   - Layer 3: Port-bound `HttpOnly; SameSite=Strict` cookie (`__chinwag_ui_<port>`) paired with
-//!     double-submit `X-Chinwag-Local-CSRF` header injected into `index.html`.
+//!   - Layer 2: `Sec-Fetch-Site: same-origin` isolation, a mandatory exact
+//!     `Origin: http://127.0.0.1:<port>` on every state-mutating `/api/*` request (anything other
+//!     than `GET`/`HEAD`/`OPTIONS`) and on every `Upgrade` handshake, and
+//!     `Content-Type: application/json` on `POST /api/*`. A missing `Origin` is a rejection,
+//!     never a pass: only a browser attaches it, and only a browser holds the session cookie.
+//!   - Layer 3: `HttpOnly; SameSite=Strict; Path=/` session cookie (`__chinwag_ui_session`)
+//!     carrying 256 bits drawn from the CSPRNG at server start and held only in RAM, paired with
+//!     the `X-Chinwag-CSRF` header injected into `index.html`. The cookie is independent of the
+//!     CSRF token, so reading `~/.chinwag/run/ui_csrf_<port>.key` does not yield it.
 //!   - Layer 4: Single-use `30s` CSPRNG ticket (`POST /api/bus/stream-ticket`) for `EventSource`
 //!     connections on `GET /api/bus/stream?ticket=...`.
 //!   - Layer 5: `Cross-Origin-Resource-Policy: same-origin`, `Cross-Origin-Opener-Policy: same-origin`,
@@ -20,7 +25,6 @@
 use rand::RngCore;
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, fsync, openat, renameat, statat, unlinkat};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -29,6 +33,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
+
+pub const UI_SESSION_COOKIE_NAME: &str = "__chinwag_ui_session";
+const UI_SESSION_COOKIE_BYTES: usize = 32;
 
 pub const STREAM_TICKET_TTL_MS: u64 = 30_000;
 pub const SEND_IDEMPOTENCY_TTL_MS: u64 = 60_000;
@@ -93,7 +101,6 @@ pub enum AuthDecision {
 pub struct UiSecurityContext {
     port: u16,
     csrf_token_hex: String,
-    cookie_name: String,
     cookie_value_hex: String,
     console_human_actor: String,
     stream_tickets: Mutex<HashMap<String, u64>>,
@@ -111,19 +118,12 @@ impl UiSecurityContext {
     }
 
     pub fn from_csrf_token(port: u16, csrf_token_hex: String) -> Self {
-        let cookie_name = format!("__chinwag_ui_{port}");
-        let mut hasher = Sha256::new();
-        hasher.update(b"chinwag-ui-cookie-v3.3:");
-        hasher.update(port.to_string().as_bytes());
-        hasher.update(b":");
-        hasher.update(csrf_token_hex.as_bytes());
-        let cookie_value_hex = bytes_to_hex(&hasher.finalize());
+        let cookie_value_hex = csprng_hex(UI_SESSION_COOKIE_BYTES);
         let short_inst = &csrf_token_hex[..16.min(csrf_token_hex.len())];
         let console_human_actor = format!("Brian#ui-{short_inst}");
         Self {
             port,
             csrf_token_hex,
-            cookie_name,
             cookie_value_hex,
             console_human_actor,
             stream_tickets: Mutex::new(HashMap::new()),
@@ -141,7 +141,7 @@ impl UiSecurityContext {
 
     #[cfg(test)]
     pub fn cookie_name(&self) -> &str {
-        &self.cookie_name
+        UI_SESSION_COOKIE_NAME
     }
 
     #[cfg(test)]
@@ -155,8 +155,8 @@ impl UiSecurityContext {
 
     pub fn set_cookie_header_value(&self) -> String {
         format!(
-            "{}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400",
-            self.cookie_name, self.cookie_value_hex
+            "{UI_SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/",
+            self.cookie_value_hex
         )
     }
 
@@ -275,7 +275,29 @@ impl UiSecurityContext {
                 return AuthDecision::Allow { cors_origin: None };
             }
 
-            // Layer 2 POST Origin + Content-Type checks
+            // Layer 2: mandatory exact Origin on state-mutating requests and Upgrade handshakes
+            let mutates_state = !matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
+            if mutates_state || req.header("upgrade").is_some() {
+                match req.header("origin") {
+                    Some(orig) if orig == expected_origin => {}
+                    Some(_) => {
+                        return AuthDecision::Reject {
+                            status_line: "403 Forbidden",
+                            error_code: "origin_mismatch",
+                            message: format!("Origin must match {expected_origin}"),
+                        };
+                    }
+                    None => {
+                        return AuthDecision::Reject {
+                            status_line: "403 Forbidden",
+                            error_code: "origin_required",
+                            message: format!("Origin: {expected_origin} is required"),
+                        };
+                    }
+                }
+            }
+
+            // Layer 2: POST Content-Type check
             if req.method == "POST" {
                 let is_json = req
                     .header("content-type")
@@ -287,19 +309,10 @@ impl UiSecurityContext {
                         message: "Content-Type: application/json required on POST".to_string(),
                     };
                 }
-                if let Some(orig) = req.header("origin")
-                    && orig != expected_origin
-                {
-                    return AuthDecision::Reject {
-                        status_line: "403 Forbidden",
-                        error_code: "origin_mismatch",
-                        message: format!("Origin must match {expected_origin}"),
-                    };
-                }
             }
 
-            // Layer 3: Double-submit port-bound cookie + X-Chinwag-Csrf / X-Chinwag-Token header
-            let cookie_ok = req.cookie_value(&self.cookie_name).is_some_and(|val| {
+            // Layer 3: RAM-only session cookie + X-Chinwag-Csrf / X-Chinwag-Token header
+            let cookie_ok = req.cookie_value(UI_SESSION_COOKIE_NAME).is_some_and(|val| {
                 constant_time_eq(val.as_bytes(), self.cookie_value_hex.as_bytes())
             });
             let provided_csrf_headers: Vec<&str> = [
@@ -318,8 +331,9 @@ impl UiSecurityContext {
                 return AuthDecision::Reject {
                     status_line: "403 Forbidden",
                     error_code: "csrf_verification_failed",
-                    message: "Missing or invalid port-bound cookie or X-Chinwag-Csrf / X-Chinwag-Token header"
-                        .to_string(),
+                    message:
+                        "Missing or invalid session cookie or X-Chinwag-Csrf / X-Chinwag-Token header"
+                            .to_string(),
                 };
             }
 
@@ -507,14 +521,7 @@ pub fn write_json_error(
 }
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    a.ct_eq(b).into()
 }
 
 pub fn csprng_hex(num_bytes: usize) -> String {
@@ -670,5 +677,143 @@ mod tests {
             ctx.verify_request(&good),
             AuthDecision::RedirectLoopback { ref location } if location == "http://127.0.0.1:5487/#credits"
         ));
+    }
+
+    fn request(raw: &str) -> ParsedHttpRequest {
+        parse_http_request_from_reader(&mut Cursor::new(raw.as_bytes())).unwrap()
+    }
+
+    fn authenticated(ctx: &UiSecurityContext, method: &str, extra_headers: &str) -> String {
+        format!(
+            "{method} /api/v4/inbox/action HTTP/1.1\r\nHost: 127.0.0.1:5487\r\nContent-Type: application/json\r\nCookie: {UI_SESSION_COOKIE_NAME}={}\r\nX-Chinwag-CSRF: {}\r\n{extra_headers}Content-Length: 2\r\n\r\n{{}}",
+            ctx.cookie_value_hex(),
+            ctx.csrf_token_hex()
+        )
+    }
+
+    fn rejection(decision: AuthDecision) -> (&'static str, &'static str) {
+        match decision {
+            AuthDecision::Reject {
+                status_line,
+                error_code,
+                ..
+            } => (status_line, error_code),
+            other => panic!("expected a rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn session_cookie_is_256_bit_ram_only_and_independent_of_the_csrf_token() {
+        let csrf = "ab".repeat(32);
+        let first = UiSecurityContext::from_csrf_token(5487, csrf.clone());
+        let restarted = UiSecurityContext::from_csrf_token(5487, csrf.clone());
+
+        assert_eq!(first.cookie_name(), "__chinwag_ui_session");
+        assert_eq!(first.cookie_value_hex().len(), 64);
+        assert!(
+            first
+                .cookie_value_hex()
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
+        );
+        // Same on-disk CSRF key, different process: the cookie must not be reproducible from it.
+        assert_ne!(first.cookie_value_hex(), restarted.cookie_value_hex());
+        assert_ne!(first.cookie_value_hex(), csrf);
+        assert_eq!(
+            first.set_cookie_header_value(),
+            format!(
+                "__chinwag_ui_session={}; HttpOnly; SameSite=Strict; Path=/",
+                first.cookie_value_hex()
+            )
+        );
+
+        // A cookie minted by another process (or the retired port-named cookie) authenticates nothing.
+        let stolen_csrf_only = format!(
+            "GET /api/v4/bootstrap HTTP/1.1\r\nHost: 127.0.0.1:5487\r\nCookie: {UI_SESSION_COOKIE_NAME}={}; __chinwag_ui_5487={}\r\nX-Chinwag-CSRF: {csrf}\r\n\r\n",
+            restarted.cookie_value_hex(),
+            first.cookie_value_hex()
+        );
+        assert_eq!(
+            rejection(first.verify_request(&request(&stolen_csrf_only))),
+            ("403 Forbidden", "csrf_verification_failed")
+        );
+    }
+
+    #[test]
+    fn state_mutating_requests_require_an_exact_origin() {
+        let ctx = UiSecurityContext::for_port(5487, false);
+
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            let exact = authenticated(&ctx, method, "Origin: http://127.0.0.1:5487\r\n");
+            assert_eq!(
+                ctx.verify_request(&request(&exact)),
+                AuthDecision::Allow { cors_origin: None },
+                "{method} with the exact Origin"
+            );
+
+            assert_eq!(
+                rejection(ctx.verify_request(&request(&authenticated(&ctx, method, "")))),
+                ("403 Forbidden", "origin_required"),
+                "{method} without Origin"
+            );
+
+            for origin in [
+                "null",
+                "",
+                "http://localhost:5487",
+                "http://127.0.0.1",
+                "http://127.0.0.1:5488",
+                "http://127.0.0.1:54870",
+                "https://127.0.0.1:5487",
+                "http://127.0.0.1:5487/",
+                "HTTP://127.0.0.1:5487",
+                "http://127.0.0.1:5487.evil.example",
+                "http://evil.example",
+                "http://[::1]:5487",
+                "https://chinwag.sh",
+            ] {
+                let forged = authenticated(&ctx, method, &format!("Origin: {origin}\r\n"));
+                assert_eq!(
+                    rejection(ctx.verify_request(&request(&forged))),
+                    ("403 Forbidden", "origin_mismatch"),
+                    "{method} with Origin {origin:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reads_need_no_origin_but_upgrade_handshakes_do() {
+        let ctx = UiSecurityContext::for_port(5487, false);
+        let read = authenticated(&ctx, "GET", "");
+        assert_eq!(
+            ctx.verify_request(&request(&read)),
+            AuthDecision::Allow { cors_origin: None }
+        );
+
+        let bare_upgrade = authenticated(&ctx, "GET", "Upgrade: websocket\r\n");
+        assert_eq!(
+            rejection(ctx.verify_request(&request(&bare_upgrade))),
+            ("403 Forbidden", "origin_required")
+        );
+        let cross_site_upgrade = authenticated(
+            &ctx,
+            "GET",
+            "Upgrade: websocket\r\nOrigin: http://evil.example\r\n",
+        );
+        assert_eq!(
+            rejection(ctx.verify_request(&request(&cross_site_upgrade))),
+            ("403 Forbidden", "origin_mismatch")
+        );
+    }
+
+    #[test]
+    fn exact_origin_alone_does_not_authenticate() {
+        let ctx = UiSecurityContext::for_port(5487, false);
+        let no_session = "POST /api/v4/inbox/action HTTP/1.1\r\nHost: 127.0.0.1:5487\r\nOrigin: http://127.0.0.1:5487\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        assert_eq!(
+            rejection(ctx.verify_request(&request(no_session))),
+            ("403 Forbidden", "csrf_verification_failed")
+        );
     }
 }

@@ -11072,7 +11072,10 @@ mod tests {
         );
         assert!(r4.starts_with("HTTP/1.1 200 OK"), "{r4}");
         assert!(
-            r4.contains(&format!("Set-Cookie: __chinwag_ui_{port}=")),
+            r4.contains(&format!(
+                "Set-Cookie: __chinwag_ui_session={}; HttpOnly; SameSite=Strict; Path=/\r\n",
+                auth.cookie_value_hex()
+            )),
             "{r4}"
         );
         assert!(r4.contains("font-src 'self'"), "{r4}");

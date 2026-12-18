@@ -9,10 +9,14 @@ mod app;
 pub mod components;
 pub mod contracts;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub mod credit_escrow;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod guard;
 mod health;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod planner;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub mod secret_store;
 mod theme;
 pub mod view_model;
 
