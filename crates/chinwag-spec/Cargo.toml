@@ -1,0 +1,20 @@
+# Copyright 2026 Emun Labs, Inc.
+# 1401 Lavaca St STE 81335, Austin, TX 78701
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "chinwag-spec"
+description = "Native OpenSpec parser, read-only imports, setup discovery and isolated Git helpers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "=3.27.0"
