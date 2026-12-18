@@ -1081,6 +1081,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "chinwag-spec"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "chinwag-swarm"
 version = "0.0.1"
 dependencies = [
