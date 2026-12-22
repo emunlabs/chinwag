@@ -44,3 +44,42 @@ An interrupted write can stop the receiver. A crash after recording an ID can lo
 ## Reproduce the checks
 
 The two test samples in [tests/vectors](tests/vectors) are trimmed cases from C2SP Wycheproof at cb2308fa39a7451e03405ef4796d62dc9924d82d, under Apache-2.0. See [ML-DSA-65 verification case 1](https://github.com/C2SP/wycheproof/blob/cb2308fa39a7451e03405ef4796d62dc9924d82d/testvectors_v1/mldsa_65_verify_test.json) and [ML-KEM-768 encapsulation case 14](https://github.com/C2SP/wycheproof/blob/cb2308fa39a7451e03405ef4796d62dc9924d82d/testvectors_v1/mlkem_768_encaps_test.json). Fixed randomness is enabled only in the encapsulation test. The example uses RustCrypto ml-dsa 0.1.3 and ml-kem 0.3.4. Standards are [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final) and [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final).
+
+## Follow a field request from proposal to receipt
+
+The second example issues separate ML-DSA-65 test keys for a builder, an approver and a device. The builder signs the selected action. The approver checks the builder, chooses the target and signs a ten-minute authorization containing the package digest and a fresh request ID. The receiver checks both signatures, its own target, the action allowlist, the time window and its local journal. An auditor verifies the device's report against the exact request bytes.
+
+Use this in a disposable lab. Creating a test kit on one machine simulates separation of roles. The `approve` command invokes a software key. It does not prove a human gesture or biometric authentication. Inspect the proposed action before approving it. No device contacts a provider.
+
+```sh
+cargo build --locked
+app="$PWD/target/debug/room-light"
+work=$(mktemp -d)
+cd "$work"
+"$app" provision kit unit-a
+"$app" pack kit/builder 1 package.json
+cat package.json
+"$app" approve kit/approver unit-a package.json request.json
+"$app" apply kit/device request.json accepted.json
+"$app" verify kit/auditor request.json accepted.json
+"$app" apply kit/device request.json refused.json || test "$?" = 3
+"$app" verify kit/auditor request.json refused.json
+```
+
+The first report says SIMULATED LIGHT 1. The second says REPLAY. Both can carry valid device signatures. A verified refusal is still a refusal. Keep the kit outside your repository. Test keys are private local files. Use a new output filename for each invocation.
+
+To preserve only the report fingerprint, follow the [offline queue and Artifacts instructions](../field-receipts/README.md). Compare the queue digest against the verifier output for the same file before publication. Keep the signed report and request locally for subsequent audits.
+
+### Optional Raspberry Pi 5 bench
+
+Build the same example on 64-bit Raspberry Pi OS. First run the simulation. For a split bench, provision once and securely transfer only the device directory, with its correct pins, to the intended Pi. Keep the builder, approver and auditor directories on the trusted host. Deliver only request.json after approval. The receiver requires a trustworthy clock. Keep the provisioned device state across restarts.
+
+On a dedicated test board with a writable Linux [activity LED](https://docs.kernel.org/leds/leds-class.html) at `/sys/class/leds/ACT`, use `apply-pi` instead of `apply` on a **fresh** authorization for LIGHT 1. This mode checks the Pi 5 Model B identifier. It briefly takes over the activity trigger, requests one pulse and tries to restore the previous settings. It never selects a GPIO pin or runs a command supplied in the request. Use only a bench system where that indicator may be interrupted. No elevated privileges are requested by the application.
+
+```sh
+room-light apply-pi /path/to/device request.json led-report.json
+```
+
+Return the report to the auditor for verification. The LED status describes sysfs writes. Observe the lamp separately. An interrupted operation can leave the activity trigger changed. If output is missing, state is inconsistent or an LED operation fails, treat the outcome as unknown. Inspect the target before any retry. A new request ID authorizes a new action.
+
+The roles, JSON format and local file storage are for this example. These checks do not protect against a compromised OS, loss of all trusted state, clock rollback or stolen signing keys. No firmware is written. Enrollment, revocation, boot verification and recovery require separate engineering.
