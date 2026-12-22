@@ -8,6 +8,8 @@ Local-first Rust tooling for cryptographic governance, identity, and coordinatio
 > [!WARNING]
 > **Do not use in production until post-quantum cryptography migration is complete.** Classical elliptic-curve primitives (ECC/BLS) are being replaced in response to the [NSA advisory on transitioning to post-quantum cryptography](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/).
 
+[Try the examples](examples/) · Discover tools on two Macs, test a signed lamp command and verify a device receipt.
+
 ## Overview
 
 When multiple AI coding agents (such as Claude Code, Codex, Cursor, or Gemini) work on the same repository, they typically share a single developer Git identity, lack shared state across sessions, and can overwrite each other's changes.
