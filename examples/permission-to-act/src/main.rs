@@ -1,9 +1,10 @@
 //! Local rehearsal. The verifier trusts its pre-provisioned public key and private state
-//! directory. No network, provider credentials or production identities. Only apply-pi writes an LED.
+//! directory. No network, provider credentials or production identities. Hardware output is opt-in.
 #![forbid(unsafe_code)]
 mod field;
 mod ledger;
 mod pi;
+mod pico;
 use ml_dsa::pkcs8::{DecodePublicKey, EncodePublicKey};
 use ml_dsa::{Generate, Keypair, MlDsa65, Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use ml_kem::{
@@ -192,7 +193,15 @@ fn main() -> ExitCode {
         [mode, ..]
             if matches!(
                 mode.as_str(),
-                "provision" | "pack" | "approve" | "apply" | "apply-pi" | "verify"
+                "provision"
+                    | "pack"
+                    | "approve"
+                    | "approve-pi"
+                    | "approve-pico"
+                    | "apply"
+                    | "apply-pi"
+                    | "apply-pico"
+                    | "verify"
             ) =>
         {
             match field::run(&args) {

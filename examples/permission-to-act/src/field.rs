@@ -19,6 +19,7 @@ struct Package {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Authorization {
+    output: String,
     target: String,
     id: String,
     issued: u64,
@@ -147,7 +148,7 @@ fn provision(root: &Path, target: &str) -> Result<()> {
     println!("Test roles created for {target}. Keep the three secret keys private.");
     Ok(())
 }
-fn approve(dir: &Path, target: &str, package: &Path, out: &Path) -> Result<()> {
+fn approve(output: &str, dir: &Path, target: &str, package: &Path, out: &Path) -> Result<()> {
     name(target)?;
     let package: Signed<Package> = serde_json::from_slice(&read(package)?)?;
     if !check(&package, &dir.join("builder.pub"))?
@@ -161,6 +162,7 @@ fn approve(dir: &Path, target: &str, package: &Path, out: &Path) -> Result<()> {
     let authorization = sign(
         &key(dir)?,
         Authorization {
+            output: output.to_owned(),
             target: target.into(),
             id: hex::encode(nonce),
             issued,
@@ -169,7 +171,7 @@ fn approve(dir: &Path, target: &str, package: &Path, out: &Path) -> Result<()> {
         },
     )?;
     println!(
-        "Test authorization for {} on {target} · 10 minutes",
+        "Test {output} for {} on {target} · 10 minutes",
         package.data.action
     );
     ledger::new_file(
@@ -185,7 +187,13 @@ fn valid_window(a: &Authorization, t: u64) -> bool {
     a.issued <= t && t < a.expires && a.expires.saturating_sub(a.issued) <= 600
 }
 
-fn decide(dir: &Path, identity: &Identity, b: &[u8], pi: bool) -> Result<(u8, String)> {
+#[derive(Clone, Copy)]
+enum Output<'a> {
+    Sim,
+    Pi,
+    Pico(&'a str),
+}
+fn decide(dir: &Path, identity: &Identity, b: &[u8], sink: Output<'_>) -> Result<(u8, String)> {
     let refuse = |s: &str| Ok((2, format!("REFUSED {s}")));
     let Ok(r) = serde_json::from_slice::<Request>(b) else {
         return refuse("FORMAT");
@@ -203,6 +211,14 @@ fn decide(dir: &Path, identity: &Identity, b: &[u8], pi: bool) -> Result<(u8, St
     if a.package_sha256 != hash(&wire(&r.package)?) {
         return refuse("PACKAGE DIGEST");
     }
+    let permitted = match sink {
+        Output::Sim => "approve",
+        Output::Pi => "approve-pi",
+        Output::Pico(_) => "approve-pico",
+    };
+    if a.output != permitted {
+        return refuse("WRONG OUTPUT");
+    }
     if a.target != identity.target {
         return refuse("WRONG TARGET");
     }
@@ -213,7 +229,7 @@ fn decide(dir: &Path, identity: &Identity, b: &[u8], pi: bool) -> Result<(u8, St
     if !ledger::canonical_id(&a.id) || !matches!(action.as_str(), "LIGHT 1" | "LIGHT 2") {
         return refuse("POLICY");
     }
-    if pi && action != "LIGHT 1" {
+    if !matches!(sink, Output::Sim) && action != "LIGHT 1" {
         return refuse("PI ONLY HAS LIGHT 1");
     }
     match ledger::claim_checked(dir, &a.id, &identity.binding, || {
@@ -226,7 +242,13 @@ fn decide(dir: &Path, identity: &Identity, b: &[u8], pi: bool) -> Result<(u8, St
     if !valid_window(a, now()?) {
         return refuse("EXPIRED AFTER RECORDING");
     }
-    if pi {
+    if let Output::Pico(port) = sink {
+        return Ok(match crate::pico::pulse(port) {
+            Ok(()) => (0, "LIGHT 1 PICO ACK".into()),
+            Err(_) => (4, "HELD PICO OUTCOME UNKNOWN".into()),
+        });
+    }
+    if matches!(sink, Output::Pi) {
         return Ok(match crate::pi::pulse() {
             Ok(()) => (0, "LIGHT 1 LED WRITE COMPLETED".into()),
             Err(_) => (4, "HELD LED OUTCOME UNKNOWN".into()),
@@ -235,7 +257,7 @@ fn decide(dir: &Path, identity: &Identity, b: &[u8], pi: bool) -> Result<(u8, St
     Ok((0, format!("SIMULATED {action}")))
 }
 
-fn apply(dir: &Path, input: &Path, output: &Path, pi: bool) -> Result<u8> {
+fn apply(dir: &Path, input: &Path, output: &Path, sink: Output<'_>) -> Result<u8> {
     let key = key(dir)?;
     let identity = identity(dir, &key)?;
     let raw = read(input)?;
@@ -246,7 +268,7 @@ fn apply(dir: &Path, input: &Path, output: &Path, pi: bool) -> Result<u8> {
         .mode(0o600)
         .open(output)?;
     let (code, decision) =
-        decide(dir, &identity, &raw, pi).unwrap_or((4, "HELD CHECK STORAGE OR PINS".into()));
+        decide(dir, &identity, &raw, sink).unwrap_or((4, "HELD CHECK STORAGE OR PINS".into()));
     let signed = sign(
         &key,
         Report {
@@ -275,16 +297,19 @@ pub fn run(args: &[String]) -> Result<u8> {
             )?;
             ledger::new_file(Path::new(out), &wire(&package)?)?;
         }
-        ["approve", dir, target, package, out] => {
-            approve(Path::new(dir), target, Path::new(package), Path::new(out))?
+        [mode @ ("approve"|"approve-pi"|"approve-pico"), dir, target, package, out] => {
+            approve(mode,Path::new(dir), target, Path::new(package), Path::new(out))?
         }
         [mode @ ("apply" | "apply-pi"), dir, input, out] => {
             return apply(
                 Path::new(dir),
                 Path::new(input),
                 Path::new(out),
-                *mode == "apply-pi",
+                if *mode == "apply-pi" {Output::Pi} else {Output::Sim},
             );
+        }
+        ["apply-pico",dir,input,out,port] if crate::pico::allowed(port) => {
+            return apply(Path::new(dir),Path::new(input),Path::new(out),Output::Pico(port))
         }
         ["verify", dir, input, receipt] => {
             let dir = Path::new(dir);
@@ -305,7 +330,7 @@ pub fn run(args: &[String]) -> Result<u8> {
             );
         }
         _ => return Err(
-            "expected provision, pack, approve, apply, apply-pi or verify with paths as documented"
+            "expected provision, pack, approve, apply, apply-pi, apply-pico or verify with paths as documented"
                 .into(),
         ),
     }
@@ -317,6 +342,7 @@ mod tests {
     #[test]
     fn authorization_window_is_bounded() {
         let mut a = Authorization {
+            output: "approve".into(),
             issued: 100,
             expires: 700,
             target: String::new(),

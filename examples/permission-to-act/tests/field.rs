@@ -89,3 +89,65 @@ fn a_changed_device_configuration_cannot_authorize_a_different_unit() {
         0
     );
 }
+#[test]
+fn fixture_cannot_swap_in_an_unrelated_approver() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    kit(d);
+    invoke(d, &["provision", "other", "unit-a"], 0);
+    // Both operator pins and the request now agree with each other, but differ
+    // from the original identity protected by the receiver checkpoint.
+    for file in ["builder.pub", "approver.pub"] {
+        fs::copy(
+            d.join("other/device").join(file),
+            d.join("lab/device").join(file),
+        )
+        .unwrap();
+    }
+    invoke(d, &["pack", "other/builder", "1", "test-package"], 0);
+    invoke(
+        d,
+        &[
+            "approve",
+            "other/approver",
+            "unit-a",
+            "test-package",
+            "other-request",
+        ],
+        0,
+    );
+    invoke(d, &["apply", "lab/device", "other-request", "blocked"], 4);
+    assert_eq!(
+        fs::read_dir(d.join("lab/device/received")).unwrap().count(),
+        0
+    );
+}
+#[test]
+fn simulation_grant_is_never_a_hardware_grant() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    kit(d);
+    invoke(d, &["pack", "lab/builder", "1", "one"], 0);
+    invoke(d, &["approve", "lab/approver", "unit-a", "one", "sim"], 0);
+    assert!(
+        invoke(
+            d,
+            &[
+                "apply-pico",
+                "lab/device",
+                "sim",
+                "deny",
+                "/dev/ttyACM9999999"
+            ],
+            2
+        )
+        .contains("WRONG OUTPUT")
+    );
+    invoke(d, &["apply", "lab/device", "sim", "allowed"], 0);
+    invoke(
+        d,
+        &["approve-pico", "lab/approver", "unit-a", "one", "physical"],
+        0,
+    );
+    assert!(invoke(d, &["apply", "lab/device", "physical", "reverse"], 2).contains("WRONG OUTPUT"));
+}

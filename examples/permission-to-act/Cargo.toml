@@ -16,6 +16,7 @@ getrandom = "=0.4.3"
 subtle = "=2.6.1"
 zeroize = "=1.9.1"
 tempfile = "=3.27.0"
+serialport = { version = "=4.10.1", default-features = false }
 
 [dev-dependencies]
 hex = "=0.4.3"
