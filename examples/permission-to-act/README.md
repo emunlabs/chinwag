@@ -83,3 +83,5 @@ room-light apply-pi /path/to/device request.json led-report.json
 Return the report to the auditor for verification. The LED status describes sysfs writes. Observe the lamp separately. An interrupted operation can leave the activity trigger changed. If output is missing, state is inconsistent or an LED operation fails, treat the outcome as unknown. Inspect the target before any retry. A new request ID authorizes a new action.
 
 The roles, JSON format and local file storage are for this example. These checks do not protect against a compromised OS, loss of all trusted state, clock rollback or stolen signing keys. No firmware is written. Enrollment, revocation, boot verification and recovery require separate engineering.
+
+The field kit binds the device ID and the three public identities to the checkpoint. Test kits created before this binding was added are incompatible. Create a fresh kit in a new directory for this version and retire the previous test credentials. Never erase a live journal to recover a kit. The receiver checks time again under the journal lock and before requesting an effect.

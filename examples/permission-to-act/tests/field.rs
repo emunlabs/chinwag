@@ -71,3 +71,21 @@ fn reject_wrong_target_key_and_reused_output_path() {
     invoke(d, &["verify", "foreign/auditor", "request", "ok"], 4);
     invoke(d, &["pack", "lab/builder", "9", "invalid"], 4);
 }
+#[test]
+fn a_changed_device_configuration_cannot_authorize_a_different_unit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    kit(d);
+    invoke(
+        d,
+        &["approve", "lab/approver", "unit-b", "package", "other"],
+        0,
+    );
+    fs::write(d.join("lab/device/target"), "unit-b").unwrap();
+    let held = invoke(d, &["apply", "lab/device", "other", "decision"], 4);
+    assert!(held.contains("HELD"));
+    assert_eq!(
+        fs::read_dir(d.join("lab/device/received")).unwrap().count(),
+        0
+    );
+}
