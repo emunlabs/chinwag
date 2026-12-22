@@ -1,0 +1,44 @@
+query ScopedProjectReadback($project: ID!, $cursor: String) {
+  node(id: $project) {
+    __typename
+    id
+    ... on ProjectV2 {
+      items(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          isArchived
+          content {
+            __typename
+            ... on Issue {
+              id number title state createdAt updatedAt
+              repository { nameWithOwner isPrivate }
+              assignees(first: 100) {
+                pageInfo { hasNextPage }
+                nodes { login }
+              }
+            }
+          }
+          fieldValues(first: 100) {
+            pageInfo { hasNextPage }
+            nodes {
+              ... on ProjectV2ItemFieldNumberValue {
+                number
+                field { ... on ProjectV2FieldCommon { id name } }
+              }
+              ... on ProjectV2ItemFieldTextValue {
+                text
+                field { ... on ProjectV2FieldCommon { id name } }
+              }
+              ... on ProjectV2ItemFieldSingleSelectValue {
+                name
+                optionId
+                field { ... on ProjectV2FieldCommon { id name } }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
