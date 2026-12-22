@@ -7,6 +7,7 @@ Can a receiver tell when somebody edits a signed instruction? Can it recognize t
 On macOS or Linux, install Rust 1.97.1 or newer. From the repository root run the following commands.
 
 ```sh
+repo_root="$PWD"
 cd examples/permission-to-act
 cargo test --locked
 cargo run --locked -- --present
@@ -21,6 +22,8 @@ The example creates an ephemeral test signer and starts three receiver processes
 | Deliver the same original to a fresh process | Duplicate refused | 0 |
 
 A new presentation creates a fresh fixture. ML-DSA-65 authenticates the bytes. The separate ML-KEM-768 self-test compares two derived secrets locally. The lamp command is plaintext.
+
+The remaining local commands start in `examples/permission-to-act`. They assume Cargo’s default target directory. If you set `CARGO_TARGET_DIR`, use your actual build path for the binary.
 
 ## Check it with a second implementation
 
@@ -54,7 +57,7 @@ Use this in a disposable lab. Creating a test kit on one machine simulates separ
 ```sh
 cargo build --locked
 app="$PWD/target/debug/room-light"
-work=$(mktemp -d)
+work=$(mktemp -d "${TMPDIR:-/tmp}/light.XXXXXX")
 cd "$work"
 "$app" provision kit unit-a
 "$app" pack kit/builder 1 package.json
@@ -68,7 +71,15 @@ cat package.json
 
 The first report says SIMULATED LIGHT 1. The second says REPLAY. Both can carry valid device signatures. A verified refusal is still a refusal. Keep the kit outside your repository. Test keys are private local files. Use a new output filename for each invocation.
 
-To preserve only the report fingerprint, follow the [offline queue and Artifacts instructions](../field-receipts/README.md). Compare the queue digest against the verifier output for the same file before publication. Keep the signed report and request locally for subsequent audits.
+To try the [offline receipt queue](../field-receipts/README.md), continue in the same shell after verification. The queue accepts any nonempty regular file. Check that its output matches the digest printed for `accepted.json`. Keep the signed request and report private.
+
+```sh
+receipt="$work/accepted.json"
+outbox="$work/outbox"
+cd "${repo_root:?set repository root}/examples/field-receipts"
+cargo build --locked
+./target/debug/field-receipts queue "$receipt" "$outbox"
+```
 
 ### Optional Raspberry Pi 5 bench
 
@@ -77,7 +88,7 @@ Build the same example on 64-bit Raspberry Pi OS. First run the simulation. For 
 On a dedicated test board with a writable Linux [activity LED](https://docs.kernel.org/leds/leds-class.html) at `/sys/class/leds/ACT`, use `approve-pi` and `apply-pi` instead of `approve` and `apply` on a **fresh** authorization for LIGHT 1. This mode checks the Pi 5 Model B identifier. It briefly takes over the activity trigger, requests one pulse and tries to restore the previous settings. It never selects a GPIO pin or runs a command supplied in the request. Use only a bench system where that indicator may be interrupted. No elevated privileges are requested by the application.
 
 ```sh
-room-light apply-pi /path/to/device request.json led-report.json
+"${app:?set absolute path to room-light}" apply-pi /path/to/device request.json led-report.json
 ```
 
 Return the report to the auditor for verification. The LED status describes sysfs writes. Observe the lamp separately. An interrupted operation can leave the activity trigger changed. If output is missing, state is inconsistent or an LED operation fails, treat the outcome as unknown. Inspect the target before any retry. A new request ID authorizes a new action.
@@ -91,11 +102,11 @@ The field kit binds the device ID and the three public identities to the checkpo
 
 Use a wired, non-wireless Pico 2 prepared with the [Pico indicator firmware](../pico-indicator/). The **Pi 5 or Mac** performs authorization. The **Pico** only displays the pulse. Its serial response is unauthenticated and cannot prove a physical outcome. Use a dedicated local bench with a trusted USB connection. Never select a different serial device.
 
-In the field example above, select LIGHT 1. Replace the approval and receiver steps with the following commands after checking the actual device path. Simulation, Pi activity LED and Pico approvals are deliberately distinct.
+Return to the field kit directory containing `kit/` and `package.json`. Set `app` to the absolute path of the built `room-light` binary. Select LIGHT 1 and inspect the package. Set `port` to the confirmed serial path of the dedicated Pico. For a single-host bench, replace the approval and receiver steps with the following commands. Simulation, Pi activity LED and Pico approvals are deliberately distinct.
 
 ```sh
 "$app" approve-pico kit/approver unit-a package.json usb-request.json
-"$app" apply-pico kit/device usb-request.json usb-report.json /dev/ttyACM0
+"$app" apply-pico kit/device usb-request.json usb-report.json "${port:?confirm Pico serial path}"
 "$app" verify kit/auditor usb-request.json usb-report.json
 ```
 

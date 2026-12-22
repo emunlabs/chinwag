@@ -4,13 +4,21 @@ A [wired Raspberry Pi Pico 2](https://www.raspberrypi.com/documentation/microcon
 
 The [Permission to Act host](../permission-to-act/) checks signed requests, keeps replay state and signs its own report. This USB display has no signing key, identity check or replay protection. Anyone with write access to its serial port can trigger the LED. Keep it on a dedicated bench link.
 
+## Test on your computer
+
+From the repository root, use Rust 1.97.1 to test the parser and pulse logic. No board or picotool is needed.
+
+```sh
+cd examples/pico-indicator
+cargo test --locked --lib
+```
+
 ## Build the image
 
-Run in this directory with Rust 1.97.1 and [Raspberry Pi picotool](https://github.com/raspberrypi/picotool) 2.3.1. The host tests exercise the parser and pulse logic without a board.
+Stay in this directory. The firmware build needs the Arm target. Converting the resulting ELF image to UF2 also requires [Raspberry Pi picotool](https://github.com/raspberrypi/picotool) 2.3.1 on PATH.
 
 ```sh
 rustup target add thumbv8m.main-none-eabihf
-cargo test --locked --lib
 cargo build --release --locked --target thumbv8m.main-none-eabihf
 picotool uf2 convert target/thumbv8m.main-none-eabihf/release/pico-indicator \
   -t elf chinwag-pico2.uf2 --family rp2350-arm-s --platform rp2350 --abs-block
@@ -33,7 +41,7 @@ Flashing replaces the board’s current program. Preserve anything you need firs
 5. Use a fresh, unexpired `LIGHT 1` package authorized for `approve-pico` by the host example. On the verifier, supply the approved request, a new receipt file and the selected port.
 
 ```sh
-room-light apply-pico "$device_dir" "$request" "$receipt" "$port"
+"${app:?set absolute path to room-light}" apply-pico "${device_dir:?}" "${request:?}" "${receipt:?}" "${port:?}"
 ```
 
 The Pico should blink once. Record the physical observation separately from the host's acknowledgment. If a timeout or disconnect happens, treat the result as unknown. Never automatically resend an uncertain command.

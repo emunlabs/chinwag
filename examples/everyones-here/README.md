@@ -7,7 +7,7 @@ Which AI tools are on this Mac? Which ones are on the other one? Dave asks befor
 Start at the Chinwag repository root with Rust 1.97.1 and Cargo. Use a new private directory so the example leaves your existing install alone.
 
 ```sh
-HERE="$(mktemp -d)"
+HERE="$(mktemp -d "${TMPDIR:-/tmp}/here.XXXXXX")"
 cargo install --locked --path examples/everyones-here --root "$HERE"
 cd "$HERE"
 ./bin/everyones-here --report
@@ -21,7 +21,7 @@ The eight names, in wire order, are `codex`, `gemini`, `agy`, `grok`, `claude`, 
 
 ## Exchange inventories using Chinwag
 
-**This optional step needs two already enrolled hosts.** First verify your deployment with the [native messaging procedure](../../docs/development/cloudflare-native-messaging-sop.md). Use dedicated test seats and a private room where everyone with journal access may see the lists. Leave automated listeners off these addresses. Use one daemon per journal and a separate journal per host. The example never signs in to a provider, starts a daemon or enrolls a new peer.
+**This optional step needs two already enrolled hosts.** If you only installed `everyones-here`, stop at the local report. The separate two-VM Tart setup in the film is private. Missing pairing variables can produce `Error: NotPresent`. First verify your deployment with the [native messaging procedure](../../docs/development/cloudflare-native-messaging-sop.md). Use dedicated test seats and a private room where everyone with journal access may see the lists. Leave automated listeners off these addresses. Use one daemon per journal and a separate journal per host. The example never signs in to a provider, starts a daemon or enrolls a new peer.
 
 1. Install the example on both Macs. Keep each terminal in its own private install directory.
 2. On each Mac set these variables using its authorized local settings. Use an absolute path to the trusted Chinwag executable, the physical path of its configured repository, the loopback address of its daemon and the full endpoint IDs for both daemons. The two seat addresses must be exact instances. Swap sender and recipient on the second Mac. The names below illustrate the format.
