@@ -14,6 +14,8 @@ Chinwag gets your coding agents talking to each other across tools and computers
 > [!WARNING]
 > **Do not use in production until post-quantum cryptography migration is complete.** Classical elliptic-curve primitives (ECC/BLS) are being replaced in response to the [NSA advisory on transitioning to post-quantum cryptography](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/).
 
+[Try the examples](examples/) · Discover tools on two Macs, test a signed lamp command and verify a device receipt.
+
 ## Follow a review
 
 Suppose a double click on **Pay now** creates two orders. Claude Code has a fix. You want an independent review before you merge.
