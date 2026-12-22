@@ -1391,13 +1391,7 @@ fn build_board_push_graphql_payload_with_config(
             .map(|s| format!("@{}", s.trim_start_matches('@')))
             .collect::<Vec<_>>()
             .join(" + ");
-        let receipt_badge = issue.last_ci_gate_badge.clone().unwrap_or_else(|| {
-            format!(
-                "✓ed25519 · sha:{} · SURV:{}",
-                &issue.base_head_sha[..issue.base_head_sha.len().min(7)],
-                issue.surv_status.as_str()
-            )
-        });
+        let receipt_badge = card.cryptographic_receipt.clone();
 
         github_mutations.push(json!({
             "issue_id": issue.id,
@@ -1472,6 +1466,13 @@ fn build_board_push_graphql_payload_with_config(
             "mutations": linear_mutations
         }
     })
+}
+
+fn unverified_receipt(hash: Option<&str>) -> String {
+    match hash.filter(|h| h.len() == 64 && h.bytes().all(|c| c.is_ascii_hexdigit())) {
+        Some(digest) => format!("Digest prefix {} · signature unverified", &digest[..16]),
+        None => "Pending · no signature verified".to_owned(),
+    }
 }
 
 fn short_digest(input: &str) -> String {
@@ -4106,15 +4107,12 @@ fn card_entry_from_issue(
     };
     let execution_mode = commercial_execution_mode(issue).to_string();
     let (delta_speedup_vs_dora, chinwag_cycle_time, net_hours_saved) = card_metrics(issue, &proof);
-    let cryptographic_receipt = issue.last_ci_gate_badge.clone().unwrap_or_else(|| {
-        format!(
-            "✓ed25519 · blake3:{}",
-            short_digest(&format!(
-                "{}:{}:{}",
-                issue.id, issue.title, issue.t_claim_ms
-            ))
-        )
-    });
+    // A claim timestamp and ticket title identify a card, never a signer.
+    let cryptographic_receipt = issue
+        .last_ci_gate_badge
+        .clone()
+        .filter(|badge| !badge.trim().is_empty())
+        .unwrap_or_else(|| "Pending · no signature verified".to_string());
     let target_repository = cfg.map_or_else(
         || BoardConfigV1::default().target_repository(issue),
         |c| c.target_repository(issue),
@@ -4432,8 +4430,7 @@ pub fn upsert_agent_thread_board_card(
             cur.delta_speedup_vs_dora = "⚡ 100x+ Faster vs. DORA".to_string();
         }
         if let Some(h) = receipt_hash {
-            let short_h = &h[..h.len().min(16)];
-            cur.cryptographic_receipt = format!("✓ed25519 · blake3:{short_h}");
+            cur.cryptographic_receipt = unverified_receipt(Some(h));
         }
         cur.trigger_source = trigger_source.to_string();
         cur
@@ -4467,14 +4464,7 @@ pub fn upsert_agent_thread_board_card(
         let t_claim_ms = now_ms;
         let t_ship_ms = if mark_completed { now_ms } else { 0 };
         let proof = compute_velocity_proof(DoraTier::M, Some(180), t_claim_ms, t_ship_ms);
-        let receipt_str = if let Some(h) = receipt_hash {
-            format!("✓ed25519 · blake3:{}", &h[..h.len().min(16)])
-        } else {
-            format!(
-                "✓ed25519 · blake3:{}",
-                short_digest(&format!("{clean_ticket}:{now_ms}"))
-            )
-        };
+        let receipt_str = unverified_receipt(receipt_hash);
         BoardCardEntryV1 {
             primary_function: primary_function(&card_issue).to_string(),
             credits_used: 0,
@@ -6486,6 +6476,31 @@ mod tests {
             assert_eq!(err.exit_code, EXIT_H_BOARD_REJECT);
             assert_eq!(err.invariant, invariant);
         }
+    }
+
+    #[test]
+    fn pending_card_never_fabricates_a_signed_badge() {
+        let mut task = AtomicTaskIssue::new_default("CHWG-0301.01", "Fixture", DoraTier::S);
+        task.t_claim_ms = 111;
+        let card = card_entry_from_issue(&task, None, None, None);
+        assert_eq!(card.cryptographic_receipt, unverified_receipt(None));
+        assert_eq!(
+            unverified_receipt(Some("not-a-digest")),
+            unverified_receipt(None)
+        );
+        let digest = unverified_receipt(Some(&"a".repeat(64)));
+        assert_eq!(
+            digest,
+            "Digest prefix aaaaaaaaaaaaaaaa · signature unverified"
+        );
+        for val in [&card.cryptographic_receipt, &digest] {
+            assert!(!val.contains("✓") && !val.contains("blake3") && !val.contains("ed25519"));
+        }
+        task.last_ci_gate_badge = Some("Reported CI outcome".into());
+        assert_eq!(
+            card_entry_from_issue(&task, None, None, None).cryptographic_receipt,
+            "Reported CI outcome"
+        );
     }
 
     #[test]
