@@ -74,7 +74,7 @@ To preserve only the report fingerprint, follow the [offline queue and Artifacts
 
 Build the same example on 64-bit Raspberry Pi OS. First run the simulation. For a split bench, provision once and securely transfer only the device directory, with its correct pins, to the intended Pi. Keep the builder, approver and auditor directories on the trusted host. Deliver only request.json after approval. The receiver requires a trustworthy clock. Keep the provisioned device state across restarts.
 
-On a dedicated test board with a writable Linux [activity LED](https://docs.kernel.org/leds/leds-class.html) at `/sys/class/leds/ACT`, use `apply-pi` instead of `apply` on a **fresh** authorization for LIGHT 1. This mode checks the Pi 5 Model B identifier. It briefly takes over the activity trigger, requests one pulse and tries to restore the previous settings. It never selects a GPIO pin or runs a command supplied in the request. Use only a bench system where that indicator may be interrupted. No elevated privileges are requested by the application.
+On a dedicated test board with a writable Linux [activity LED](https://docs.kernel.org/leds/leds-class.html) at `/sys/class/leds/ACT`, use `approve-pi` and `apply-pi` instead of `approve` and `apply` on a **fresh** authorization for LIGHT 1. This mode checks the Pi 5 Model B identifier. It briefly takes over the activity trigger, requests one pulse and tries to restore the previous settings. It never selects a GPIO pin or runs a command supplied in the request. Use only a bench system where that indicator may be interrupted. No elevated privileges are requested by the application.
 
 ```sh
 room-light apply-pi /path/to/device request.json led-report.json
@@ -85,3 +85,18 @@ Return the report to the auditor for verification. The LED status describes sysf
 The roles, JSON format and local file storage are for this example. These checks do not protect against a compromised OS, loss of all trusted state, clock rollback or stolen signing keys. No firmware is written. Enrollment, revocation, boot verification and recovery require separate engineering.
 
 The field kit binds the device ID and the three public identities to the checkpoint. Test kits created before this binding was added are incompatible. Create a fresh kit in a new directory for this version and retire the previous test credentials. Never erase a live journal to recover a kit. The receiver checks time again under the journal lock and before requesting an effect.
+
+
+### Optional dedicated USB indicator
+
+Use a wired, non-wireless Pico 2 prepared with the [Pico indicator firmware](../pico-indicator/). The **Pi 5 or Mac** performs authorization. The **Pico** only displays the pulse. Its serial response is unauthenticated and cannot prove a physical outcome. Use a dedicated local bench with a trusted USB connection. Never select a different serial device.
+
+In the field example above, select LIGHT 1. Replace the approval and receiver steps with the following commands after checking the actual device path. Simulation, Pi activity LED and Pico approvals are deliberately distinct.
+
+```sh
+"$app" approve-pico kit/approver unit-a package.json usb-request.json
+"$app" apply-pico kit/device usb-request.json usb-report.json /dev/ttyACM0
+"$app" verify kit/auditor usb-request.json usb-report.json
+```
+
+Linux uses a dedicated /dev/ttyACM number. macOS uses the device's /dev/cu.usbmodem name. A timeout or ambiguous reply consumes the request and reports an unknown result. Stop and inspect the board. The signed report describes what the host observed on USB. It cannot establish that light reached a sensor.
