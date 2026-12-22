@@ -94,6 +94,15 @@ fn page(nodes: &[Value], more: bool) -> Value {
 /// Child PATH contains only this finite, synthetic response script. Any
 /// unexpected command fails, including schema, view, status or settlement writes.
 fn push(issue: AtomicTaskIssue, before: Value, after: Value) -> (Output, usize) {
+    push_with_retry(issue, before, after, Value::Null)
+}
+
+fn push_with_retry(
+    issue: AtomicTaskIssue,
+    before: Value,
+    after: Value,
+    retry: Value,
+) -> (Output, usize) {
     let root = tempfile::tempdir().unwrap();
     let tasks = root.path().join(".chinwag/tasks");
     fs::create_dir_all(tasks.join("issues")).unwrap();
@@ -159,6 +168,8 @@ fn push(issue: AtomicTaskIssue, before: Value, after: Value) -> (Output, usize) 
         ("updateProjectV2ItemFieldValue*field11", json!({})),
         ("query ScopedProjectReadback", page(&unrelated, true)),
         ("query ScopedProjectReadback*cursor=next", after),
+        ("query ScopedProjectReadback", page(&unrelated, true)),
+        ("query ScopedProjectReadback*cursor=next", retry),
     ]
     .into_iter()
     .enumerate()
@@ -248,4 +259,21 @@ fn late_page_tampering_fails_without_a_global_fallback() {
             "{path}: {out:?}"
         );
     }
+}
+
+#[test]
+fn missing_after_write_rechecks_pages_once_without_repeating_mutations() {
+    let (_, item) = fixture();
+    let absent = page(&[json!({"id":"other100","content":null})], false);
+    let (out, count) = push_with_retry(
+        issue(),
+        item.clone(),
+        absent.clone(),
+        page(&[item.clone()], false),
+    );
+    assert_eq!(count, 13, "{out:?}");
+    assert!(out.status.success(), "{out:?}");
+    let (out, count) = push_with_retry(issue(), item, absent.clone(), absent);
+    assert_eq!(count, 13, "{out:?}");
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
 }
