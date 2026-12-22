@@ -264,43 +264,47 @@ pub(super) fn project_assignee_id(cfg: &BoardConfigV1) -> Result<String, String>
         .ok_or_else(|| "configured GitHub assignee is missing".to_string())
 }
 
-pub(super) fn populate_project_card(
+/// Build the mutation and the exact expected readback in one place. The scoped
+/// path prepares every card before its first write.
+pub(super) struct ProjectFields {
+    pub(super) expected: BTreeMap<&'static str, Value>,
+    mutations: Vec<(String, String)>,
+}
+
+pub(super) fn render_project_fields(
     cfg: &BoardConfigV1,
-    item: &str,
     issue: &AtomicTaskIssue,
     card: &BoardCardEntryV1,
-) -> Result<(), String> {
-    let status_id = cfg
-        .status_field_id
-        .as_deref()
-        .ok_or("missing Status field")?;
-    let status_option = cfg
-        .status_option_ids
-        .get(issue.status.column_header())
-        .ok_or("missing Status option")?;
-    let mut writes = vec![(
-        status_id.to_string(),
-        format!("{{ singleSelectOptionId: {} }}", json!(status_option)),
-    )];
+) -> Result<ProjectFields, String> {
+    let mut mutations = Vec::new();
+    let mut expected = BTreeMap::new();
     for (name, value) in [
+        ("Status", issue.status.column_header()),
         ("Function / Team", card.primary_function.as_str()),
         ("DORA Baseline", card.dora_baseline.as_str()),
         ("Δ Speedup vs. DORA", card.delta_speedup_vs_dora.as_str()),
         ("Execution Mode", card.execution_mode.as_str()),
     ] {
-        let field = cfg
-            .custom_field_ids
-            .get(name)
-            .ok_or_else(|| format!("missing field {name}"))?;
-        let option = cfg
-            .custom_field_option_ids
-            .get(name)
+        let (field, options) = if name == "Status" {
+            (cfg.status_field_id.as_ref(), Some(&cfg.status_option_ids))
+        } else {
+            (
+                cfg.custom_field_ids.get(name),
+                cfg.custom_field_option_ids.get(name),
+            )
+        };
+        let field = field.ok_or_else(|| format!("missing field {name}"))?;
+        let option = options
             .and_then(|m| m.get(value))
             .ok_or_else(|| format!("missing option {value} for {name}"))?;
-        writes.push((
+        mutations.push((
             field.clone(),
             format!("{{ singleSelectOptionId: {} }}", json!(option)),
         ));
+        expected.insert(
+            name,
+            json!({"field":{"name":name,"id":field},"optionId":option,"name":value}),
+        );
     }
     for (name, value) in [
         ("Baseline Hours", card.baseline_hours),
@@ -311,7 +315,9 @@ pub(super) fn populate_project_card(
             .custom_field_ids
             .get(name)
             .ok_or_else(|| format!("missing field {name}"))?;
-        writes.push((field.clone(), format!("{{ number: {value:.2} }}")));
+        let wire = format!("{value:.2}");
+        mutations.push((field.clone(), format!("{{ number: {wire} }}")));
+        expected.insert(name,json!({"field":{"name":name,"id":field},"number":wire.parse::<f64>().map_err(|_|"invalid numeric field")?}));
     }
     for (name, value) in [
         ("Chinwag Cycle Time", card.chinwag_cycle_time.as_str()),
@@ -320,10 +326,22 @@ pub(super) fn populate_project_card(
         ("Active Seats", card.active_seats.as_str()),
     ] {
         if let Some(field) = cfg.custom_field_ids.get(name) {
-            writes.push((field.clone(), format!("{{ text: {} }}", json!(value))));
+            mutations.push((field.clone(), format!("{{ text: {} }}", json!(value))));
+            expected.insert(name, json!({"field":{"name":name,"id":field},"text":value}));
         }
     }
-    let mutations = writes.iter().enumerate().map(|(index, (field, value))| {
+    Ok(ProjectFields {
+        expected,
+        mutations,
+    })
+}
+
+pub(super) fn populate_project_card(
+    cfg: &BoardConfigV1,
+    item: &str,
+    fields: &ProjectFields,
+) -> Result<(), String> {
+    let mutations = fields.mutations.iter().enumerate().map(|(index, (field, value))| {
         format!("f{index}: updateProjectV2ItemFieldValue(input: {{ projectId: {}, itemId: {}, fieldId: {}, value: {value} }}) {{ projectV2Item {{ id }} }}", json!(cfg.project_id), json!(item), json!(field))
     }).collect::<Vec<_>>().join("\n");
     execute_gh_graphql(&format!("mutation {{ {mutations} }}"), &[])?;
@@ -684,20 +702,21 @@ fn validate_readback_views(views: &[Value]) -> Result<Value, String> {
     Ok(json!(recipe_status))
 }
 
-/// Read back persisted values, count zero as populated, and refuse partial/blank data.
-pub(super) fn verify_project_population(
-    cfg: &BoardConfigV1,
-    issues: &[AtomicTaskIssue],
-) -> Result<Value, String> {
-    let query = r#"query($project: ID!) { node(id: $project) { ... on ProjectV2 {
-      items(first: 100) { nodes { id content { ... on Issue { title createdAt updatedAt repository { nameWithOwner isPrivate } assignees(first:100) { nodes { login } } } }
+/// Collect every page before validating membership, duplicates and totals. The
+/// project views are independent of the item cursor, so fetch them only once.
+fn fetch_project_readback(
+    project_id: &str,
+    mut execute: impl FnMut(&str, &[(&str, &str)]) -> Result<Value, String>,
+) -> Result<(Vec<Value>, Vec<Value>), String> {
+    let query = r#"query($project: ID!, $cursor: String, $withViews: Boolean!) { node(id: $project) { ... on ProjectV2 {
+      items(first: 100, after: $cursor) { nodes { id content { ... on Issue { title createdAt updatedAt repository { nameWithOwner isPrivate } assignees(first:100) { nodes { login } } } }
         fieldValues(first: 100) { nodes {
           ... on ProjectV2ItemFieldNumberValue { number field { ... on ProjectV2FieldCommon { name } } }
           ... on ProjectV2ItemFieldTextValue { text field { ... on ProjectV2FieldCommon { name } } }
           ... on ProjectV2ItemFieldSingleSelectValue { name field { ... on ProjectV2FieldCommon { name } } }
         } pageInfo { hasNextPage } }
-      } pageInfo { hasNextPage } }
-      views(first:100) { nodes {
+      } pageInfo { hasNextPage endCursor } }
+      views(first:100) @include(if: $withViews) { nodes {
         id number name layout filter
         groupByFields(first:20) { nodes { ... on ProjectV2FieldCommon { name } } }
         verticalGroupByFields(first:20) { nodes { ... on ProjectV2FieldCommon { name } } }
@@ -705,21 +724,74 @@ pub(super) fn verify_project_population(
         configuration { visibleFields(first:100) { nodes { ... on ProjectV2FieldCommon { id name } } } }
       } }
     } } }"#;
-    let response = execute_gh_graphql(query, &[("project", &cfg.project_id)])?;
-    let project = response
-        .pointer("/data/node")
-        .ok_or("missing ProjectV2 readback")?;
-    if project
-        .pointer("/items/pageInfo/hasNextPage")
-        .and_then(Value::as_bool)
-        != Some(false)
-    {
-        return Err("readback exceeds 100 project items".to_string());
+    let mut items = Vec::new();
+    let mut views = Vec::new();
+    let mut cursor = None::<String>;
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
+        let mut vars = vec![
+            ("project", project_id),
+            ("withViews", if cursor.is_none() { "true" } else { "false" }),
+        ];
+        if let Some(after) = cursor.as_deref() {
+            vars.push(("cursor", after));
+        }
+        let mut response = execute(query, &vars)?;
+        let project = response
+            .pointer_mut("/data/node")
+            .filter(|p| p.is_object())
+            .ok_or("missing ProjectV2 readback")?;
+        if cursor.is_none() {
+            views.append(
+                project
+                    .pointer_mut("/views/nodes")
+                    .and_then(Value::as_array_mut)
+                    .ok_or("missing readback views")?,
+            );
+        }
+        let connection = project.get_mut("items").ok_or("missing project items")?;
+        let more = connection
+            .pointer("/pageInfo/hasNextPage")
+            .and_then(Value::as_bool)
+            .ok_or("missing project item hasNextPage")?;
+        let nodes = connection
+            .get_mut("nodes")
+            .and_then(Value::as_array_mut)
+            .ok_or("missing project items")?;
+        if nodes.is_empty() && (more || cursor.is_some()) {
+            return Err("empty project item continuation".into());
+        }
+        items.append(nodes);
+        if !more {
+            return Ok((items, views));
+        }
+        let next = connection
+            .pointer("/pageInfo/endCursor")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("missing project item pagination cursor")?;
+        if !seen.insert(next.to_owned()) {
+            return Err("repeated project item pagination cursor".into());
+        }
+        cursor = Some(next.to_owned());
     }
-    let items = project
-        .pointer("/items/nodes")
-        .and_then(Value::as_array)
-        .ok_or("missing project items")?;
+}
+
+/// Read back persisted values, count zero as populated, and refuse partial/blank data.
+pub(super) fn verify_project_population(
+    cfg: &BoardConfigV1,
+    issues: &[AtomicTaskIssue],
+) -> Result<Value, String> {
+    let (items, views) = fetch_project_readback(&cfg.project_id, execute_gh_graphql)?;
+    validate_project_population(cfg, issues, &items, &views)
+}
+
+fn validate_project_population(
+    cfg: &BoardConfigV1,
+    issues: &[AtomicTaskIssue],
+    items: &[Value],
+    views: &[Value],
+) -> Result<Value, String> {
     let local_has_private = issues
         .iter()
         .any(|i| !i.visibility.eq_ignore_ascii_case("public"));
@@ -772,7 +844,7 @@ pub(super) fn verify_project_population(
         }
         let task_id =
             github_task_id_from_title(title).ok_or("project issue missing task prefix")?;
-        if !super::is_canonical_chwg_ticket_id(task_id) {
+        if super::TicketId::parse(task_id, "CHWG").is_none() {
             return Err(format!("non-canonical project task prefix `{task_id}`"));
         }
         if !seen.insert(task_id) {
@@ -915,10 +987,6 @@ pub(super) fn verify_project_population(
             }
         }
     }
-    let views = project
-        .pointer("/views/nodes")
-        .and_then(Value::as_array)
-        .ok_or("missing readback views")?;
     let ui_view_recipes = validate_readback_views(views)?;
     if cfg.public_board {
         Ok(json!({
@@ -993,6 +1061,142 @@ pub(super) fn post_project_status(cfg: &BoardConfigV1, audit: &Value) -> Result<
 mod tests {
     use super::*;
     use std::path::Path;
+
+    fn readback_page(nodes: &[Value], info: Value) -> Value {
+        json!({
+            "data": {
+                "node": {
+                    "items": { "nodes":nodes, "pageInfo": info },
+                    "views": { "nodes": valid_readback_views() }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn readback_validates_all_109_items_without_exposing_private_totals() {
+        let cfg = BoardConfigV1 {
+            public_board: true,
+            ..Default::default()
+        };
+        let fields = LEDGER_FIELDS
+            .iter()
+            .map(|name| json!({ "number": 0, "field": { "name": name } }))
+            .collect::<Vec<_>>();
+        let cards: Vec<_> = (1..=109)
+            .map(|i| {
+                json!({
+                    "id": format!("item-{i}"),
+                    "content": {
+                        "title": format!("CHWG-{i:04}: Example"),
+                        "repository": { "isPrivate": true },
+                        "assignees": { "nodes": [] }
+                    },
+                    "fieldValues": { "nodes": fields, "pageInfo": { "hasNextPage": false } }
+                })
+            })
+            .collect();
+        let mut calls = 0;
+        let (mut items, views) = fetch_project_readback("fixture", |query, vars| {
+            assert!(query.contains("items(first: 100, after: $cursor)"));
+            assert!(query.contains("pageInfo { hasNextPage endCursor }"));
+            assert!(query.contains("views(first:100) @include(if: $withViews)"));
+            calls += 1;
+            match calls {
+                1 => {
+                    assert_eq!(vars, [("project", "fixture"), ("withViews", "true")]);
+                    let info = json!({ "hasNextPage": true, "endCursor": "opaque+/=" });
+                    Ok(readback_page(&cards[..100], info))
+                }
+                2 => {
+                    assert_eq!(
+                        vars,
+                        [
+                            ("project", "fixture"),
+                            ("withViews", "false"),
+                            ("cursor", "opaque+/="),
+                        ]
+                    );
+                    let info = json!({ "hasNextPage": false, "endCursor": null });
+                    let mut last = readback_page(&cards[100..], info);
+                    last["data"]["node"]["views"] = Value::Null;
+                    Ok(last)
+                }
+                _ => panic!("read past the final page"),
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(items, cards);
+        let result = validate_project_population(&cfg, &[], &items, &views).unwrap();
+        assert_eq!(result["public_items"], 0);
+        assert!(result.get("total_items").is_none());
+
+        // A field overflow or duplicate on page two must still reject the whole audit.
+        items[108]["fieldValues"]["pageInfo"]["hasNextPage"] = json!(true);
+        let err = validate_project_population(&cfg, &[], &items, &views).unwrap_err();
+        assert_eq!(err, "item fields exceed 100-value limit");
+        items[108] = items[0].clone();
+        let err = validate_project_population(&cfg, &[], &items, &views).unwrap_err();
+        assert!(err.contains("duplicate project task"));
+    }
+
+    #[test]
+    fn readback_rejects_missing_page_info_and_invalid_continuations() {
+        for info in [
+            json!({}),
+            json!({ "hasNextPage": "false" }),
+            json!({ "hasNextPage": true }),
+            json!({ "hasNextPage": true, "endCursor": null }),
+            json!({ "hasNextPage": true, "endCursor": " " }),
+        ] {
+            let mut page = Some(readback_page(&[json!({})], info));
+            let result = fetch_project_readback("fixture", |_, _| {
+                Ok(page.take().expect("invalid page must not advance"))
+            });
+            assert!(result.is_err());
+        }
+        let more = json!({ "hasNextPage": true, "endCursor": "next" });
+        let err = fetch_project_readback("fixture", |_, _| Ok(readback_page(&[], more.clone())))
+            .unwrap_err();
+        assert_eq!(err, "empty project item continuation");
+    }
+
+    #[test]
+    fn readback_rejects_nonadjacent_repeated_cursors() {
+        let mut cursors = ["first", "second", "first"].into_iter();
+        let err = fetch_project_readback("fixture", |_, _| {
+            let next = cursors.next().expect("cursor loop should stop");
+            let info = json!({ "hasNextPage": true, "endCursor": next });
+            Ok(readback_page(&[json!({})], info))
+        })
+        .unwrap_err();
+        assert_eq!(err, "repeated project item pagination cursor");
+        assert_eq!(cursors.len(), 0);
+    }
+
+    #[test]
+    fn readback_propagates_later_failure_instead_of_returning_a_partial_board() {
+        let info = json!({ "hasNextPage": true, "endCursor": "next" });
+        let mut page = Some(readback_page(&[json!({})], info));
+        let result = fetch_project_readback("fixture", |_, _| {
+            page.take().ok_or_else(|| "page failed".to_owned())
+        });
+        assert_eq!(result.unwrap_err(), "page failed");
+    }
+
+    #[test]
+    fn readback_allows_an_empty_board_but_requires_nodes_and_views() {
+        let page = readback_page(&[], json!({ "hasNextPage": false }));
+        let (items, views) = fetch_project_readback("fixture", |_, _| Ok(page.clone())).unwrap();
+        assert!(items.is_empty());
+        assert_eq!(views, valid_readback_views());
+        for field in ["items", "views"] {
+            let mut broken = page.clone();
+            broken["data"]["node"][field]["nodes"] = Value::Null;
+            assert!(fetch_project_readback("fixture", |_, _| Ok(broken.clone())).is_err());
+        }
+    }
 
     #[test]
     fn pipeline_never_claims_hours_or_credits() {
@@ -1071,8 +1275,7 @@ mod tests {
         assert!(private_body.contains("350 menu-rated execution credits"));
     }
 
-    #[test]
-    fn readback_views_verify_layout_filter_fields_and_reject_stale_grouping() {
+    fn valid_readback_views() -> Vec<Value> {
         let make_view = |number: u64,
                          name: &str,
                          layout: &str,
@@ -1092,7 +1295,7 @@ mod tests {
                 "configuration": { "visibleFields": { "nodes": fields.iter().map(|n| json!({"name": n})).collect::<Vec<_>>() } }
             })
         };
-        let valid = vec![
+        vec![
             make_view(
                 1,
                 "01 · Kanban Execution Board",
@@ -1133,7 +1336,12 @@ mod tests {
                 &["Status"],
                 &[],
             ),
-        ];
+        ]
+    }
+
+    #[test]
+    fn readback_views_verify_layout_filter_fields_and_reject_stale_grouping() {
+        let valid = valid_readback_views();
         let recipes = validate_readback_views(&valid).expect("valid canonical views");
         assert_eq!(recipes[0]["group_by_applied_in_web_ui"], true);
         assert_eq!(recipes[0]["sort_by_applied_in_web_ui"], true);
