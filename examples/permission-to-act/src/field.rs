@@ -69,8 +69,10 @@ fn sign<T: Serialize>(key: &SigningKey<MlDsa65>, data: T) -> Result<Signed<T>> {
     })
 }
 fn check<T: Serialize>(signed: &Signed<T>, pin: &Path) -> Result<bool> {
-    let pk =
-        VerifyingKey::<MlDsa65>::from_public_key_der(&read(pin)?).map_err(|_| "invalid pin")?;
+    check_bytes(signed, &read(pin)?)
+}
+fn check_bytes<T: Serialize>(signed: &Signed<T>, pin: &[u8]) -> Result<bool> {
+    let pk = VerifyingKey::<MlDsa65>::from_public_key_der(pin).map_err(|_| "invalid pin")?;
     let Ok(raw) = hex::decode(&signed.signature) else {
         return Ok(false);
     };
@@ -84,6 +86,36 @@ fn name(s: &str) -> Result<()> {
         return Err("invalid target".into());
     }
     Ok(())
+}
+// Hash the same identity and keys used for this decision, without rereading them.
+struct Identity {
+    target: String,
+    builder: Vec<u8>,
+    approver: Vec<u8>,
+    binding: Vec<u8>,
+}
+fn identity(dir: &Path, key: &SigningKey<MlDsa65>) -> Result<Identity> {
+    let target = String::from_utf8(read(&dir.join("target"))?)?;
+    name(&target)?;
+    let builder = read(&dir.join("builder.pub"))?;
+    let approver = read(&dir.join("approver.pub"))?;
+    let device = key
+        .verifying_key()
+        .to_public_key_der()
+        .map_err(|_| "device key")?;
+    let binding = Sha256::digest(wire(&(
+        &target,
+        hash(&builder),
+        hash(&approver),
+        hash(device.as_bytes()),
+    ))?)
+    .to_vec();
+    Ok(Identity {
+        target,
+        builder,
+        approver,
+        binding,
+    })
 }
 fn provision(root: &Path, target: &str) -> Result<()> {
     name(target)?;
@@ -110,7 +142,8 @@ fn provision(root: &Path, target: &str) -> Result<()> {
     for role in ["device", "auditor"] {
         ledger::new_file(&root.join(role).join("target"), target.as_bytes())?
     }
-    ledger::init(&root.join("device"))?;
+    let d = root.join("device");
+    ledger::init_bound(&d, &identity(&d, &key(&d)?)?.binding)?;
     println!("Test roles created for {target}. Keep the three secret keys private.");
     Ok(())
 }
@@ -152,7 +185,7 @@ fn valid_window(a: &Authorization, t: u64) -> bool {
     a.issued <= t && t < a.expires && a.expires.saturating_sub(a.issued) <= 600
 }
 
-fn decide(dir: &Path, target: &str, b: &[u8], pi: bool) -> Result<(u8, String)> {
+fn decide(dir: &Path, identity: &Identity, b: &[u8], pi: bool) -> Result<(u8, String)> {
     let refuse = |s: &str| Ok((2, format!("REFUSED {s}")));
     let Ok(r) = serde_json::from_slice::<Request>(b) else {
         return refuse("FORMAT");
@@ -160,17 +193,17 @@ fn decide(dir: &Path, target: &str, b: &[u8], pi: bool) -> Result<(u8, String)> 
     if wire(&r)? != b {
         return refuse("ENCODING");
     }
-    if !check(&r.package, &dir.join("builder.pub"))? {
+    if !check_bytes(&r.package, &identity.builder)? {
         return refuse("PACKAGE SIGNATURE");
     }
-    if !check(&r.authorization, &dir.join("approver.pub"))? {
+    if !check_bytes(&r.authorization, &identity.approver)? {
         return refuse("AUTHORIZATION SIGNATURE");
     }
     let a = &r.authorization.data;
     if a.package_sha256 != hash(&wire(&r.package)?) {
         return refuse("PACKAGE DIGEST");
     }
-    if a.target != target {
+    if a.target != identity.target {
         return refuse("WRONG TARGET");
     }
     if !valid_window(a, now()?) {
@@ -183,8 +216,15 @@ fn decide(dir: &Path, target: &str, b: &[u8], pi: bool) -> Result<(u8, String)> 
     if pi && action != "LIGHT 1" {
         return refuse("PI ONLY HAS LIGHT 1");
     }
-    if !ledger::claim(dir, &a.id)? {
-        return Ok((3, "REPLAY".into()));
+    match ledger::claim_checked(dir, &a.id, &identity.binding, || {
+        Ok(valid_window(a, now()?))
+    })? {
+        ledger::Claim::Duplicate => return Ok((3, "REPLAY".into())),
+        ledger::Claim::Expired => return refuse("TIME WINDOW"),
+        ledger::Claim::Fresh => {}
+    }
+    if !valid_window(a, now()?) {
+        return refuse("EXPIRED AFTER RECORDING");
     }
     if pi {
         return Ok(match crate::pi::pulse() {
@@ -196,9 +236,8 @@ fn decide(dir: &Path, target: &str, b: &[u8], pi: bool) -> Result<(u8, String)> 
 }
 
 fn apply(dir: &Path, input: &Path, output: &Path, pi: bool) -> Result<u8> {
-    let target = String::from_utf8(read(&dir.join("target"))?)?;
-    name(&target)?;
     let key = key(dir)?;
+    let identity = identity(dir, &key)?;
     let raw = read(input)?;
     // Reserve the output before recording the ID or issuing a local action.
     let mut f = fs::OpenOptions::new()
@@ -207,11 +246,11 @@ fn apply(dir: &Path, input: &Path, output: &Path, pi: bool) -> Result<u8> {
         .mode(0o600)
         .open(output)?;
     let (code, decision) =
-        decide(dir, &target, &raw, pi).unwrap_or((4, "HELD CHECK STORAGE OR PINS".into()));
+        decide(dir, &identity, &raw, pi).unwrap_or((4, "HELD CHECK STORAGE OR PINS".into()));
     let signed = sign(
         &key,
         Report {
-            device: target,
+            device: identity.target,
             request_sha256: hash(&raw),
             recorded: now()?,
             decision,

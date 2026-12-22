@@ -25,7 +25,7 @@ pub fn snapshot(dir: &Path, contents: &[u8], name: &str) -> Result<()> {
     Ok(())
 }
 
-fn digest(root: &Path) -> Result<Vec<u8>> {
+fn digest(root: &Path, binding: &[u8]) -> Result<Vec<u8>> {
     let state = root.join("received");
     if !state.symlink_metadata()?.is_dir() {
         return Err("missing journal".into());
@@ -46,6 +46,7 @@ fn digest(root: &Path) -> Result<Vec<u8>> {
     entries.sort_unstable();
     let mut hash = Sha256::new();
     hash.update(fs::read(root.join("instance"))?);
+    hash.update(binding);
     for e in entries {
         hash.update(e.as_bytes())
     }
@@ -59,17 +60,36 @@ pub fn canonical_id(s: &str) -> bool {
 }
 
 pub fn init(root: &Path) -> Result<()> {
+    init_bound(root, &[])
+}
+pub fn init_bound(root: &Path, binding: &[u8]) -> Result<()> {
     // Only called on explicit provisioning. Never invoked on receipt.
     let mut random = [0; 32];
     getrandom::fill(&mut random).map_err(|_| "randomness unavailable")?;
     new_file(&root.join("instance"), &random)?;
     fs::create_dir(root.join("received"))?;
-    new_file(&root.join("head"), &digest(root)?)?;
+    new_file(&root.join("head"), &digest(root, binding)?)?;
     File::open(root)?.sync_all()?;
     Ok(())
 }
 
 pub fn claim(root: &Path, id: &str) -> Result<bool> {
+    Ok(matches!(
+        claim_checked(root, id, &[], || Ok(true))?,
+        Claim::Fresh
+    ))
+}
+pub enum Claim {
+    Fresh,
+    Duplicate,
+    Expired,
+}
+pub fn claim_checked(
+    root: &Path,
+    id: &str,
+    binding: &[u8],
+    still_valid: impl FnOnce() -> Result<bool>,
+) -> Result<Claim> {
     if !canonical_id(id) {
         return Err("invalid ID".into());
     }
@@ -80,20 +100,23 @@ pub fn claim(root: &Path, id: &str) -> Result<bool> {
     }
     let lock = File::open(identity)?;
     lock.lock()?;
-    if digest(root)? != fs::read(root.join("head"))? {
+    if digest(root, binding)? != fs::read(root.join("head"))? {
         return Err("journal mismatch".into());
     }
     let state = root.join("received");
     if state.join(id).try_exists()? {
-        return Ok(false);
+        return Ok(Claim::Duplicate);
     }
     if fs::read_dir(&state)?.count() >= 4096 {
         return Err("journal full".into());
     }
+    if !still_valid()? {
+        return Ok(Claim::Expired);
+    }
     new_file(&state.join(id), &[])?;
     File::open(state)?.sync_all()?;
-    snapshot(root, &digest(root)?, "head")?;
-    Ok(true)
+    snapshot(root, &digest(root, binding)?, "head")?;
+    Ok(Claim::Fresh)
 }
 
 #[cfg(test)]
@@ -101,6 +124,20 @@ mod tests {
     use super::*;
     const A: &str = "00000000000000000000000000000001";
     const B: &str = "00000000000000000000000000000002";
+    #[test]
+    fn validity_is_rechecked_inside_the_claim_lock() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        init(d.path())?;
+        let result = claim_checked(d.path(), A, &[], || {
+            // A second descriptor cannot acquire the exclusive lock during validation.
+            let other = File::open(d.path().join("instance"))?;
+            assert!(other.try_lock().is_err());
+            Ok(false)
+        })?;
+        assert!(matches!(result, Claim::Expired));
+        assert!(!d.path().join("received").join(A).exists());
+        Ok(())
+    }
     #[test]
     fn restore_empty_or_stale_journal_is_held() -> Result<()> {
         let d = tempfile::tempdir()?;
