@@ -5099,6 +5099,17 @@ fn run_board_add_or_move(
         let _ = writeln!(stderr, "chinwag board {sub}: missing <TICKET_ID>");
         return 2;
     };
+    let target_status = match status_code.as_deref() {
+        None => BoardStatus::InFlight,
+        Some(code) => match BoardStatus::from_code(code) {
+            Some(status) => status,
+            None => {
+                let _ = writeln!(stderr, "unknown board status `{code}` for {id}");
+                return 2;
+            }
+        },
+    };
+
     let policy = match resolve_board_policy(args, tasks_dir) {
         Ok(policy) => policy,
         Err(violation) => return emit_h_board_rejection(&violation, stdout, stderr),
@@ -5129,11 +5140,6 @@ fn run_board_add_or_move(
         }
         None => {}
     }
-
-    let target_status = status_code
-        .as_deref()
-        .and_then(BoardStatus::from_code)
-        .unwrap_or(BoardStatus::InFlight);
 
     let issue_path = issues_dir.join(format!("{id}.md"));
     let existing = issue_path.is_file().then(|| {
@@ -6597,6 +6603,38 @@ mod tests {
             assert_eq!(err.exit_code, EXIT_H_BOARD_REJECT);
             assert_eq!(err.invariant, invariant);
         }
+    }
+
+    #[test]
+    fn unknown_explicit_status_cannot_create_or_reclassify_a_card() {
+        let dir = temp_tasks_dir("bad-status");
+        let file = dir.join("issues/CHWG-0112.md");
+        for sub in ["add", "move"] {
+            let mut err = Vec::new();
+            let args = vec![
+                sub.to_owned(),
+                "CHWG-0112".to_owned(),
+                "02_SCOPED".to_owned(),
+            ];
+            if sub == "move" {
+                fs::write(&file, b"keep existing contents").unwrap();
+            }
+            assert_eq!(
+                run_board_add_or_move(sub, &args, &dir, &mut Vec::new(), &mut err),
+                2
+            );
+            assert!(
+                String::from_utf8(err)
+                    .unwrap()
+                    .contains("unknown board status")
+            );
+            if sub == "add" {
+                assert!(!file.exists());
+            } else {
+                assert_eq!(fs::read(&file).unwrap(), b"keep existing contents");
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
