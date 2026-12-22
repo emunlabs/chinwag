@@ -295,9 +295,28 @@ impl Card {
     }
 }
 
+const MISSING_MEMBER: &str = "missing scoped project member";
+
 /// Before mutation, match visible existing items and pin any uncached membership.
 /// After mutation, require an exact match for every selected issue and field.
 pub(super) fn readback(
+    cfg: &BoardConfigV1,
+    scope: &mut Scope,
+    assignee: Option<&str>,
+    mut execute: impl FnMut(&str, &[(&str, &str)]) -> Result<Value, String>,
+) -> Result<Value, String> {
+    // A new item can lag behind the mutation response in the paged listing.
+    // Re-read the complete selection once. Never repeat a write, retry an
+    // identity conflict, or relax the pre-mutation membership check.
+    let first = read_pages(cfg, scope, assignee, &mut execute);
+    if assignee.is_some() && first.as_ref().is_err_and(|msg| msg == MISSING_MEMBER) {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        return read_pages(cfg, scope, assignee, &mut execute);
+    }
+    first
+}
+
+fn read_pages(
     cfg: &BoardConfigV1,
     scope: &mut Scope,
     assignee: Option<&str>,
@@ -361,7 +380,7 @@ pub(super) fn readback(
         .iter()
         .any(|(task, c)| (assignee.is_some() || c.item.is_some()) && !matched.contains(task))
     {
-        return Err("missing scoped project member".into());
+        return Err(MISSING_MEMBER.into());
     }
     if assignee.is_none() {
         return Ok(Value::Null);
