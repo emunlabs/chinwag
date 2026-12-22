@@ -6,13 +6,13 @@ The Rust command hashes a local file and queues one digest. The bundled Cloudfla
 
 ## Try it locally
 
-From this directory, use Rust 1.97.1 or a compatible newer toolchain. Building for the first time may fetch dependencies. Use Cargo's `--offline` flag when the crates are already cached.
+From the repository root, change to `examples/field-receipts`. Run the SDK steps here too, since the CLI looks for `./sdk`. If you set `CARGO_TARGET_DIR`, adjust the binary path below. Use Rust 1.97.1 or a compatible newer toolchain. Building for the first time may fetch dependencies. Use Cargo's `--offline` flag when the crates are already cached.
 
 ```sh
 cargo test --locked
 cargo build --locked
 app=./target/debug/field-receipts
-work=$(mktemp -d)
+work=$(mktemp -d "${TMPDIR:-/tmp}/receipt.XXXXXX")
 printf abc > "$work/sample"
 "$app" queue "$work/sample" "$work/outbox"
 ```
@@ -27,7 +27,7 @@ This smoke test uses an unsigned fixture. The queue command runs offline, needs 
 
 ## Queue a verified receipt
 
-First verify the device signature and authorization with your receiver. Keep the verified bytes stable in a private directory. Set `receipt` to that file and `outbox` to a private directory under your control, outside the source tree. If the verifier emits its own SHA-256, compare it with the printed digest before proceeding.
+First verify the signed device report against the exact request. The [field example](../permission-to-act/#follow-a-field-request-from-proposal-to-receipt) shows how to create a simulated report and set the two paths below. Keep the verified bytes stable in a private directory. Set `receipt` to that file and `outbox` to a private directory under your control, outside the source tree. If the verifier emits its own SHA-256, compare it with the printed digest before proceeding.
 
 ```sh
 set -eu
