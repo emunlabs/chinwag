@@ -22,6 +22,7 @@
 //! (`CHWG-BOARD-CORE-01`, `INV-CI-BOARD-MUTATION-01`, `INV-DIRECT-CI-AGENT-ROUTING-01`).
 
 mod presentation;
+mod scoped;
 use presentation::*;
 
 use serde::{Deserialize, Serialize};
@@ -2249,6 +2250,7 @@ struct GithubRepositoryIssue {
 }
 
 struct GithubRepositoryIssues {
+    is_private: Option<bool>,
     repository_id: String,
     by_prefix: BTreeMap<String, GithubRepositoryIssue>,
     by_node_id: BTreeMap<String, GithubRepositoryIssue>,
@@ -2289,6 +2291,7 @@ query($owner: String!, $name: String!, $cursor: String) {
 }
 "#;
     let mut inventory = GithubRepositoryIssues {
+        is_private: None,
         repository_id: String::new(),
         by_prefix: BTreeMap::new(),
         by_node_id: BTreeMap::new(),
@@ -2314,6 +2317,7 @@ query($owner: String!, $name: String!, $cursor: String) {
                 "repository binding `{repo}` resolved to `{resolved_name}`"
             ));
         }
+        inventory.is_private = repository.get("isPrivate").and_then(Value::as_bool);
         if require_private && repository.get("isPrivate").and_then(Value::as_bool) != Some(true) {
             return Err(format!(
                 "private repository `{repo}` must have PRIVATE visibility"
@@ -2486,13 +2490,32 @@ pub fn push_github_project_v2_live(
     push_github_project_v2_live_governed(tasks_dir, issues, org, policy)
 }
 
-/// Every live card mutation goes through here, so no card reaches the board without
-/// passing the ledger policy.
 fn push_github_project_v2_live_governed(
     tasks_dir: &Path,
     issues: &[AtomicTaskIssue],
     org: &str,
     policy: &BoardPolicyTomlV1,
+) -> Result<Value, String> {
+    push_governed(tasks_dir, issues, org, policy, false)
+}
+
+fn github_issue_title(issue: &AtomicTaskIssue) -> String {
+    if issue.title.starts_with(&format!("{}:", issue.id))
+        || issue.title.starts_with(&format!("[{}]", issue.id))
+    {
+        issue.title.clone()
+    } else {
+        format!("[{}] {}", issue.id, issue.title)
+    }
+}
+
+/// Both push modes share all admission gates and the issue mutation path.
+fn push_governed(
+    tasks_dir: &Path,
+    issues: &[AtomicTaskIssue],
+    org: &str,
+    policy: &BoardPolicyTomlV1,
+    scoped: bool,
 ) -> Result<Value, String> {
     validate_org_matches_policy(org, policy)
         .and_then(|()| validate_board_ledger_issues(issues, policy))
@@ -2505,7 +2528,30 @@ fn push_github_project_v2_live_governed(
             return Err(format!("duplicate local task ID `{}`", issue.id));
         }
     }
+    if scoped {
+        scoped::check_scope(issues)?;
+    }
     let mut cfg = match BoardConfigV1::load(tasks_dir) {
+        Some(c)
+            if scoped
+                && c.org.eq_ignore_ascii_case(org)
+                && c.project_number == policy.board.project_number
+                && policy
+                    .board
+                    .project_id
+                    .as_ref()
+                    .is_none_or(|id| id == &c.project_id)
+                && !c.project_id.trim().is_empty()
+                && c.project_id != "PVT_kwDOChinwag1"
+                && c.public_repo.is_some()
+                && c.private_repo.is_some() =>
+        {
+            c
+        }
+        _ if scoped => return Err(
+            "scoped push requires an initialized project with matching org and repository bindings"
+                .into(),
+        ),
         Some(c) if c.project_id != "PVT_kwDOChinwag1" && !c.custom_field_ids.is_empty() => c,
         Some(c) => init_github_project_v2_live_with_visibility(
             tasks_dir,
@@ -2541,8 +2587,16 @@ fn push_github_project_v2_live_governed(
     cfg.repository_id = Some(public_inventory.repository_id.clone());
     cfg.private_repository_id = Some(private_inventory.repository_id.clone());
     cfg.repository_name_with_owner = Some(public_repo.clone());
-    ensure_project_schema(&mut cfg)?;
-    update_project_overview(&cfg)?;
+    if scoped {
+        if public_inventory.is_private != Some(false) || private_inventory.is_private != Some(true)
+        {
+            return Err("scoped repository visibility mismatch".into());
+        }
+        refresh_github_project_fields(&mut cfg)?;
+    } else {
+        ensure_project_schema(&mut cfg)?;
+        update_project_overview(&cfg)?;
+    }
     if cfg.status_field_id.is_none() {
         return Err("missing required ProjectV2 field `Status`".to_string());
     }
@@ -2602,6 +2656,26 @@ fn push_github_project_v2_live_governed(
         }
     }
 
+    let mut scoped_login = cfg.assignee_login.clone();
+    let mut selected = if scoped {
+        let mut scope = scoped::prepare(&cfg, issues, &public_inventory, &private_inventory)?;
+        scoped::readback(&cfg, &mut scope, None, execute_gh_graphql)?;
+        if scoped_login.is_none() {
+            let result = execute_gh_graphql("query { viewer { login } }", &[])?;
+            scoped_login = Some(
+                result["data"]["viewer"]["login"]
+                    .as_str()
+                    .ok_or("viewer login missing")?
+                    .to_owned(),
+            );
+        }
+        if scoped_login.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            return Err("missing scoped assignee".into());
+        }
+        Some(scope)
+    } else {
+        None
+    };
     let assignee_id = project_assignee_id(&cfg)?;
     let mut synced_items = Vec::new();
     for issue in issues {
@@ -2612,13 +2686,7 @@ fn push_github_project_v2_live_governed(
             &public_inventory
         };
         let repo_id = &inventory.repository_id;
-        let gh_title = if issue.title.starts_with(&format!("{}:", issue.id))
-            || issue.title.starts_with(&format!("[{}]", issue.id))
-        {
-            issue.title.clone()
-        } else {
-            format!("[{}] {}", issue.id, issue.title)
-        };
+        let gh_title = github_issue_title(issue);
         let manifest = build_issue_surface_impact_manifest(issue);
         let subtask_lines: Vec<String> = manifest
             .required_subtasks
@@ -2803,11 +2871,19 @@ mutation($projectId: ID!, $contentId: ID!) {
                 .insert(issue.id.clone(), item_id.clone());
         }
 
-        let card = card_entry_from_issue(issue, Some(&cfg), None, None);
-        populate_project_card(&cfg, &item_id, issue, &card)?;
+        if let Some(scope) = selected.as_mut() {
+            let expected = scope.get_mut(&issue.id).ok_or("issue outside scoped set")?;
+            expected.pin(&issue_node_id, issue_number, &item_id)?;
+            populate_project_card(&cfg, &item_id, &expected.fields)?;
+        } else {
+            let card = card_entry_from_issue(issue, Some(&cfg), None, None);
+            populate_project_card(&cfg, &item_id, &render_project_fields(&cfg, issue, &card)?)?;
+        }
 
         // Close or reopen the backing GitHub issue so native `Closed` (`CLOSED`) timestamp is server-anchored
-        let issue_state = if issue.status == BoardStatus::ShippedVerified {
+        let issue_state = if scoped {
+            "OPEN"
+        } else if issue.status == BoardStatus::ShippedVerified {
             if !prior_state.eq_ignore_ascii_case("CLOSED") {
                 close_github_issue_live(
                     &target_repo,
@@ -2843,6 +2919,10 @@ mutation($projectId: ID!, $contentId: ID!) {
     }
 
     cfg.save(tasks_dir)?;
+    if let Some(scope) = selected.as_mut() {
+        let login = scoped_login.as_deref().ok_or("missing scoped assignee")?;
+        return scoped::readback(&cfg, scope, Some(login), execute_gh_graphql);
+    }
     let views = configure_project_views(&cfg)?;
     let audit = verify_project_population(&cfg, issues)?;
     fs::write(
@@ -3299,12 +3379,21 @@ pub fn run_board_sync_loop(args: &[String], stdout: &mut dyn Write, stderr: &mut
 
 /// Entrypoint for `chinwag board <init|push|sync|pull|watch|sync-loop|add|move|verify-ledger> ...`.
 pub fn run_board_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
+    let scoped = match scoped::requested(args) {
+        Ok(mode) => mode,
+        Err(msg) => {
+            let _ = writeln!(stderr, "{msg}");
+            return 2;
+        }
+    };
     let sub = args.first().map(|s| s.as_str()).unwrap_or("push");
     if sub == "--help" || sub == "-h" || sub == "help" {
         let _ = writeln!(
             stdout,
             "Usage: chinwag board <init|push|sync|pull|watch|sync-loop|add|move|verify-ledger> [--org <org>] [--title <title>] [--private] [--public-board] [--private-repo <org/repo>] [--public-repo <org/repo>] [--ticket-prefix <PREFIX>] [--live] [--once] [--workspace-root <path>] [--tasks-dir <dir>] [--github-project <id>] [--linear-team <id>] [--dry-run] [--json]\n\
              \n\
+             chinwag board push --live --scoped --tasks-dir <selected-dir> [--workspace-root <path>] [--org <org>] [--json]\n\
+             Scoped mode edits all unshipped cards in the explicitly selected directory. An empty or shipped selection fails. It does not audit or publish the full ledger.\n\
              chinwag board add|move <TICKET_ID> [<STATUS>] [--function <team>] [--seats <a,b>] [--deliverable-kind <code|artifact>] [--tier <S|M|L|XL>] [--loc-changed <n>] [--title <title>]\n\
              chinwag board verify-ledger [--live] [--json] [--workspace-root <path>]\n\
              \n\
@@ -3313,7 +3402,7 @@ pub fn run_board_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
         return 0;
     }
     let tasks_dir = resolve_tasks_dir(args);
-    if let Some(repo_root) = tasks_dir.parent().and_then(|p| p.parent()) {
+    if !scoped && let Some(repo_root) = tasks_dir.parent().and_then(|p| p.parent()) {
         let _ = crate::live_coord::emit_live_coord_delta_if_any(repo_root, stderr);
     }
     if matches!(sub, "watch" | "sync-loop") {
@@ -3448,9 +3537,20 @@ pub fn run_board_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
 
     let mut issue_paths = Vec::new();
     if let Ok(entries) = fs::read_dir(&issues_dir) {
-        for entry in entries.flatten() {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                if scoped {
+                    let _ = writeln!(stderr, "could not read scoped issue entry");
+                    return 1;
+                }
+                continue;
+            };
             let p = entry.path();
             if p.extension().and_then(|e| e.to_str()) == Some("md") {
+                if scoped && !entry.file_type().is_ok_and(|t| t.is_file()) {
+                    let _ = writeln!(stderr, "expected a regular scoped issue file");
+                    return 1;
+                }
                 issue_paths.push(p);
             }
         }
@@ -3507,7 +3607,9 @@ pub fn run_board_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
         );
         if downgraded {
             issue.dora_tier = effective_tier;
-            let _ = fs::write(&path, issue.to_markdown());
+            if !scoped {
+                let _ = fs::write(&path, issue.to_markdown());
+            }
         }
 
         validated_issues.push(issue);
@@ -3519,6 +3621,25 @@ pub fn run_board_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
         return emit_h_board_rejection(&violation, stdout, stderr);
     }
 
+    if scoped {
+        let policy = match require_board_policy_for_live(policy.as_ref()) {
+            Ok(p) => p,
+            Err(violation) => return emit_h_board_rejection(&violation, stdout, stderr),
+        };
+        return match push_governed(&tasks_dir, &validated_issues, &org, policy, true) {
+            Ok(receipt) => {
+                let _ = writeln!(stdout, "{receipt}");
+                0
+            }
+            Err(reason) => {
+                let _ = writeln!(
+                    stderr,
+                    "scoped push failed: {reason}. Some selected edits may have succeeded. Check before retrying."
+                );
+                1
+            }
+        };
+    }
     let workspace_root = resolve_board_workspace_root(args, &tasks_dir);
     if sub == "init" {
         if live {

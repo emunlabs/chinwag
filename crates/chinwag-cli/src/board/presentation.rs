@@ -264,43 +264,47 @@ pub(super) fn project_assignee_id(cfg: &BoardConfigV1) -> Result<String, String>
         .ok_or_else(|| "configured GitHub assignee is missing".to_string())
 }
 
-pub(super) fn populate_project_card(
+/// Build the mutation and the exact expected readback in one place. The scoped
+/// path prepares every card before its first write.
+pub(super) struct ProjectFields {
+    pub(super) expected: BTreeMap<&'static str, Value>,
+    mutations: Vec<(String, String)>,
+}
+
+pub(super) fn render_project_fields(
     cfg: &BoardConfigV1,
-    item: &str,
     issue: &AtomicTaskIssue,
     card: &BoardCardEntryV1,
-) -> Result<(), String> {
-    let status_id = cfg
-        .status_field_id
-        .as_deref()
-        .ok_or("missing Status field")?;
-    let status_option = cfg
-        .status_option_ids
-        .get(issue.status.column_header())
-        .ok_or("missing Status option")?;
-    let mut writes = vec![(
-        status_id.to_string(),
-        format!("{{ singleSelectOptionId: {} }}", json!(status_option)),
-    )];
+) -> Result<ProjectFields, String> {
+    let mut mutations = Vec::new();
+    let mut expected = BTreeMap::new();
     for (name, value) in [
+        ("Status", issue.status.column_header()),
         ("Function / Team", card.primary_function.as_str()),
         ("DORA Baseline", card.dora_baseline.as_str()),
         ("Δ Speedup vs. DORA", card.delta_speedup_vs_dora.as_str()),
         ("Execution Mode", card.execution_mode.as_str()),
     ] {
-        let field = cfg
-            .custom_field_ids
-            .get(name)
-            .ok_or_else(|| format!("missing field {name}"))?;
-        let option = cfg
-            .custom_field_option_ids
-            .get(name)
+        let (field, options) = if name == "Status" {
+            (cfg.status_field_id.as_ref(), Some(&cfg.status_option_ids))
+        } else {
+            (
+                cfg.custom_field_ids.get(name),
+                cfg.custom_field_option_ids.get(name),
+            )
+        };
+        let field = field.ok_or_else(|| format!("missing field {name}"))?;
+        let option = options
             .and_then(|m| m.get(value))
             .ok_or_else(|| format!("missing option {value} for {name}"))?;
-        writes.push((
+        mutations.push((
             field.clone(),
             format!("{{ singleSelectOptionId: {} }}", json!(option)),
         ));
+        expected.insert(
+            name,
+            json!({"field":{"name":name,"id":field},"optionId":option,"name":value}),
+        );
     }
     for (name, value) in [
         ("Baseline Hours", card.baseline_hours),
@@ -311,7 +315,9 @@ pub(super) fn populate_project_card(
             .custom_field_ids
             .get(name)
             .ok_or_else(|| format!("missing field {name}"))?;
-        writes.push((field.clone(), format!("{{ number: {value:.2} }}")));
+        let wire = format!("{value:.2}");
+        mutations.push((field.clone(), format!("{{ number: {wire} }}")));
+        expected.insert(name,json!({"field":{"name":name,"id":field},"number":wire.parse::<f64>().map_err(|_|"invalid numeric field")?}));
     }
     for (name, value) in [
         ("Chinwag Cycle Time", card.chinwag_cycle_time.as_str()),
@@ -320,10 +326,22 @@ pub(super) fn populate_project_card(
         ("Active Seats", card.active_seats.as_str()),
     ] {
         if let Some(field) = cfg.custom_field_ids.get(name) {
-            writes.push((field.clone(), format!("{{ text: {} }}", json!(value))));
+            mutations.push((field.clone(), format!("{{ text: {} }}", json!(value))));
+            expected.insert(name, json!({"field":{"name":name,"id":field},"text":value}));
         }
     }
-    let mutations = writes.iter().enumerate().map(|(index, (field, value))| {
+    Ok(ProjectFields {
+        expected,
+        mutations,
+    })
+}
+
+pub(super) fn populate_project_card(
+    cfg: &BoardConfigV1,
+    item: &str,
+    fields: &ProjectFields,
+) -> Result<(), String> {
+    let mutations = fields.mutations.iter().enumerate().map(|(index, (field, value))| {
         format!("f{index}: updateProjectV2ItemFieldValue(input: {{ projectId: {}, itemId: {}, fieldId: {}, value: {value} }}) {{ projectV2Item {{ id }} }}", json!(cfg.project_id), json!(item), json!(field))
     }).collect::<Vec<_>>().join("\n");
     execute_gh_graphql(&format!("mutation {{ {mutations} }}"), &[])?;
