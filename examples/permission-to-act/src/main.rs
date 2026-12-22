@@ -1,7 +1,9 @@
 //! Local rehearsal. The verifier trusts its pre-provisioned public key and private state
-//! directory. No network, vendor credentials, GPIO, or Chinwag production identities.
+//! directory. No network, provider credentials or production identities. Only apply-pi writes an LED.
 #![forbid(unsafe_code)]
+mod field;
 mod ledger;
+mod pi;
 use ml_dsa::pkcs8::{DecodePublicKey, EncodePublicKey};
 use ml_dsa::{Generate, Keypair, MlDsa65, Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use ml_kem::{
@@ -187,6 +189,20 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        [mode, ..]
+            if matches!(
+                mode.as_str(),
+                "provision" | "pack" | "approve" | "apply" | "apply-pi" | "verify"
+            ) =>
+        {
+            match field::run(&args) {
+                Ok(code) => ExitCode::from(code),
+                Err(e) => {
+                    eprintln!("HELD {e}");
+                    ExitCode::from(4)
+                }
+            }
+        }
         _ => {
             eprintln!("usage: room-light [--present | init | receive]");
             ExitCode::from(64)
