@@ -6,15 +6,43 @@ Claude Code fixes a checkout bug on your laptop. You want Codex to review it and
 
 Chinwag gets your coding agents talking to each other across tools and computers. They can send a review request directly to another session, reserve the files they plan to edit, and leave decisions in the Git repository for the next session to find.
 
-[Try a local check](#try-a-local-check) · [Follow a review](#follow-a-review) · [Explore the crates](#workspace-crates) · [Build the CLI](#building-and-testing)
+What happens when an agent asks a device to act and the reply gets lost? A retry can carry a valid signature. Did you authorize the action twice?
+
+[Try the demos](#try-the-demos) · [Post-quantum support](#post-quantum-support) · [Follow a review](#follow-a-review) · [Explore the crates](#workspace-crates) · [Build the CLI](#building-and-testing)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-2563eb.svg)](LICENSE)
 [![Rust: 1.97.1](https://img.shields.io/badge/Rust-1.97.1_%28Edition_2024%29-f97316.svg)](https://www.rust-lang.org)
 
 > [!WARNING]
-> **Do not use in production until post-quantum cryptography migration is complete.** Classical elliptic-curve primitives (ECC/BLS) are being replaced in response to the [NSA advisory on transitioning to post-quantum cryptography](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/).
+> **Do not deploy Chinwag in production.** The examples use post-quantum cryptography. The wider migration is still in progress. See the [security policy](SECURITY.md).
 
-[Try the examples](examples/) · Discover tools on two Macs, test a signed lamp command and verify a device receipt.
+## Try the demos
+
+Both local examples run without a subscription, model API key or full Chinwag installation. Cargo may download dependencies on the first run.
+
+**1 · [Everyone’s Here](examples/everyones-here/)** — Which AI tools are on this Mac? Dave asks permission before checking eight command names on your PATH. The local prompt is built into the program. It never launches the tools or calls a model. You can also exchange signed inventories between two already enrolled Macs.
+
+**2 · [Permission to Act](examples/permission-to-act/)** — Can one signed command make a light blink twice? With Git and Rust 1.97.1 on macOS or Linux, try it with a simulated lamp.
+
+```sh
+git clone https://github.com/emunlabs/chinwag.git
+cd chinwag
+cargo run --locked --manifest-path examples/permission-to-act/Cargo.toml -- --present
+```
+
+Watch for **one flash**. The receiver rejects a changed command, accepts the original and then refuses the same signed bytes after a process restart. It records the request ID on disk before acting. If it crashes between those steps, the action can be lost. That is the trade-off for refusing a second attempt.
+
+On the hardware bench, the Raspberry Pi 5 makes the decision. The [Pico 2 W](examples/pico2w-indicator/) displays the result over USB. You can also [save a receipt fingerprint and check it against Cloudflare Artifacts](examples/field-receipts/).
+
+## Post-quantum support
+
+| What you can check | Where it runs |
+| --- | --- |
+| **ML-DSA-65 signatures** | [Everyone’s Here](examples/everyones-here/src/pair.rs) signs the optional inventory exchange. [Permission to Act](examples/permission-to-act/) verifies the command against a pinned public key. The receiver checks for a previously used ID separately. |
+| **ML-KEM-768 key establishment** | The [local self-test](examples/permission-to-act/src/main.rs) checks that two parties derive the same secret. The lamp command and the USB link in the demo carry plaintext. |
+| **Hybrid key establishment** | [Seed capsules](docs/seed-capsule-v1.md) support X25519-MLKEM768 alongside the classical X25519 option. |
+
+The [repository signing crate](crates/chinwag-signing/) still uses Ed25519 and [split-key access control](crates/chinwag-acu/) still uses BLS12-381.
 
 ## Follow a review
 
