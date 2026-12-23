@@ -71,11 +71,24 @@ cd "$work"
 "$app" provision kit unit-a
 "$app" pack kit/builder 1 package.json
 cat package.json
-"$app" approve kit/approver unit-a package.json request.json
-"$app" apply kit/device request.json accepted.json
-"$app" verify kit/auditor request.json accepted.json
-"$app" apply kit/device request.json refused.json || test "$?" = 3
-"$app" verify kit/auditor request.json refused.json
+```
+
+Stop here and check the proposed action in the JSON. It should say `LIGHT 1`. If you want to approve that simulation, run the next block in the same shell. The subshell stops on an unexpected result without closing your terminal.
+
+```sh
+(
+    set -eu
+    "$app" approve kit/approver unit-a package.json request.json
+    "$app" apply kit/device request.json accepted.json
+    "$app" verify kit/auditor request.json accepted.json
+    replay_rc=0
+    "$app" apply kit/device request.json refused.json || replay_rc=$?
+    if [ "$replay_rc" -ne 3 ]; then
+        echo "Expected replay refusal (exit 3), got exit $replay_rc" >&2
+        exit 1
+    fi
+    "$app" verify kit/auditor request.json refused.json
+)
 ```
 
 The first report says SIMULATED LIGHT 1. The second says REPLAY. Both can carry valid device signatures. A verified refusal is still a refusal. Keep the kit outside your repository. Test keys are private local files. Use a new output filename for each invocation.
