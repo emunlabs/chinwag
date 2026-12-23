@@ -5,6 +5,12 @@ fn three_independent_receiver_invocations() {
         .unwrap();
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).unwrap();
+    let host = if cfg!(target_os = "macos") {
+        "Mac"
+    } else {
+        "host"
+    };
+    assert!(text.contains(&format!("Simulated lamp on this {host}")));
     assert_eq!(text.matches("● ONE FLASH").count(), 1);
     assert_eq!(text.matches("○ OFF").count(), 2);
     assert!(text.contains("PASS   /"));

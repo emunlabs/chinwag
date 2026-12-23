@@ -13,6 +13,12 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+const HOST: &str = if cfg!(target_os = "macos") {
+    "Mac"
+} else {
+    "host"
+};
+
 // The order is part of the v1 wire format. Only these labels can reach the report.
 const TOOLS: [(&str, &str); 8] = [
     ("Codex", "codex"),
@@ -76,13 +82,14 @@ fn rows(bits: u8) -> String {
 fn report(local: u8, remote: Option<u8>) -> Result<()> {
     let other = match remote {
         Some(bits) => format!(
-            "<h2>Other Mac · {}</h2>{}<footer>Other inventory verified with ML-DSA-65</footer>",
+            "<h2>Other host · {}</h2>{}<footer>Other inventory verified with ML-DSA-65</footer>",
             bits.count_ones(),
             rows(bits)
         ),
         None => "<footer>Local inventory · No messages sent</footer>".into(),
     };
     let html = include_str!("report.html")
+        .replace("{{host}}", HOST)
         .replace("{{count}}", &local.count_ones().to_string())
         .replace("{{local}}", &rows(local))
         .replace("{{other}}", &other);
@@ -122,11 +129,11 @@ fn main() -> Result<()> {
         return Err("Choose a fresh directory for everyone.html before continuing".into());
     }
     let bits = discover(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
-    println!("\nThis Mac  ·  {}\n{}", bits.count_ones(), labels(bits));
+    println!("\nThis {HOST}  ·  {}\n{}", bits.count_ones(), labels(bits));
     println!("These are command names. No agent has been contacted.");
     let peer = if pairing { pair::run(bits)? } else { None };
     if let Some(other) = peer {
-        println!("\nOther Mac  ·  {}\n{}", other.count_ones(), labels(other));
+        println!("\nOther host  ·  {}\n{}", other.count_ones(), labels(other));
         println!("Dave   I checked the other session’s ML-DSA-65 signature.");
     }
     if save {

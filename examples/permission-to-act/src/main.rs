@@ -111,8 +111,13 @@ fn line(text: &str, slow: bool) -> Result<()> {
 fn rehearse(slow: bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
+    let host = if cfg!(target_os = "macos") {
+        "Mac"
+    } else {
+        "host"
+    };
     line(
-        "CHINWAG   /   OFFLINE REHEARSAL   ·   Simulated lamp on this Mac",
+        &format!("CHINWAG   /   OFFLINE REHEARSAL   ·   Simulated lamp on this {host}"),
         slow,
     )?;
     // Separate library self-check. The command is signed in clear.
