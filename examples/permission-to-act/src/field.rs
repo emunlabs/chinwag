@@ -284,6 +284,9 @@ fn apply(dir: &Path, input: &Path, output: &Path, sink: Output<'_>) -> Result<u8
     Ok(code)
 }
 
+pub const COMMANDS: &str =
+    "provision, pack, approve, approve-pi, approve-pico, apply, apply-pi, apply-pico, verify";
+
 pub fn run(args: &[String]) -> Result<u8> {
     let v: Vec<_> = args.iter().map(String::as_str).collect();
     match v.as_slice() {
@@ -297,19 +300,38 @@ pub fn run(args: &[String]) -> Result<u8> {
             )?;
             ledger::new_file(Path::new(out), &wire(&package)?)?;
         }
-        [mode @ ("approve"|"approve-pi"|"approve-pico"), dir, target, package, out] => {
-            approve(mode,Path::new(dir), target, Path::new(package), Path::new(out))?
-        }
+        [
+            mode @ ("approve" | "approve-pi" | "approve-pico"),
+            dir,
+            target,
+            package,
+            out,
+        ] => approve(
+            mode,
+            Path::new(dir),
+            target,
+            Path::new(package),
+            Path::new(out),
+        )?,
         [mode @ ("apply" | "apply-pi"), dir, input, out] => {
             return apply(
                 Path::new(dir),
                 Path::new(input),
                 Path::new(out),
-                if *mode == "apply-pi" {Output::Pi} else {Output::Sim},
+                if *mode == "apply-pi" {
+                    Output::Pi
+                } else {
+                    Output::Sim
+                },
             );
         }
-        ["apply-pico",dir,input,out,port] if crate::pico::allowed(port) => {
-            return apply(Path::new(dir),Path::new(input),Path::new(out),Output::Pico(port))
+        ["apply-pico", dir, input, out, port] if crate::pico::allowed(port) => {
+            return apply(
+                Path::new(dir),
+                Path::new(input),
+                Path::new(out),
+                Output::Pico(port),
+            );
         }
         ["verify", dir, input, receipt] => {
             let dir = Path::new(dir);
@@ -329,10 +351,11 @@ pub fn run(args: &[String]) -> Result<u8> {
                 hash(&raw)
             );
         }
-        _ => return Err(
-            "expected provision, pack, approve, apply, apply-pi, apply-pico or verify with paths as documented"
-                .into(),
-        ),
+        _ => {
+            return Err(
+                format!("expected a field command with paths as documented ({COMMANDS})").into(),
+            );
+        }
     }
     Ok(0)
 }
