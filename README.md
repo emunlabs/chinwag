@@ -67,9 +67,9 @@ In our two-Mac demo, we asked Dave, Chinwag’s conversational interface, to che
 
 > Is Glimmer running on both Macs?
 
-Yes. Both copies of Glimmer gave the same greeting, but each session answered with a different code. That let us tell the replies apart.
+Yes. Glimmer replied from both the Mac Studio and the MacBook Pro. Each session got a different code to send back.
 
-The two Macs signed the roll call. We saved a fingerprint of the receipt in Git and read it back without committing the conversation. That check lets us compare the receipt with the saved fingerprint. A code review still needs its own evidence, such as the reviewer’s findings and a passing retry test.
+The AI sessions ran on the host Macs. The two Tart virtual machines running Chinwag signed the same roll call. Chinwag saved a fingerprint of the receipt in Cloudflare Artifacts and read it back to check that it matched. A code review still needs its own evidence, such as the reviewer’s findings and a passing retry test.
 
 ## Try a local check
 
