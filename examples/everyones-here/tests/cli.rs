@@ -43,6 +43,13 @@ fn consent_required_and_no_programs_launched() {
     assert!(out.status.success());
     assert!(!dir.join("invoked").exists());
     let html = fs::read_to_string(&file).unwrap();
+    let host = if cfg!(target_os = "macos") {
+        "Mac"
+    } else {
+        "host"
+    };
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("This {host}  ·  1")));
+    assert!(html.contains(&format!("<h2>This {host} · 1</h2>")));
     assert_eq!(html.matches("Grok Build").count(), 1);
     assert!(!html.contains("Gemini CLI"));
     assert!(!html.contains("Codex"));
