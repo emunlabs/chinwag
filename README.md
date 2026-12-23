@@ -40,7 +40,7 @@ On the hardware bench, the Raspberry Pi 5 makes the decision. The [Pico 2 W](exa
 | --- | --- |
 | **ML-DSA-65 signatures** | [Everyone’s Here](examples/everyones-here/src/pair.rs) signs the optional inventory exchange. [Permission to Act](examples/permission-to-act/) verifies the command against a pinned public key. The receiver checks for a previously used ID separately. |
 | **ML-KEM-768 key establishment** | The [local self-test](examples/permission-to-act/src/main.rs) checks that two parties derive the same secret. The lamp command and the USB link in the demo carry plaintext. |
-| **Hybrid key establishment** | [Seed capsules](docs/seed-capsule-v1.md) support X25519-MLKEM768 alongside the classical X25519 option. |
+| **Hybrid key establishment** | [Relay resumption](crates/chinwag-seed/src/relay_resumption.rs) wraps a capsule in an X25519-MLKEM768 envelope. The [Git note format](docs/seed-capsule-v1.md) uses X25519 for its recipient slots. |
 
 The [repository signing crate](crates/chinwag-signing/) still uses Ed25519 and [split-key access control](crates/chinwag-acu/) still uses BLS12-381.
 
@@ -95,7 +95,7 @@ Chinwag runs locally alongside your Git repository. The Rust CLI and Model Conte
 | Identity and messaging | Repository-scoped Ed25519 keys sign messages and handoffs. [Bus federation](docs/development/native-bus-federation.md) forwards the signed original to a configured peer over iroh QUIC. The receiver checks the envelope before decryption. |
 | Workspaces | Signed task claims describe the requested files. The scheduler and resource store coordinate write reservations. Colocated Jujutsu workspaces can isolate edits. |
 | Memory | A local SQLite CRDT store and compressed sparse row index support recall across sessions. Tombstones record failed approaches, why they failed and what to try instead. |
-| Git history | [Encrypted capsules](docs/seed-capsule-v1.md) in Git notes use zstd compression, ChaCha20-Poly1305 and RFC 9180 HPKE recipient slots. The seed crate supports X25519 and hybrid X25519-MLKEM768. |
+| Git history | [Encrypted capsules](docs/seed-capsule-v1.md) in Git notes use zstd compression, ChaCha20-Poly1305 and RFC 9180 HPKE recipient slots. The recipient slots use X25519. |
 | Verification | CI supports offline regression replay, policy and UI checks, and ephemeral Tart VMs on Apple Silicon. |
 
 The companion [A.509 Internet-Draft](https://chinwag.sh/a509/) describes a certificate format for autonomous software agents.
@@ -108,7 +108,7 @@ The workspace pins Rust 1.97.1 (Edition 2024) and locks dependencies in `Cargo.l
 | :--- | :--- |
 | [chinwag-cli](crates/chinwag-cli) | Primary CLI binary (bus, memory, leases, editor setup, MCP server, policy and UI checks). |
 | [chinwag-signing](crates/chinwag-signing) | OpenSSH Ed25519 key handling, per-thread address binding, and allowed-signers verification. |
-| [chinwag-seed](crates/chinwag-seed) | RFC 9180 HPKE (X25519 / X25519-MLKEM768 + ChaCha20-Poly1305 + zstd) Git note capsules. |
+| [chinwag-seed](crates/chinwag-seed) | X25519 HPKE for Git note capsules and hybrid X25519-MLKEM768 for relay resumption. |
 | [chinwag-swarm](crates/chinwag-swarm) | Peer-to-peer iroh QUIC transport, replay-window tracking, and verify-before-decrypt relay envelopes. |
 | [chinwag-claim](crates/chinwag-claim) | Signed task requests, file scopes and coordinator receipts. |
 | [chinwag-mcp](crates/chinwag-mcp) | Bounded MCP server over stdio and authenticated loopback HTTP. |
