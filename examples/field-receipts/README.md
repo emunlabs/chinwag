@@ -6,9 +6,10 @@ The Rust command hashes a local file and queues one digest. The bundled Cloudfla
 
 ## Try it locally
 
-From the repository root, change to `examples/field-receipts`. Run the SDK steps here too, since the CLI looks for `./sdk`. If you set `CARGO_TARGET_DIR`, adjust the binary path below. Use Rust 1.97.1 or a compatible newer toolchain. Building for the first time may fetch dependencies. Use Cargo's `--offline` flag when the crates are already cached.
+Start at the repository root. If you are already in `examples/field-receipts`, skip the first line. Stay in that directory for the SDK steps, since the CLI looks for `./sdk`. If you set `CARGO_TARGET_DIR`, adjust the binary path below. Use Rust 1.97.1 or a compatible newer toolchain. Building for the first time may fetch dependencies. Use Cargo's `--offline` flag when the crates are already cached.
 
 ```sh
+cd examples/field-receipts
 cargo test --locked
 cargo build --locked
 app=./target/debug/field-receipts

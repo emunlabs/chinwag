@@ -38,7 +38,7 @@ The eight names, in wire order, are `codex`, `gemini`, `agy`, `grok`, `claude`, 
    ```
 
 3. Allow the local scan on each Mac. Each process generates a fresh, in-memory ML-DSA-65 key and displays a fingerprint. Enter the other screen’s entire 64-character fingerprint on each side. For distant Macs use a trusted independent channel. Never take this value from an unverified invitation. Return skips pairing.
-4. Check the displayed route and the list before typing `y` on each Mac. Approve on one Mac, wait for “Published locally”, then approve on the other. Each sends one signed inventory into `#welcome` through the explicitly selected Chinwag relay. Both prompts must be approved for a two-way exchange. Use `--pair --report` to save the result as well.
+4. Check the displayed route and the list before typing `y` on each Mac. Approve on one Mac, wait for “Published locally”, then approve on the other. Each sends one signed inventory into `#welcome` through the explicitly selected Chinwag relay. Both prompts must be approved for a two-way exchange. To save a paired report, start with `--pair --report` in a directory without `everyone.html`. If the first scan already saved a report, use `--pair` alone or run the installed binary by its absolute path from a fresh private directory.
 5. Check **both** terminals for the other inventory. Local publication says nothing about delivery. Each process checks the latest 32 inbox entries every two seconds for about two minutes. Individual CLI calls can take longer. If a side times out, inspect the route and journal before restarting both sides with new fingerprints. Previously sent messages remain in the journal.
 
 ## What the check covers

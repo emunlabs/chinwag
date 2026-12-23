@@ -75,6 +75,8 @@ The AI sessions ran on the host Macs. The two Tart virtual machines running Chin
 
 What if an agent requests one file and gets a signed receipt for another? You can try this with Rust 1.97.1 and Git, without configuring agents, provider credentials or the full CLI.
 
+If you already cloned the repository for [the demos](#try-the-demos), start at its root and run just the last line.
+
 ```sh
 git clone https://github.com/emunlabs/chinwag.git
 cd chinwag
@@ -138,7 +140,7 @@ cargo build --release --bin chinwag --locked
 ./target/release/chinwag memory --help
 ```
 
-Before [contributing](CONTRIBUTING.md), run the workspace checks.
+Without the private archive, you can still [test a claim](#try-a-local-check) and [run both standalone examples](#try-the-demos). With the private build inputs available, run the workspace checks before [contributing](CONTRIBUTING.md).
 
 ```sh
 cargo fmt --all -- --check
