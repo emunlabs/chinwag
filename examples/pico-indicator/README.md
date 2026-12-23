@@ -1,6 +1,6 @@
 # Pico 2 indicator for Permission to Act
 
-A [wired Raspberry Pi Pico 2](https://www.raspberrypi.com/documentation/microcontrollers/pico-series.html), with or without headers, shows the verifier's decision on its onboard GP25 LED. No breadboard or external wiring is required. Use the RP2350 board without Wi-Fi. The Pico 2 W drives its LED differently.
+A [wired Raspberry Pi Pico 2](https://www.raspberrypi.com/documentation/microcontrollers/pico-series.html), with or without headers, shows the verifier's decision on its onboard GP25 LED. No breadboard or external wiring is required. Use the RP2350 board without Wi-Fi. If the board says **Pico 2 W**, use [the Pico 2 W build](../pico2w-indicator/) instead. It drives the LED through a different chip.
 
 The [Permission to Act host](../permission-to-act/) checks signed requests, keeps replay state and signs its own report. This USB display has no signing key, identity check or replay protection. Anyone with write access to its serial port can trigger the LED. Keep it on a dedicated bench link.
 

@@ -2,6 +2,8 @@
 
 Can a receiver tell when somebody edits a signed instruction? Can it recognize the same instruction after it restarts? This Rust example makes both decisions visible with a simulated lamp. It runs locally with no provider credentials, network service or hardware.
 
+The [Pico 2 W build](../pico2w-indicator/) reproduces the USB indicator used in the demo. To try the decision logic first, run the simulation below.
+
 ## Try it
 
 On macOS or Linux, install Rust 1.97.1 or newer. From the repository root run the following commands.
@@ -100,7 +102,14 @@ The field kit binds the device ID and the three public identities to the checkpo
 
 ### Optional dedicated USB indicator
 
-Use a wired, non-wireless Pico 2 prepared with the [Pico indicator firmware](../pico-indicator/). The **Pi 5 or Mac** performs authorization. The **Pico** only displays the pulse. Its serial response is unauthenticated and cannot prove a physical outcome. Use a dedicated local bench with a trusted USB connection. Never select a different serial device.
+Check the board name before building. Both models connect over a USB data cable and use the same host commands.
+
+| Printed model | Firmware | Onboard LED |
+|---|---|---|
+| Pico 2 W | [Build the demo indicator](../pico2w-indicator/) | CYW43439 GPIO 0 |
+| Pico 2 | [Build the non-wireless indicator](../pico-indicator/) | GP25 |
+
+The **Pi 5 or Mac** performs authorization. The **Pico** only displays the pulse. Its serial response is unauthenticated and cannot prove a physical outcome. Use a dedicated local bench with a trusted USB connection. Never select a different serial device.
 
 Return to the field kit directory containing `kit/` and `package.json`. Set `app` to the absolute path of the built `room-light` binary. Select LIGHT 1 and inspect the package. Set `port` to the confirmed serial path of the dedicated Pico. For a single-host bench, replace the approval and receiver steps with the following commands. Simulation, Pi activity LED and Pico approvals are deliberately distinct.
 
