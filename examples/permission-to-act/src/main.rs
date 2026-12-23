@@ -219,6 +219,10 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!("usage: room-light [--present | init | receive]");
+            eprintln!(
+                "field commands (see README.md for arguments): {}",
+                field::COMMANDS
+            );
             ExitCode::from(64)
         }
     }

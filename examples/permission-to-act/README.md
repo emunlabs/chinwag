@@ -52,6 +52,13 @@ The two test samples in [tests/vectors](tests/vectors) are trimmed cases from C2
 
 ## Follow a field request from proposal to receipt
 
+If you followed a direct link here, start at the repository root and run these two lines in the same shell. Skip this step if you already ran [Try it](#try-it) and are still in the example directory.
+
+```sh
+repo_root="$PWD"
+cd examples/permission-to-act
+```
+
 The second example issues separate ML-DSA-65 test keys for a builder, an approver and a device. The builder signs the selected action. The approver checks the builder, chooses the target and signs a ten-minute authorization containing the package digest and a fresh request ID. The receiver checks both signatures, its own target, the action allowlist, the time window and its local journal. An auditor verifies the device's report against the exact request bytes.
 
 Use this in a disposable lab. Creating a test kit on one machine simulates separation of roles. The `approve` command invokes a software key. It does not prove a human gesture or biometric authentication. Inspect the proposed action before approving it. No device contacts a provider.
