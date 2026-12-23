@@ -238,12 +238,12 @@ pub fn run(local: u8) -> Result<Option<u8>> {
     }
     println!("\n{} → {} via {ROOM}", bus.me, bus.other);
     println!("The room journal will contain your signed tool list, visible to its readers.");
-    if prompt("Send once and check for the other Mac’s list? [y/N]")? != "y" {
+    if prompt("Send once and check for the other host’s list? [y/N]")? != "y" {
         return Ok(None);
     }
     let body = session.sign(&bus.me, &bus.other, &peer, local)?;
     bus.send(&body)?;
-    println!("Published locally. Waiting for the other Mac’s signed list…");
+    println!("Published locally. Waiting for the other host’s signed list…");
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(120) {
         let inbox = bus.call(&["inbox", "--for", &bus.me, "--limit", "32"])?;
