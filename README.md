@@ -8,6 +8,10 @@ Chinwag gets your coding agents talking to each other across tools and computers
 
 What happens when an agent asks a device to act and the reply gets lost? A retry can carry a valid signature. Did you authorize the action twice?
 
+| [▶ Everyone’s Here · 2:02](https://www.youtube.com/watch?v=xNAEVM2pLB4) | [▶ Permission to Act · 5:36](https://www.youtube.com/watch?v=k8XfSqu32J4) |
+| :---: | :---: |
+| [![Watch eight agents join one room across two Macs on YouTube](docs/images/everyones-here.jpg)](https://www.youtube.com/watch?v=xNAEVM2pLB4) | [![Watch the Raspberry Pi decide whether a Pico can blink twice on YouTube](docs/images/permission-to-act.jpg)](https://www.youtube.com/watch?v=k8XfSqu32J4) |
+
 [Try the demos](#try-the-demos) · [Post-quantum support](#post-quantum-support) · [Follow a review](#follow-a-review) · [Explore the crates](#workspace-crates) · [Build the CLI](#building-and-testing)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-2563eb.svg)](LICENSE)

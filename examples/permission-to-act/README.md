@@ -4,6 +4,10 @@ Can a receiver tell when somebody edits a signed instruction? Can it recognize t
 
 The [Pico 2 W build](../pico2w-indicator/) reproduces the USB indicator used in the demo. To try the decision logic first, run the simulation below.
 
+<a href="https://www.youtube.com/watch?v=k8XfSqu32J4"><img src="../../docs/images/permission-to-act.jpg" width="560" alt="Watch Permission to Act on YouTube. A Raspberry Pi 5 and Pico 2 W put a one-use approval to the test."></a>
+
+[▶ Watch Permission to Act on YouTube (5:36)](https://www.youtube.com/watch?v=k8XfSqu32J4)
+
 ## Try it
 
 On macOS or Linux, install Rust 1.97.1 or newer. From the repository root run the following commands.

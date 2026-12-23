@@ -2,6 +2,10 @@
 
 Which AI tools are on this Mac? Which ones are on the other one? Dave asks before looking, shows the local inventory first and lets you decide whether to share it. Try this standalone Rust example without an account, a provider key or a running Chinwag service.
 
+<a href="https://www.youtube.com/watch?v=xNAEVM2pLB4"><img src="../../docs/images/everyones-here.jpg" width="560" alt="Watch Everyone’s Here on YouTube. Eight agents on a Mac Studio and a MacBook Pro."></a>
+
+[▶ Watch Everyone’s Here on YouTube (2:02)](https://www.youtube.com/watch?v=xNAEVM2pLB4)
+
 ## Try it on one Mac
 
 Start at the Chinwag repository root with Rust 1.97.1 and Cargo. Use a new private directory so the example leaves your existing install alone.
