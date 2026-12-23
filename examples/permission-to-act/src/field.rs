@@ -170,17 +170,16 @@ fn approve(output: &str, dir: &Path, target: &str, package: &Path, out: &Path) -
             package_sha256: hash(&wire(&package)?),
         },
     )?;
+    let request = Request {
+        package,
+        authorization,
+    };
+    ledger::new_file(out, &wire(&request)?)?;
     println!(
         "Test {output} for {} on {target} · 10 minutes",
-        package.data.action
+        request.package.data.action
     );
-    ledger::new_file(
-        out,
-        &wire(&Request {
-            package,
-            authorization,
-        })?,
-    )
+    Ok(())
 }
 
 fn valid_window(a: &Authorization, t: u64) -> bool {
