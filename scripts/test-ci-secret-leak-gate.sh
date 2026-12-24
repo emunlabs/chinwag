@@ -60,6 +60,8 @@ assert_blocked_redacted "fname_slhdsa" "keys/synth_slhdsa192s" "synthetic-placeh
 assert_blocked_redacted "fname_xwing" "keys/synth_xwing" "synthetic-placeholder-only" "synthetic-placeholder-only"
 assert_blocked_redacted "fname_key_ext" "keys/synth_pqc.key" "synthetic-placeholder-only" "synthetic-placeholder-only"
 assert_blocked_redacted "fname_pem_ext" "keys/synth_pqc.pem" "synthetic-placeholder-only" "synthetic-placeholder-only"
+assert_blocked_redacted "fname_seed_ext" "keys/seat_mldsa65.seed" "synthetic-placeholder-only" "synthetic-placeholder-only"
+assert_blocked_redacted "fname_hyphen_mldsa" "keys/owner-ml-dsa-65" "synthetic-placeholder-only" "synthetic-placeholder-only"
 
 # Content fixtures (benign file extensions, synthetic non-secret canary strings)
 assert_blocked_redacted "content_pem_mldsa" "docs/sample.txt" \
@@ -81,6 +83,10 @@ assert_blocked_redacted "content_age_secret" "docs/backup.txt" \
   "AGE-SECRET-""KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ" \
   "QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ"
 
+assert_blocked_redacted "content_age_pq_secret" "docs/backup_pq.txt" \
+  "AGE-SECRET-""KEY-PQ-1PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP" \
+  "PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP"
+
 assert_blocked_redacted "content_pqc_json_mldsa" "config/test.json" \
   '{"mldsa65_seed_hex":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}' \
   "0123456789abcdef0123456789abcdef"
@@ -98,4 +104,4 @@ assert_blocked_redacted "content_chinwag_armor" "docs/armor.txt" \
 SYNTHETIC_ARMOR_CANARY_9944" \
   "SYNTHETIC_ARMOR_CANARY_9944"
 
-echo "ALL C1 SYNTHETIC FIXTURE CHECKS PASSED (15/15 blocked + strictly redacted, 0 clean false positives)."
+echo "ALL C1 SYNTHETIC FIXTURE CHECKS PASSED (18/18 blocked + strictly redacted, 0 clean false positives)."
