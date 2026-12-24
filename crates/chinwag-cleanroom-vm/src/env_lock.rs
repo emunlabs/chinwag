@@ -166,30 +166,44 @@ pub struct EnvLockReceiptV2 {
 }
 
 impl EnvLockReceiptV2 {
+    fn is_valid_hex64(s: &str) -> bool {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    }
+
+    fn push_lp_bytes(h: &mut Sha256, bytes: &[u8]) -> Result<(), EnvLockError> {
+        let len = u32::try_from(bytes.len())
+            .map_err(|_| EnvLockError::ReceiptVerification("field exceeds u32 length"))?;
+        h.update(len.to_be_bytes());
+        h.update(bytes);
+        Ok(())
+    }
+
+    /// Unambiguous length-prefixed & count-framed preimage (closes ALISTAIR M-9 map-splicing forgery).
     fn preimage(&self) -> Result<Vec<u8>, EnvLockError> {
         let mut h = Sha256::new();
         h.update(RECEIPT_SIGNING_DOMAIN_V2);
-        h.update(self.schema.as_bytes());
-        h.update(b"\0");
+        Self::push_lp_bytes(&mut h, self.schema.as_bytes())?;
         h.update([u8::from(self.zero_nix_syntax)]);
-        h.update(self.flake_lock_sha256.as_bytes());
-        h.update(b"\0");
-        h.update(self.closure_sha256.as_bytes());
-        h.update(b"\0");
+        Self::push_lp_bytes(&mut h, self.flake_lock_sha256.as_bytes())?;
+        Self::push_lp_bytes(&mut h, self.closure_sha256.as_bytes())?;
+        let nar_count = u32::try_from(self.node_nar_hashes.len())
+            .map_err(|_| EnvLockError::ReceiptVerification("too many node_nar_hashes"))?;
+        h.update(nar_count.to_be_bytes());
         for (k, v) in &self.node_nar_hashes {
-            h.update(k.as_bytes());
-            h.update(b"=");
-            h.update(v.as_bytes());
-            h.update(b"\n");
+            Self::push_lp_bytes(&mut h, k.as_bytes())?;
+            Self::push_lp_bytes(&mut h, v.as_bytes())?;
         }
+        let manifest_count = u32::try_from(self.manifests.len())
+            .map_err(|_| EnvLockError::ReceiptVerification("too many manifests"))?;
+        h.update(manifest_count.to_be_bytes());
         for m in &self.manifests {
-            h.update(m.relative_path.as_bytes());
-            h.update(b":");
-            h.update(m.sha256_hex.as_bytes());
-            h.update(b":");
+            Self::push_lp_bytes(&mut h, m.relative_path.as_bytes())?;
+            Self::push_lp_bytes(&mut h, m.sha256_hex.as_bytes())?;
             h.update(m.size_bytes.to_be_bytes());
         }
-        h.update(self.signer_key_id_hex.as_bytes());
+        Self::push_lp_bytes(&mut h, self.signer_key_id_hex.as_bytes())?;
         let mut out = RECEIPT_SIGNING_DOMAIN_V2.to_vec();
         out.extend_from_slice(&h.finalize());
         Ok(out)
@@ -220,10 +234,29 @@ impl EnvLockReceiptV2 {
         &self,
         expected_signer: &chinwag_pqc::mldsa::MlDsa65PublicKey,
     ) -> Result<(), EnvLockError> {
-        if self.schema != ENV_LOCK_RECEIPT_SCHEMA_V2 || !self.zero_nix_syntax {
+        if self.schema != ENV_LOCK_RECEIPT_SCHEMA_V2
+            || !self.zero_nix_syntax
+            || !Self::is_valid_hex64(&self.flake_lock_sha256)
+            || !Self::is_valid_hex64(&self.closure_sha256)
+            || !Self::is_valid_hex64(&self.signer_key_id_hex)
+        {
             return Err(EnvLockError::ReceiptVerification(
-                "invalid env-lock v2 schema",
+                "invalid env-lock v2 schema or hex digest",
             ));
+        }
+        for (k, v) in &self.node_nar_hashes {
+            if k.is_empty() || v.is_empty() || k.contains('\n') || v.contains('\n') {
+                return Err(EnvLockError::ReceiptVerification(
+                    "invalid node_nar_hashes entry",
+                ));
+            }
+        }
+        for m in &self.manifests {
+            if m.relative_path.is_empty() || !Self::is_valid_hex64(&m.sha256_hex) {
+                return Err(EnvLockError::ReceiptVerification(
+                    "invalid manifest digest record",
+                ));
+            }
         }
         let expected_kid = hex::encode(expected_signer.key_id());
         if !bool::from(
@@ -1840,4 +1873,53 @@ pub fn atomic_write_regular_file(
         let _ = fs::remove_file(&tmp);
         EnvLockError::Io(e.to_string())
     })
+}
+
+#[cfg(test)]
+mod pqc_v2_env_lock_tests {
+    use super::*;
+
+    #[test]
+    fn check_09_env_lock_receipt_v2_roundtrip_and_rejects_map_splicing_forgery() {
+        let seed = chinwag_pqc::mldsa::MlDsa65Seed::from_bytes([0x81; 32]).unwrap();
+        let rogue = chinwag_pqc::mldsa::MlDsa65Seed::from_bytes([0x82; 32]).unwrap();
+        let mut nar_hashes = BTreeMap::new();
+        nar_hashes.insert("a".to_owned(), "h1".to_owned());
+        nar_hashes.insert("b".to_owned(), "h2".to_owned());
+        let compiled = CompiledEnvLock {
+            flake_lock: FlakeLockV7 {
+                nodes: BTreeMap::new(),
+                root: "root".to_owned(),
+                version: 7,
+            },
+            canonical_json: "{}".to_owned(),
+            flake_lock_sha256_hex: "a".repeat(64),
+            closure_sha256_hex: "b".repeat(64),
+            node_nar_hashes: nar_hashes,
+            manifests: vec![ManifestDigestRecord {
+                relative_path: "Cargo.toml".to_owned(),
+                sha256_hex: "c".repeat(64),
+                size_bytes: 512,
+            }],
+        };
+        let receipt = EnvLockReceiptV2::sign_compiled(&compiled, &seed).unwrap();
+        receipt.verify(&seed.verifying_key()).unwrap();
+        assert!(receipt.verify(&rogue.verifying_key()).is_err());
+
+        // ALISTAIR M-9 splicing attack: {"a":"h1","b":"h2"} -> {"a":"h1\nb=h2"} MUST fail!
+        let mut spliced = receipt.clone();
+        spliced.node_nar_hashes.clear();
+        spliced
+            .node_nar_hashes
+            .insert("a".to_owned(), "h1\nb=h2".to_owned());
+        assert!(spliced.verify(&seed.verifying_key()).is_err());
+
+        // Even without '\n', shifting bytes between entries changes length prefixes & fails!
+        let mut shifted = receipt;
+        shifted.node_nar_hashes.clear();
+        shifted
+            .node_nar_hashes
+            .insert("ab".to_owned(), "h1h2".to_owned());
+        assert!(shifted.verify(&seed.verifying_key()).is_err());
+    }
 }

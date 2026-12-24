@@ -667,12 +667,17 @@ fn ticket_preimage(
     out
 }
 
+/// Maximum permitted future clock skew for `SessionResumptionTicketV2.issued_unix_ms` (60s).
+pub const MAX_RESUMPTION_FUTURE_SKEW_MS: u64 = 60_000;
+
 /// Post-Quantum (`ML-DSA-65`) session resumption ticket preserving the exact
-/// 128-packet sliding `ReplayWindow` bitmap across regional blind-relay failover.
+/// 128-packet sliding `ReplayWindow` bitmap across regional blind-relay failover,
+/// with monotonic `ticket_id` anti-rollback protection (ALISTAIR M-11).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionResumptionTicketV2 {
     pub schema: String,
+    pub ticket_id: u64,
     pub peer_id: [u8; 32],
     pub session_epoch: u64,
     pub last_acked_seq: u64,
@@ -685,7 +690,9 @@ pub struct SessionResumptionTicketV2 {
 }
 
 impl SessionResumptionTicketV2 {
+    #[allow(clippy::too_many_arguments)]
     pub fn issue(
+        ticket_id: u64,
         peer_id: [u8; 32],
         session_epoch: u64,
         replay_window: &ReplayWindow,
@@ -694,9 +701,9 @@ impl SessionResumptionTicketV2 {
         ttl_ms: u64,
         issuer_seed: &chinwag_pqc::mldsa::MlDsa65Seed,
     ) -> Result<Self, FailoverError> {
-        if session_epoch == 0 || ttl_ms == 0 {
+        if ticket_id == 0 || session_epoch == 0 || ttl_ms == 0 {
             return Err(FailoverError::ResumptionRejected(
-                "session_epoch and ttl_ms must be non-zero",
+                "ticket_id, session_epoch, and ttl_ms must be non-zero",
             ));
         }
         let last_acked_seq = replay_window.highest_seq();
@@ -704,6 +711,7 @@ impl SessionResumptionTicketV2 {
         let expires_unix_ms = issued_unix_ms.saturating_add(ttl_ms);
         let issuer_key_id = issuer_seed.verifying_key().key_id();
         let preimage = ticket_preimage_v2(
+            ticket_id,
             &peer_id,
             session_epoch,
             last_acked_seq,
@@ -718,6 +726,7 @@ impl SessionResumptionTicketV2 {
             .map_err(|_| FailoverError::ResumptionRejected("ML-DSA-65 signing failed"))?;
         Ok(Self {
             schema: "chinwag.swarm.session-resumption.v2".into(),
+            ticket_id,
             peer_id,
             session_epoch,
             last_acked_seq,
@@ -730,15 +739,19 @@ impl SessionResumptionTicketV2 {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn verify_and_resume(
         &self,
         expected_issuer: &chinwag_pqc::mldsa::MlDsa65PublicKey,
         expected_peer_id: &[u8; 32],
         expected_transcript_sha256: &[u8; 32],
         min_session_epoch: u64,
+        min_ticket_id: u64,
+        min_highest_seq: u64,
         now_unix_ms: u64,
     ) -> Result<ReplayWindow, FailoverError> {
         if self.schema != "chinwag.swarm.session-resumption.v2"
+            || self.ticket_id == 0
             || self.session_epoch == 0
             || self.session_epoch < min_session_epoch
         {
@@ -746,9 +759,17 @@ impl SessionResumptionTicketV2 {
                 "invalid schema or stale session_epoch",
             ));
         }
-        if now_unix_ms > self.expires_unix_ms || self.expires_unix_ms <= self.issued_unix_ms {
+        if self.ticket_id <= min_ticket_id || self.last_acked_seq < min_highest_seq {
             return Err(FailoverError::ResumptionRejected(
-                "session resumption ticket v2 expired",
+                "resumption ticket replay or replay-window rollback detected",
+            ));
+        }
+        if now_unix_ms > self.expires_unix_ms
+            || self.expires_unix_ms <= self.issued_unix_ms
+            || self.issued_unix_ms > now_unix_ms.saturating_add(MAX_RESUMPTION_FUTURE_SKEW_MS)
+        {
+            return Err(FailoverError::ResumptionRejected(
+                "session resumption ticket v2 expired or future-dated",
             ));
         }
         if !bool::from(self.issuer_key_id.ct_eq(&expected_issuer.key_id())) {
@@ -773,6 +794,7 @@ impl SessionResumptionTicketV2 {
         let sig = chinwag_pqc::mldsa::MlDsa65Signature::from_b64url(&self.signature_mldsa65_b64url)
             .map_err(|_| FailoverError::ResumptionRejected("malformed ML-DSA-65 signature"))?;
         let preimage = ticket_preimage_v2(
+            self.ticket_id,
             &self.peer_id,
             self.session_epoch,
             self.last_acked_seq,
@@ -791,6 +813,7 @@ impl SessionResumptionTicketV2 {
 
 #[allow(clippy::too_many_arguments)]
 fn ticket_preimage_v2(
+    ticket_id: u64,
     peer_id: &[u8; 32],
     session_epoch: u64,
     last_acked_seq: u64,
@@ -800,8 +823,9 @@ fn ticket_preimage_v2(
     expires_unix_ms: u64,
     issuer_key_id: &[u8; 32],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(RESUMPTION_TICKET_V2_DOMAIN.len() + 144);
+    let mut out = Vec::with_capacity(RESUMPTION_TICKET_V2_DOMAIN.len() + 152);
     out.extend_from_slice(RESUMPTION_TICKET_V2_DOMAIN);
+    out.extend_from_slice(&ticket_id.to_be_bytes());
     out.extend_from_slice(peer_id);
     out.extend_from_slice(&session_epoch.to_be_bytes());
     out.extend_from_slice(&last_acked_seq.to_be_bytes());
@@ -1006,11 +1030,12 @@ mod tests {
         win.record_verified(1).unwrap();
         win.record_verified(3).unwrap();
 
-        let ticket =
-            SessionResumptionTicketV2::issue(peer_id, 5, &win, transcript, now_ms, 60_000, &seed)
-                .unwrap();
-        let mut resumed = ticket
-            .verify_and_resume(&pk, &peer_id, &transcript, 5, now_ms + 500)
+        let ticket1 = SessionResumptionTicketV2::issue(
+            1, peer_id, 5, &win, transcript, now_ms, 60_000, &seed,
+        )
+        .unwrap();
+        let mut resumed = ticket1
+            .verify_and_resume(&pk, &peer_id, &transcript, 5, 0, 0, now_ms + 500)
             .unwrap();
         assert_eq!(
             resumed.check_unseen(1),
@@ -1022,22 +1047,48 @@ mod tests {
         );
         resumed.record_verified(2).unwrap();
         resumed.record_verified(4).unwrap();
+
+        // M-11: replaying ticket1 after ticket_id=1 / highest_seq=4 MUST fail closed!
         assert!(
-            ticket
+            ticket1
+                .verify_and_resume(&pk, &peer_id, &transcript, 5, 1, 4, now_ms + 600)
+                .is_err()
+        );
+        // M-11: future-dated ticket (> now + 60s) MUST fail closed!
+        let future_ticket = SessionResumptionTicketV2::issue(
+            2,
+            peer_id,
+            5,
+            &resumed,
+            transcript,
+            now_ms + 120_000,
+            60_000,
+            &seed,
+        )
+        .unwrap();
+        assert!(
+            future_ticket
+                .verify_and_resume(&pk, &peer_id, &transcript, 5, 1, 4, now_ms + 600)
+                .is_err()
+        );
+        assert!(
+            ticket1
                 .verify_and_resume(
                     &rogue.verifying_key(),
                     &peer_id,
                     &transcript,
                     5,
+                    0,
+                    0,
                     now_ms + 500
                 )
                 .is_err()
         );
-        let mut tampered = ticket;
+        let mut tampered = ticket1;
         tampered.session_epoch = 6;
         assert!(
             tampered
-                .verify_and_resume(&pk, &peer_id, &transcript, 5, now_ms + 500)
+                .verify_and_resume(&pk, &peer_id, &transcript, 5, 0, 0, now_ms + 500)
                 .is_err()
         );
     }
