@@ -269,3 +269,17 @@ fn verified_hold_does_not_emit_an_inventory() {
     assert_eq!(out["retry_allowed"], false);
     assert!(out.get("evidence_inventory").is_none());
 }
+
+#[test]
+fn bound_report_count_before_collapsing_duplicate_copies() {
+    let tmp = fixture();
+    let mut args = vec!["audit-json", "trust", "request"];
+    args.extend(["first"; 64]);
+    let out: Value = serde_json::from_slice(&run(tmp.path(), &args, 0)).unwrap();
+    assert_eq!(out["reports"]["duplicates"], 63);
+    assert_eq!(out["reports"]["verified"], 1);
+    args.push("first");
+    let out: Value = serde_json::from_slice(&run(tmp.path(), &args, 4)).unwrap();
+    assert_eq!(out["device_finding"], "INVALID");
+    assert!(out.get("evidence_inventory").is_none());
+}

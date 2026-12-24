@@ -39,6 +39,10 @@ printf '%s\n' "$digest"
 
 The queued file is `<digest>.sha256`. Its entire contents are 64 lowercase hex digits and one newline. Keep the original evidence separately. For a split deployment, transfer the queue entry to the trusted operator host through an authenticated channel and check the digest against your original record.
 
+## Compare a set of signed reports
+
+The [field audit](../permission-to-act/AUDIT.md#compare-a-fingerprint-offline) verifies the request and reports before queuing one deterministic inventory fingerprint. The queue itself does no signature verification.
+
 ## Publish one fingerprint
 
 This step writes to a remote repository. Use a trusted checkout, Node.js 20+, Git at `/usr/bin/git`, and the Wrangler CLI on your PATH. Sign in to Wrangler on the operator host with a single account authorized to read the repository and manage its access tokens. The command passes only HOME and PATH to Node. Choose an existing private namespace and repository. Confirm who can read them. Publishing reveals the digest and Git metadata.
