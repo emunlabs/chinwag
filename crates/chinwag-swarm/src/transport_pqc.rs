@@ -131,6 +131,24 @@ pub enum BlindTransportError {
     OuterCarrierNotPqReady,
 }
 
+/// Inspects a live `iroh` QUIC connection's rustls `HandshakeData` and enforces that the
+/// negotiated outer key exchange group is post-quantum hybrid `X25519MLKEM768` (`0x11ec`),
+/// closing `CHWG-PQC-01` Check #11 (`Codex M-01` / `ALISTAIR #1`).
+pub fn verify_iroh_connection_pq_kx(
+    conn: &iroh::endpoint::Connection,
+) -> Result<rustls::NamedGroup, BlindTransportError> {
+    let data = conn
+        .handshake_data()
+        .ok_or(BlindTransportError::OuterCarrierNotPqReady)?;
+    let hs = data
+        .downcast::<noq_proto::crypto::rustls::HandshakeData>()
+        .map_err(|_| BlindTransportError::OuterCarrierNotPqReady)?;
+    match hs.negotiated_key_exchange_group {
+        Some(rustls::NamedGroup::X25519MLKEM768) => Ok(rustls::NamedGroup::X25519MLKEM768),
+        _ => Err(BlindTransportError::OuterCarrierNotPqReady),
+    }
+}
+
 /// Canonical inner operation frame sealed inside `CHWGHPKE` v3 ciphertext.
 #[derive(Clone, PartialEq, Eq)]
 pub struct FramedOperationEnvelopeV3 {
@@ -872,6 +890,9 @@ mod tests {
                 .unwrap();
             let conn = incoming.await.unwrap();
             assert_eq!(conn.alpn(), BLIND_PQC_V3_ALPN);
+            let srv_kx = verify_iroh_connection_pq_kx(&conn)
+                .expect("live server iroh QUIC connection must negotiate X25519MLKEM768");
+            assert_eq!(srv_kx, rustls::NamedGroup::X25519MLKEM768);
 
             let mut received_frames = Vec::new();
             for _ in 0..wire_frames.len() {
@@ -894,6 +915,9 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        let cli_kx = verify_iroh_connection_pq_kx(&conn)
+            .expect("live client iroh QUIC connection must negotiate X25519MLKEM768");
+        assert_eq!(cli_kx, rustls::NamedGroup::X25519MLKEM768);
         for (_ok, _is_mlkem, frame) in &send_frames {
             let mut send = conn.open_uni().await.unwrap();
             send.write_all(frame).await.unwrap();
@@ -1021,8 +1045,8 @@ mod tests {
         );
         assert_eq!(resumed_transport.decap_count(), 1);
         println!(
-            "CHECK_11_BLIND_IROH_V3_OK ops=6 xwing_hdr={} mlkem_hdr={} adversarial_rejected=5 extra_decaps=0 resumed_seq=7",
-            CHWGHPKE_V3_XWING_HEADER_BYTES, CHWGHPKE_V3_MLKEM768_HEADER_BYTES
+            "CHECK_11_BLIND_IROH_V3_OK ops=6 xwing_hdr={} mlkem_hdr={} adversarial_rejected=5 extra_decaps=0 resumed_seq=7 iroh_live_kx={:?}",
+            CHWGHPKE_V3_XWING_HEADER_BYTES, CHWGHPKE_V3_MLKEM768_HEADER_BYTES, cli_kx
         );
     }
 }
