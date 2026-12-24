@@ -10,11 +10,10 @@
 //! fence cooperating writers across every reopen of the store.
 //! Authorization and projection semantics remain the writer's responsibility.
 
+use crate::task_lock::Exclusive;
 use crate::task_ref::{MAX_REV_COUNTER, validate_task_source_id, validate_workspace_id};
 use crate::task_source_path::{MAX_SOURCE_FILE_BYTES, validate_enrolled_relative_path};
-use rustix::fs::{
-    AtFlags, FileType, FlockOperation, Mode, OFlags, Stat, flock, fstat, openat, statat,
-};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat, fstat, openat, statat};
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -52,6 +51,26 @@ pub enum JournalError {
     IdentityChanged,
     SymlinkRejected,
     HardlinkRejected,
+}
+
+fn lock_error(error: rustix::io::Errno) -> JournalError {
+    if error == rustix::io::Errno::WOULDBLOCK {
+        JournalError::LockUnavailable
+    } else {
+        JournalError::Io(error.into())
+    }
+}
+
+#[test]
+fn only_real_contention_maps_to_busy() {
+    use rustix::io::Errno;
+    assert!(matches!(
+        lock_error(Errno::WOULDBLOCK),
+        JournalError::LockUnavailable
+    ));
+    assert!(
+        matches!(lock_error(Errno::BADF), JournalError::Io(e) if e.raw_os_error() == Some(Errno::BADF.raw_os_error()))
+    );
 }
 
 impl fmt::Display for JournalError {
@@ -442,8 +461,9 @@ fn check_regular(stat: &Stat, uid: u32, private: bool) -> Result<FileSnapshot, J
 /// this journal, and a second open in the same process must contend normally.
 #[derive(Debug)]
 pub struct Journal {
-    directory: File,
-    file: File,
+    // Release the file before its enclosing directory lock.
+    file: Exclusive,
+    directory: Exclusive,
     name: String,
     uid: u32,
     directory_identity: (u64, u64),
@@ -479,8 +499,7 @@ impl Journal {
         if (parent.dev, parent.ino) != (caller_directory.dev, caller_directory.ino) {
             return Err(JournalError::IdentityChanged);
         }
-        flock(&retained, FlockOperation::NonBlockingLockExclusive)
-            .map_err(|_| JournalError::LockUnavailable)?;
+        let retained = Exclusive::acquire(retained).map_err(lock_error)?;
         let file = File::from(
             openat(
                 &retained,
@@ -495,8 +514,7 @@ impl Journal {
             )
             .map_err(fs_error)?,
         );
-        flock(&file, FlockOperation::NonBlockingLockExclusive)
-            .map_err(|_| JournalError::LockUnavailable)?;
+        let file = Exclusive::acquire(file).map_err(lock_error)?;
         let snapshot = check_regular(&fstat(&file).map_err(fs_error)?, expected_uid, true)?;
         if snapshot.size > MAX_JOURNAL_FILE_BYTES {
             return Err(JournalError::JournalSizeLimitExceeded);
@@ -537,7 +555,7 @@ impl Journal {
         let mut total = 0_u64;
         loop {
             let remaining = (MAX_JOURNAL_FILE_BYTES + 1 - total).min(buffer.len() as u64) as usize;
-            let count = self.file.read(&mut buffer[..remaining])?;
+            let count = (&*self.file).read(&mut buffer[..remaining])?;
             if count == 0 {
                 break;
             }
@@ -803,7 +821,7 @@ impl Journal {
             .filter(|size| *size <= MAX_JOURNAL_FILE_BYTES)
             .ok_or(JournalError::JournalSizeLimitExceeded)?;
         let write_result = (|| {
-            self.file.write_all(&bytes)?;
+            (&*self.file).write_all(&bytes)?;
             self.file.sync_all()?;
             self.directory.sync_all()?;
             self.verify_binding(new_size)

@@ -10,10 +10,9 @@
 //! The caller must additionally preserve the authority directory's binding in
 //! the wider workspace namespace; an fd alone cannot detect a pathname rename.
 
+use crate::task_lock::Exclusive;
 use crate::task_write_journal::{JournalError as WriterJournalError, strict_json_object};
-use rustix::fs::{
-    AtFlags, FileType, FlockOperation, Mode, OFlags, Stat, flock, fstat, openat, statat,
-};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat, fstat, openat, statat};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -69,6 +68,14 @@ impl From<io::Error> for SchedulerJournalError {
 fn fs_error(error: rustix::io::Errno) -> SchedulerJournalError {
     if error == rustix::io::Errno::LOOP {
         SchedulerJournalError::SymlinkRejected
+    } else {
+        SchedulerJournalError::Io(error.into())
+    }
+}
+
+fn lock_error(error: rustix::io::Errno) -> SchedulerJournalError {
+    if error == rustix::io::Errno::WOULDBLOCK {
+        SchedulerJournalError::LockUnavailable
     } else {
         SchedulerJournalError::Io(error.into())
     }
@@ -151,8 +158,9 @@ fn validate_record(record: &[u8]) -> Result<(), SchedulerJournalError> {
 #[derive(Debug)]
 pub(crate) struct SchedulerJournal {
     filename: &'static str,
-    directory: File,
-    file: File,
+    // Release the journal file before its enclosing directory lock.
+    file: Exclusive,
+    directory: Exclusive,
     uid: u32,
     directory_identity: (u64, u64),
     file_identity: (u64, u64),
@@ -202,8 +210,7 @@ impl SchedulerJournal {
         if (original.dev, original.ino) != (parent.dev, parent.ino) {
             return Err(SchedulerJournalError::IdentityChanged);
         }
-        flock(&retained, FlockOperation::NonBlockingLockExclusive)
-            .map_err(|_| SchedulerJournalError::LockUnavailable)?;
+        let retained = Exclusive::acquire(retained).map_err(lock_error)?;
         let file = File::from(
             openat(
                 &retained,
@@ -218,8 +225,7 @@ impl SchedulerJournal {
             )
             .map_err(fs_error)?,
         );
-        flock(&file, FlockOperation::NonBlockingLockExclusive)
-            .map_err(|_| SchedulerJournalError::LockUnavailable)?;
+        let file = Exclusive::acquire(file).map_err(lock_error)?;
         let snapshot = regular_snapshot(&fstat(&file).map_err(fs_error)?, expected_uid)?;
         if snapshot.size > MAX_SCHEDULER_FILE_BYTES {
             return Err(SchedulerJournalError::FileLimit);
@@ -259,7 +265,7 @@ impl SchedulerJournal {
         let mut total = 0_u64;
         loop {
             let remaining = (MAX_SCHEDULER_FILE_BYTES + 1 - total).min(chunk.len() as u64) as usize;
-            let count = self.file.read(&mut chunk[..remaining])?;
+            let count = (&*self.file).read(&mut chunk[..remaining])?;
             if count == 0 {
                 break;
             }
@@ -362,12 +368,12 @@ impl SchedulerJournal {
             #[cfg(test)]
             if self.fail_after_partial_write {
                 self.fail_after_partial_write = false;
-                self.file.write_all(&line[..1])?;
+                (&*self.file).write_all(&line[..1])?;
                 return Err(SchedulerJournalError::Io(io::Error::other(
                     "injected uncertain partial append",
                 )));
             }
-            self.file.write_all(&line)?;
+            (&*self.file).write_all(&line)?;
             self.file.sync_all()?;
             self.directory.sync_all()?;
             self.verify_size(new_size)
@@ -389,6 +395,8 @@ impl SchedulerJournal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustix::fs::{FlockOperation, flock};
+    use rustix::io::Errno;
     use std::fs::{self, OpenOptions};
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 
@@ -408,6 +416,63 @@ mod tests {
             .unwrap();
         file.write_all(bytes).unwrap();
         file.sync_all().unwrap();
+    }
+
+    #[test]
+    fn only_real_contention_maps_to_busy() {
+        assert!(matches!(
+            lock_error(Errno::WOULDBLOCK),
+            SchedulerJournalError::LockUnavailable
+        ));
+        for errno in [Errno::BADF, Errno::IO] {
+            assert!(matches!(
+                lock_error(errno),
+                SchedulerJournalError::Io(e) if e.raw_os_error() == Some(errno.raw_os_error())
+            ));
+        }
+    }
+
+    #[test]
+    fn owner_releases_both_locks_while_duplicates_remain_open() {
+        let (temp, directory, uid) = store();
+        let owner = SchedulerJournal::open(&directory, uid).unwrap();
+        // Model a concurrent spawn retaining the owner's open descriptions.
+        let inherited = (
+            owner.file.try_clone().unwrap(),
+            owner.directory.try_clone().unwrap(),
+        );
+        let file = File::open(temp.path().join(SCHEDULER_JOURNAL_FILE_NAME)).unwrap();
+        assert_eq!(
+            flock(&file, FlockOperation::NonBlockingLockExclusive),
+            Err(Errno::WOULDBLOCK)
+        );
+        assert!(matches!(
+            SchedulerJournal::open_resource_leases(&directory, uid),
+            Err(SchedulerJournalError::LockUnavailable)
+        ));
+        drop(owner);
+        let next = SchedulerJournal::open(&directory, uid).unwrap();
+        drop(inherited);
+        assert!(matches!(
+            SchedulerJournal::open(&directory, uid),
+            Err(SchedulerJournalError::LockUnavailable)
+        ));
+        next.verify().unwrap();
+    }
+
+    #[test]
+    fn busy_file_leaves_directory_available_for_resource_leases() {
+        let (temp, directory, uid) = store();
+        write_raw(&temp, b"{}\n");
+        let file = File::open(temp.path().join(SCHEDULER_JOURNAL_FILE_NAME)).unwrap();
+        flock(&file, FlockOperation::NonBlockingLockExclusive).unwrap();
+        assert!(matches!(
+            SchedulerJournal::open(&directory, uid),
+            Err(SchedulerJournalError::LockUnavailable)
+        ));
+        let leases = SchedulerJournal::open_resource_leases(&directory, uid).unwrap();
+        leases.verify().unwrap();
+        flock(&file, FlockOperation::Unlock).unwrap();
     }
 
     #[test]
