@@ -247,6 +247,13 @@ async fn dispatch_pqc_v3_operation(
     payload: Vec<u8>,
     params: &PqcForwardParams<'_>,
 ) -> Result<(PqcOperationAck, Vec<u8>), FederationFailure> {
+    use subtle::ConstantTimeEq;
+    if matches!(
+        params.operation,
+        ActiveOperationKind::BusForward | ActiveOperationKind::ReleaseSync
+    ) {
+        return Err(FederationFailure::TransferOrAckRefused);
+    }
     let expected_sha = hex::encode(Sha256::digest(&payload));
     let envelope =
         FramedOperationEnvelopeV3::new(params.operation, room_or_topic, correlation_id, payload)
@@ -272,7 +279,7 @@ async fn dispatch_pqc_v3_operation(
         if !ack.ok
             || ack.operation != params.operation.label()
             || ack.correlation_id != correlation_id
-            || ack.payload_sha256 != expected_sha
+            || !bool::from(ack.payload_sha256.as_bytes().ct_eq(expected_sha.as_bytes()))
             || ack.daemon_endpoint_id != expected_peer.to_string()
         {
             return Err(());
@@ -415,6 +422,10 @@ where
     else {
         return Err("expected_federate_frame");
     };
+    if opened.envelope.room_or_topic != message.room || opened.envelope.correlation_id != message.id
+    {
+        return Err("envelope_metadata_mismatch");
+    }
     let sig_ok =
         verify_bus_message_policy_with_legacy(&message, roster, policy, now_unix, legacy_verify)
             .is_ok();
@@ -478,6 +489,11 @@ where
             else {
                 return Err("expected_federate_frame");
             };
+            if opened.envelope.room_or_topic != message.room
+                || opened.envelope.correlation_id != message.id
+            {
+                return Err("envelope_metadata_mismatch");
+            }
             let sig_ok = verify_bus_message_policy_with_legacy(
                 &message,
                 roster,

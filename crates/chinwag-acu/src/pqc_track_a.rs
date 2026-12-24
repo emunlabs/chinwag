@@ -2328,4 +2328,88 @@ mod tests {
         );
         assert_eq!(rpc.decap_count(), 0);
     }
+
+    #[test]
+    fn check_18_negative_adopt_profile_drop_and_inline_sidecar_mismatch_fail_closed() {
+        let mldsa_acu = MlDsa65Seed::from_bytes([0x91; 32]).unwrap();
+        let mlkem_a = KemSeed::from_bytes(HpkeKemSuite::MlKem768, [0x92; 32]).unwrap();
+
+        // 1. Codex M-04 negative regression: deserialized guard with StaticNoEvolutionRejected
+        // MUST be refused by adopt_preexisting_object before any state creation!
+        let bad_guard_json = r#"{"active_profile":"StaticNoEvolutionRejected","min_policy_epoch_floor":1,"transitions_applied":0}"#;
+        let bad_guard: AcuProfileTransitionGuard = serde_json::from_str(bad_guard_json).unwrap();
+        assert!(matches!(
+            AcuObjectLifecycleStore::adopt_preexisting_object(
+                BASELINE_3020A812_EP1_WIRE.to_vec(),
+                bad_guard,
+                DEFAULT_CISO_ACU_ID,
+                &mldsa_acu,
+            ),
+            Err(AcuTrackAError::DynamicPolicyEvolutionDropRefused)
+        ));
+
+        // 2. ALISTAIR #4 negative regression: apply_evolution MUST reject a sidecar with
+        // mismatched policy_epoch or object_digest inline BEFORE mutating state!
+        let mut store = AcuObjectLifecycleStore::adopt_preexisting_object(
+            BASELINE_3020A812_EP1_WIRE.to_vec(),
+            AcuProfileTransitionGuard::new(AcuTrackAProfile::TrackAStrictPqc, 1).unwrap(),
+            DEFAULT_CISO_ACU_ID,
+            &mldsa_acu,
+        )
+        .unwrap();
+        let p = store.payload().unwrap();
+        let valid_sidecar = PureMlKem768NonAcuSidecar::create(
+            &p,
+            &[("branch:alpha", &mlkem_a.public_key())],
+            &[0x44; 32],
+        )
+        .unwrap();
+        store.attach_sidecar(valid_sidecar).unwrap();
+
+        let pre_version = store.committed_version();
+        let pre_epoch = store.payload().unwrap().acu_ciphertext.policy_epoch;
+        let lease = store.acquire_writer_lease(DEFAULT_CISO_ACU_ID).unwrap();
+        let res_bad_epoch = store.apply_evolution(
+            &lease,
+            "op-bad-sidecar-epoch",
+            "params:bad-epoch",
+            PolicyEvolutionKind::EmergencyLock,
+            &mldsa_acu,
+            |_payload, sc| {
+                if let Some(cur) = sc.as_mut() {
+                    cur.policy_epoch = cur.policy_epoch.saturating_add(99);
+                }
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            res_bad_epoch,
+            Err(AcuTrackAError::PureMlKem768SidecarFailed)
+        ));
+        assert_eq!(store.committed_version(), pre_version);
+        assert_eq!(
+            store.payload().unwrap().acu_ciphertext.policy_epoch,
+            pre_epoch
+        );
+
+        let res_bad_digest = store.apply_evolution(
+            &lease,
+            "op-bad-sidecar-digest",
+            "params:bad-digest",
+            PolicyEvolutionKind::EmergencyLock,
+            &mldsa_acu,
+            |_payload, sc| {
+                if let Some(cur) = sc.as_mut() {
+                    cur.object_digest_hex = "00".repeat(32);
+                }
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            res_bad_digest,
+            Err(AcuTrackAError::PureMlKem768SidecarFailed)
+        ));
+        assert_eq!(store.committed_version(), pre_version);
+        store.release_writer_lease(&lease).unwrap();
+    }
 }
