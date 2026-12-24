@@ -50,6 +50,7 @@ mod owner_http;
 mod owner_lifecycle;
 #[cfg(unix)]
 pub mod owner_supervisor;
+pub mod pqc_v2;
 #[cfg(unix)]
 pub mod preparation;
 #[cfg(unix)]

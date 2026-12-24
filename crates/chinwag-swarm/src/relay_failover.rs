@@ -40,6 +40,7 @@ pub const MAX_OUTAGE_COOLDOWN_MS: u64 = 30_000;
 pub const FAILURE_SCORE_PENALTY_MS: u64 = 250;
 
 const RESUMPTION_TICKET_DOMAIN: &[u8] = b"chinwag-swarm-session-resumption/v1\0";
+const RESUMPTION_TICKET_V2_DOMAIN: &[u8] = b"chinwag-swarm-session-resumption/v2/mldsa65\0";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FailoverError {
@@ -666,6 +667,152 @@ fn ticket_preimage(
     out
 }
 
+/// Post-Quantum (`ML-DSA-65`) session resumption ticket preserving the exact
+/// 128-packet sliding `ReplayWindow` bitmap across regional blind-relay failover.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionResumptionTicketV2 {
+    pub schema: String,
+    pub peer_id: [u8; 32],
+    pub session_epoch: u64,
+    pub last_acked_seq: u64,
+    pub seen_bitmap_hex: String,
+    pub transcript_sha256: [u8; 32],
+    pub issued_unix_ms: u64,
+    pub expires_unix_ms: u64,
+    pub issuer_key_id: [u8; 32],
+    pub signature_mldsa65_b64url: String,
+}
+
+impl SessionResumptionTicketV2 {
+    pub fn issue(
+        peer_id: [u8; 32],
+        session_epoch: u64,
+        replay_window: &ReplayWindow,
+        transcript_sha256: [u8; 32],
+        issued_unix_ms: u64,
+        ttl_ms: u64,
+        issuer_seed: &chinwag_pqc::mldsa::MlDsa65Seed,
+    ) -> Result<Self, FailoverError> {
+        if session_epoch == 0 || ttl_ms == 0 {
+            return Err(FailoverError::ResumptionRejected(
+                "session_epoch and ttl_ms must be non-zero",
+            ));
+        }
+        let last_acked_seq = replay_window.highest_seq();
+        let seen_bitmap = replay_window.seen_bitmap();
+        let expires_unix_ms = issued_unix_ms.saturating_add(ttl_ms);
+        let issuer_key_id = issuer_seed.verifying_key().key_id();
+        let preimage = ticket_preimage_v2(
+            &peer_id,
+            session_epoch,
+            last_acked_seq,
+            seen_bitmap,
+            &transcript_sha256,
+            issued_unix_ms,
+            expires_unix_ms,
+            &issuer_key_id,
+        );
+        let sig = issuer_seed
+            .sign_raw(&preimage)
+            .map_err(|_| FailoverError::ResumptionRejected("ML-DSA-65 signing failed"))?;
+        Ok(Self {
+            schema: "chinwag.swarm.session-resumption.v2".into(),
+            peer_id,
+            session_epoch,
+            last_acked_seq,
+            seen_bitmap_hex: hex::encode(seen_bitmap.to_be_bytes()),
+            transcript_sha256,
+            issued_unix_ms,
+            expires_unix_ms,
+            issuer_key_id,
+            signature_mldsa65_b64url: sig.to_b64url(),
+        })
+    }
+
+    pub fn verify_and_resume(
+        &self,
+        expected_issuer: &chinwag_pqc::mldsa::MlDsa65PublicKey,
+        expected_peer_id: &[u8; 32],
+        expected_transcript_sha256: &[u8; 32],
+        min_session_epoch: u64,
+        now_unix_ms: u64,
+    ) -> Result<ReplayWindow, FailoverError> {
+        if self.schema != "chinwag.swarm.session-resumption.v2"
+            || self.session_epoch == 0
+            || self.session_epoch < min_session_epoch
+        {
+            return Err(FailoverError::ResumptionRejected(
+                "invalid schema or stale session_epoch",
+            ));
+        }
+        if now_unix_ms > self.expires_unix_ms || self.expires_unix_ms <= self.issued_unix_ms {
+            return Err(FailoverError::ResumptionRejected(
+                "session resumption ticket v2 expired",
+            ));
+        }
+        if !bool::from(self.issuer_key_id.ct_eq(&expected_issuer.key_id())) {
+            return Err(FailoverError::ResumptionRejected(
+                "issuer ML-DSA-65 key_id mismatch",
+            ));
+        }
+        if !bool::from(self.peer_id.ct_eq(expected_peer_id)) {
+            return Err(FailoverError::ResumptionRejected("peer_id mismatch"));
+        }
+        if !bool::from(self.transcript_sha256.ct_eq(expected_transcript_sha256)) {
+            return Err(FailoverError::ResumptionRejected(
+                "session transcript SHA-256 mismatch",
+            ));
+        }
+        let bitmap_raw = hex::decode(&self.seen_bitmap_hex)
+            .map_err(|_| FailoverError::ResumptionRejected("malformed seen_bitmap_hex"))?;
+        let bitmap_arr: [u8; 16] = bitmap_raw
+            .try_into()
+            .map_err(|_| FailoverError::ResumptionRejected("seen_bitmap_hex must be 16 bytes"))?;
+        let seen_bitmap = u128::from_be_bytes(bitmap_arr);
+        let sig = chinwag_pqc::mldsa::MlDsa65Signature::from_b64url(&self.signature_mldsa65_b64url)
+            .map_err(|_| FailoverError::ResumptionRejected("malformed ML-DSA-65 signature"))?;
+        let preimage = ticket_preimage_v2(
+            &self.peer_id,
+            self.session_epoch,
+            self.last_acked_seq,
+            seen_bitmap,
+            &self.transcript_sha256,
+            self.issued_unix_ms,
+            self.expires_unix_ms,
+            &self.issuer_key_id,
+        );
+        expected_issuer.verify_raw(&preimage, &sig).map_err(|_| {
+            FailoverError::ResumptionRejected("ML-DSA-65 verify rejected ticket v2")
+        })?;
+        ReplayWindow::from_state(self.last_acked_seq, seen_bitmap)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ticket_preimage_v2(
+    peer_id: &[u8; 32],
+    session_epoch: u64,
+    last_acked_seq: u64,
+    seen_bitmap: u128,
+    transcript_sha256: &[u8; 32],
+    issued_unix_ms: u64,
+    expires_unix_ms: u64,
+    issuer_key_id: &[u8; 32],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(RESUMPTION_TICKET_V2_DOMAIN.len() + 144);
+    out.extend_from_slice(RESUMPTION_TICKET_V2_DOMAIN);
+    out.extend_from_slice(peer_id);
+    out.extend_from_slice(&session_epoch.to_be_bytes());
+    out.extend_from_slice(&last_acked_seq.to_be_bytes());
+    out.extend_from_slice(&seen_bitmap.to_be_bytes());
+    out.extend_from_slice(transcript_sha256);
+    out.extend_from_slice(&issued_unix_ms.to_be_bytes());
+    out.extend_from_slice(&expires_unix_ms.to_be_bytes());
+    out.extend_from_slice(issuer_key_id);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -842,6 +989,55 @@ mod tests {
         assert!(
             tampered
                 .verify_and_resume(&pk, &peer_id, &transcript, 3, now_ms + 100)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn check_09_session_resumption_ticket_v2_mldsa65_preserves_replay_bitmap() {
+        let seed = chinwag_pqc::mldsa::MlDsa65Seed::from_bytes([0x78u8; 32]).unwrap();
+        let rogue = chinwag_pqc::mldsa::MlDsa65Seed::from_bytes([0x79u8; 32]).unwrap();
+        let pk = seed.verifying_key();
+        let peer_id = [0x12u8; 32];
+        let transcript = [0xabu8; 32];
+        let now_ms = 1_798_000_000_000u64;
+
+        let mut win = ReplayWindow::new();
+        win.record_verified(1).unwrap();
+        win.record_verified(3).unwrap();
+
+        let ticket =
+            SessionResumptionTicketV2::issue(peer_id, 5, &win, transcript, now_ms, 60_000, &seed)
+                .unwrap();
+        let mut resumed = ticket
+            .verify_and_resume(&pk, &peer_id, &transcript, 5, now_ms + 500)
+            .unwrap();
+        assert_eq!(
+            resumed.check_unseen(1),
+            Err(FailoverError::DuplicateReplay(1))
+        );
+        assert_eq!(
+            resumed.check_unseen(3),
+            Err(FailoverError::DuplicateReplay(3))
+        );
+        resumed.record_verified(2).unwrap();
+        resumed.record_verified(4).unwrap();
+        assert!(
+            ticket
+                .verify_and_resume(
+                    &rogue.verifying_key(),
+                    &peer_id,
+                    &transcript,
+                    5,
+                    now_ms + 500
+                )
+                .is_err()
+        );
+        let mut tampered = ticket;
+        tampered.session_epoch = 6;
+        assert!(
+            tampered
+                .verify_and_resume(&pk, &peer_id, &transcript, 5, now_ms + 500)
                 .is_err()
         );
     }

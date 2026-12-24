@@ -16,6 +16,7 @@ base64 = "=0.22.1"
 blake3 = "=1.8.7"
 chinwag-editor-config-private = { path = "../chinwag-editor-config" }
 chinwag-mcp-private-anchored = { path = "../chinwag-mcp" }
+chinwag-pqc = { path = "../chinwag-pqc" }
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["alloc", "fast", "zeroize"] }
 flate2 = "=1.1.10"
 getrandom = "=0.3.4"
