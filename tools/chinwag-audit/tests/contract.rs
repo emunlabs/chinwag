@@ -45,6 +45,13 @@ fn order_and_copies_preserve_the_set_but_omissions_change_it() {
     assert_eq!(copies.json()["reports"]["duplicates"], 1);
     let inventory = &both.json()["evidence_inventory"];
     assert_eq!(inventory["global_completeness_proved"], false);
+    // Independently produced with jq -cS .evidence_inventory and sha256sum.
+    assert_eq!(
+        both.inventory_sha256().as_deref(),
+        Some("058f6d7b071a70c8fdc921a06130c7e8b85a9e818e464dd4a9b839ad3aac8d49")
+    );
+    assert_eq!(copies.inventory_sha256(), both.inventory_sha256());
+    assert_ne!(only.inventory_sha256(), both.inventory_sha256());
     assert_eq!(inventory, &copies.json()["evidence_inventory"]);
     assert_ne!(inventory, &only.json()["evidence_inventory"]);
 }
@@ -65,6 +72,7 @@ fn invalid_evidence_never_leaks_a_partial_result() {
         assert_eq!(result.exit_code(), 4);
         assert_eq!(result.finding(), Finding::Invalid);
         assert!(!result.provenance_verified());
+        assert_eq!(result.inventory_sha256(), None);
         assert_eq!(
             result.json(),
             &serde_json::json!({

@@ -23,7 +23,7 @@ Now add the original report. Compare the output with the recorded answer.
 ```sh
 (
     set -eu
-    actual=$(mktemp)
+    actual=$(mktemp "${TMPDIR:-/tmp}/chinwag-audit.XXXXXXXXXX")
     trap 'rm -f "$actual"' EXIT
     "$bin" trust request.json first.json replay.json >"$actual"
     cmp "$actual" complete.json
@@ -68,3 +68,22 @@ Exit 0 includes an `evidence_inventory` with schema `chinwag.field-evidence.v1`.
 Use the local package as a path dependency named `chinwag-audit`. The [library](src/lib.rs) returns a typed `Finding` and the same JSON as the CLI. The lower-level `device` inspection checks only receiver evidence. Use `audit` for the three-role check.
 
 Run `cargo test --locked --offline --manifest-path tools/chinwag-audit/Cargo.toml` from the repository root after caching dependencies. The tests compare the API and CLI to the saved output, change report order, omit and duplicate reports, and check that invalid evidence returns no partial results.
+
+For a handoff, branch on the finding even when the audit succeeds. A verified refusal can exit 0. A supervisor should never turn that exit code into a new command.
+
+```rust
+use chinwag_audit::{audit, Finding};
+use std::path::Path;
+
+let case = Path::new("tests/case");
+let result = audit(&case.join("trust"), &case.join("request.json"),
+                   &[&case.join("replay.json")]);
+if result.finding() == Finding::Consumed {
+    println!("The approval was recorded. Check the device before any further action.");
+}
+if let Some(digest) = result.inventory_sha256() {
+    println!("Compare this inventory with the other reviewer: {digest}");
+}
+```
+
+`inventory_sha256()` sorts object keys and includes the final newline even if your application enables `serde_json/preserve_order`. Use that fingerprint for comparisons. The serialized summary also counts duplicate reports. A hold or conflict can have verified signatures while still returning no fingerprint.
