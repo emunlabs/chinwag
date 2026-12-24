@@ -127,6 +127,10 @@ pub struct KeyPinsV2 {
     pub acu_gate_pk_sha256: [u8; 32],
     pub recipient_psk_pk_sha256: [u8; 32],
     pub archive_psk_pk_sha256: [u8; 32],
+    /// Pinned response key hash for Recipient ACU gate release (closes ALISTAIR H-5).
+    pub recipient_response_pk_sha256: [u8; 32],
+    /// Pinned response key hash for Archive ACU gate release (closes ALISTAIR H-5).
+    pub archive_response_pk_sha256: [u8; 32],
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,20 +218,28 @@ fn statement_v2(header_bytes: &[u8], ct_hash: &[u8; 32], ct_len: u64) -> Vec<u8>
 }
 
 /// Seals a `CHWGCE02` 2-of-3 `ACU AND (Recipient OR Archive)` envelope using either
-/// `X-Wing` (`0x647a`) or pure `ML-KEM-768` (`0x0041`) and signs with runner `ML-DSA-65`.
+/// `X-Wing` (`0x647a`) or pure `ML-KEM-768` (`0x0041`) and signs with runner `ML-DSA-65`,
+/// pinning both Recipient and Archive ACU release response keys in `KeyPinsV2` (ALISTAIR H-5).
+#[allow(clippy::too_many_arguments)]
 pub fn seal_chwgce02(
     runner_seed: &MlDsa65Seed,
     claims: ClaimedProvenance,
     acu_pk: &KemPublicKey,
     recipient_pk: &KemPublicKey,
     archive_pk: &KemPublicKey,
+    recipient_response_pk: &KemPublicKey,
+    archive_response_pk: &KemPublicKey,
     plaintext: &[u8],
 ) -> Result<SealedEnvelopeV2, EnvelopeError> {
     if plaintext.len() > MAX_PLAINTEXT_BYTES {
         return Err(EnvelopeError::Rejected);
     }
     let suite = acu_pk.suite();
-    if recipient_pk.suite() != suite || archive_pk.suite() != suite {
+    if recipient_pk.suite() != suite
+        || archive_pk.suite() != suite
+        || recipient_response_pk.suite() != suite
+        || archive_response_pk.suite() != suite
+    {
         return Err(EnvelopeError::Rejected);
     }
     let pins = KeyPinsV2 {
@@ -235,10 +247,13 @@ pub fn seal_chwgce02(
         acu_gate_pk_sha256: sha256(acu_pk.as_bytes()),
         recipient_psk_pk_sha256: sha256(recipient_pk.as_bytes()),
         archive_psk_pk_sha256: sha256(archive_pk.as_bytes()),
+        recipient_response_pk_sha256: sha256(recipient_response_pk.as_bytes()),
+        archive_response_pk_sha256: sha256(archive_response_pk.as_bytes()),
     };
     if pins.acu_gate_pk_sha256 == pins.recipient_psk_pk_sha256
         || pins.acu_gate_pk_sha256 == pins.archive_psk_pk_sha256
         || pins.recipient_psk_pk_sha256 == pins.archive_psk_pk_sha256
+        || pins.recipient_response_pk_sha256 == pins.archive_response_pk_sha256
     {
         return Err(EnvelopeError::Rejected);
     }
@@ -353,6 +368,7 @@ pub fn authenticate_chwgce02(
     let pre = &parsed.header.pre;
     if pre.schema != "chinwag.ci-envelope.v2"
         || pre.version != 2
+        || pre.kem_id != expected_pins.kem_id
         || pre.kdf_id != 0x0001
         || pre.aead_id != 0x0003
         || pre.policy != "ACU AND (Recipient OR Archive)"
@@ -360,7 +376,7 @@ pub fn authenticate_chwgce02(
         || &pre.pins != expected_pins
         || !bool::from(pre.runner_key_id.ct_eq(&runner_pk.key_id()))
         || parsed.ciphertext_bytes != sealed.ciphertext.len() as u64
-        || parsed.ciphertext_bytes != pre.plaintext_bytes + 16
+        || pre.plaintext_bytes.checked_add(16) != Some(parsed.ciphertext_bytes)
         || !bool::from(parsed.ciphertext_sha256.ct_eq(&sha256(&sealed.ciphertext)))
     {
         return Err(EnvelopeError::Rejected);
@@ -370,16 +386,16 @@ pub fn authenticate_chwgce02(
     let h0 = serde_json::to_vec(&parsed.header.pre).map_err(|_| EnvelopeError::Rejected)?;
     let sig = MlDsa65Signature::from_b64url(&parsed.runner_sig_mldsa65_b64url)
         .map_err(|_| EnvelopeError::Rejected)?;
+    let signed_stmt = statement_v2(&aad, &parsed.ciphertext_sha256, parsed.ciphertext_bytes);
     runner_pk
-        .verify_raw(
-            &statement_v2(&aad, &parsed.ciphertext_sha256, parsed.ciphertext_bytes),
-            &sig,
-        )
+        .verify_raw(&signed_stmt, &sig)
         .map_err(|_| EnvelopeError::Rejected)?;
 
+    // M-10: compute envelope digest over canonical signed bytes + canonical signature (immune to raw JSON formatting malleability).
     let mut d = Sha256::new();
     d.update(b"chinwag-ci-complete-chwgce02\0");
-    d.update(&sealed.manifest);
+    d.update(&signed_stmt);
+    d.update(sig.as_bytes());
     Ok(AuthenticatedEnvelopeV2 {
         manifest: parsed,
         ciphertext: sealed.ciphertext.clone(),
@@ -389,19 +405,33 @@ pub fn authenticate_chwgce02(
     })
 }
 
-/// ACU unwraps the 32-byte gate secret and re-wraps it directly for `response_pk` (`X-Wing` or `ML-KEM-768`).
+/// ACU unwraps the 32-byte gate secret and re-wraps it strictly for the PINNED role response
+/// key in `KeyPinsV2`, binding a non-zero `request_digest` into the release HPKE `info` (ALISTAIR H-5).
 pub fn acu_release_gate_chwgce02(
     env: &AuthenticatedEnvelopeV2,
     acu_seed: &KemSeed,
     response_pk: &KemPublicKey,
     role: Destination,
+    request_digest: &[u8; 32],
     decap_counter: Option<&AtomicUsize>,
 ) -> Result<WrappedSlotV2, EnvelopeError> {
+    if bool::from(request_digest[..].ct_eq(&[0u8; 32])) {
+        return Err(EnvelopeError::Rejected);
+    }
     let suite = env.kem_suite()?;
     if acu_seed.suite() != suite || response_pk.suite() != suite {
         return Err(EnvelopeError::Rejected);
     }
-    if sha256(acu_seed.public_key().as_bytes()) != env.manifest.header.pre.pins.acu_gate_pk_sha256 {
+    let acu_pk_hash = sha256(acu_seed.public_key().as_bytes());
+    if !bool::from(acu_pk_hash.ct_eq(&env.manifest.header.pre.pins.acu_gate_pk_sha256)) {
+        return Err(EnvelopeError::Rejected);
+    }
+    let expected_resp_pin = match role {
+        Destination::Recipient => &env.manifest.header.pre.pins.recipient_response_pk_sha256,
+        Destination::Archive => &env.manifest.header.pre.pins.archive_response_pk_sha256,
+    };
+    let resp_pk_hash = sha256(response_pk.as_bytes());
+    if !bool::from(resp_pk_hash.ct_eq(expected_resp_pin)) {
         return Err(EnvelopeError::Rejected);
     }
     if let Some(c) = decap_counter {
@@ -427,6 +457,8 @@ pub fn acu_release_gate_chwgce02(
     }
     let mut info = RELEASE_PQ_WRAP_DOMAIN.to_vec();
     info.extend_from_slice(&env.digest);
+    info.extend_from_slice(request_digest);
+    info.extend_from_slice(&resp_pk_hash);
     info.push(match role {
         Destination::Recipient => 1,
         Destination::Archive => 2,
@@ -440,35 +472,48 @@ pub fn acu_release_gate_chwgce02(
     })
 }
 
-/// Recipient or Archive unwraps the ACU-released gate secret and opens the `CHWGCE02` payload.
+/// Recipient or Archive unwraps the ACU-released gate secret (bound to pinned response key &
+/// `request_digest`) and opens the `CHWGCE02` payload.
 pub fn open_chwgce02(
     env: &AuthenticatedEnvelopeV2,
     role: Destination,
     party_seed: &KemSeed,
     response_seed: &KemSeed,
+    request_digest: &[u8; 32],
     released_gate: &WrappedSlotV2,
 ) -> Result<Zeroizing<Vec<u8>>, EnvelopeError> {
+    if bool::from(request_digest[..].ct_eq(&[0u8; 32])) {
+        return Err(EnvelopeError::Rejected);
+    }
     let suite = env.kem_suite()?;
     if party_seed.suite() != suite || response_seed.suite() != suite {
         return Err(EnvelopeError::Rejected);
     }
-    let (expected_pin, slot, label) = match role {
+    let (expected_pin, expected_resp_pin, slot, label) = match role {
         Destination::Recipient => (
             env.manifest.header.pre.pins.recipient_psk_pk_sha256,
+            env.manifest.header.pre.pins.recipient_response_pk_sha256,
             &env.manifest.header.recipient_psk,
             b"recipient:psk".as_slice(),
         ),
         Destination::Archive => (
             env.manifest.header.pre.pins.archive_psk_pk_sha256,
+            env.manifest.header.pre.pins.archive_response_pk_sha256,
             &env.manifest.header.archive_psk,
             b"archive:psk".as_slice(),
         ),
     };
-    if sha256(party_seed.public_key().as_bytes()) != expected_pin {
+    if !bool::from(sha256(party_seed.public_key().as_bytes()).ct_eq(&expected_pin)) {
+        return Err(EnvelopeError::Rejected);
+    }
+    let resp_pk_hash = sha256(response_seed.public_key().as_bytes());
+    if !bool::from(resp_pk_hash.ct_eq(&expected_resp_pin)) {
         return Err(EnvelopeError::Rejected);
     }
     let mut info = RELEASE_PQ_WRAP_DOMAIN.to_vec();
     info.extend_from_slice(&env.digest);
+    info.extend_from_slice(request_digest);
+    info.extend_from_slice(&resp_pk_hash);
     info.push(match role {
         Destination::Recipient => 1,
         Destination::Archive => 2,
@@ -650,7 +695,7 @@ pub fn verify_and_open_cwcard02(
         || &h.claims != expected_claims
         || !bool::from(h.runner_key_id.ct_eq(&runner_pk.key_id()))
         || parsed.ciphertext_bytes != sealed.ciphertext.len() as u64
-        || parsed.ciphertext_bytes != h.plaintext_bytes + 16
+        || h.plaintext_bytes.checked_add(16) != Some(parsed.ciphertext_bytes)
         || !bool::from(parsed.ciphertext_sha256.ct_eq(&sha256(&sealed.ciphertext)))
     {
         return Err(EnvelopeError::Rejected);
@@ -836,15 +881,20 @@ mod tests {
             let acu = KemSeed::from_bytes(suite, [0x71; 32]).unwrap();
             let rec = KemSeed::from_bytes(suite, [0x72; 32]).unwrap();
             let arc = KemSeed::from_bytes(suite, [0x73; 32]).unwrap();
-            let resp = KemSeed::from_bytes(suite, [0x74; 32]).unwrap();
+            let rec_resp = KemSeed::from_bytes(suite, [0x74; 32]).unwrap();
+            let arc_resp = KemSeed::from_bytes(suite, [0x75; 32]).unwrap();
+            let rogue_resp = KemSeed::from_bytes(suite, [0x76; 32]).unwrap();
+            let req_digest = sha256(b"signed-release-request-01");
 
-            // 1. CHWGCE02 round-trip for Recipient & Archive + 0-decap on forged runner sig
+            // 1. CHWGCE02 round-trip for Recipient & Archive + 0-decap on forged runner sig + H-5 response pin enforcement!
             let sealed = seal_chwgce02(
                 &runner_seed,
                 claims.clone(),
                 &acu.public_key(),
                 &rec.public_key(),
                 &arc.public_key(),
+                &rec_resp.public_key(),
+                &arc_resp.public_key(),
                 pt,
             )
             .unwrap();
@@ -856,6 +906,8 @@ mod tests {
                 acu_gate_pk_sha256: sha256(acu.public_key().as_bytes()),
                 recipient_psk_pk_sha256: sha256(rec.public_key().as_bytes()),
                 archive_psk_pk_sha256: sha256(arc.public_key().as_bytes()),
+                recipient_response_pk_sha256: sha256(rec_resp.public_key().as_bytes()),
+                archive_response_pk_sha256: sha256(arc_resp.public_key().as_bytes()),
             };
             assert!(
                 authenticate_chwgce02(&parsed_blob, &claims, &pins, &rogue_seed.verifying_key())
@@ -863,29 +915,82 @@ mod tests {
             );
             let auth = authenticate_chwgce02(&parsed_blob, &claims, &pins, &runner_pk).unwrap();
             let decap = AtomicUsize::new(0);
+            // H-5: rogue/unpinned caller response key MUST be refused BEFORE ACU decapsulation!
+            assert!(
+                acu_release_gate_chwgce02(
+                    &auth,
+                    &acu,
+                    &rogue_resp.public_key(),
+                    Destination::Recipient,
+                    &req_digest,
+                    Some(&decap),
+                )
+                .is_err()
+            );
+            assert_eq!(decap.load(Ordering::SeqCst), 0);
+            // H-5: zero request_digest MUST fail closed!
+            assert!(
+                acu_release_gate_chwgce02(
+                    &auth,
+                    &acu,
+                    &rec_resp.public_key(),
+                    Destination::Recipient,
+                    &[0u8; 32],
+                    Some(&decap),
+                )
+                .is_err()
+            );
             let rel_rec = acu_release_gate_chwgce02(
                 &auth,
                 &acu,
-                &resp.public_key(),
+                &rec_resp.public_key(),
                 Destination::Recipient,
+                &req_digest,
                 Some(&decap),
             )
             .unwrap();
             assert_eq!(decap.load(Ordering::SeqCst), 1);
-            let out_rec =
-                open_chwgce02(&auth, Destination::Recipient, &rec, &resp, &rel_rec).unwrap();
+            // Wrong request_digest MUST fail to open!
+            assert!(
+                open_chwgce02(
+                    &auth,
+                    Destination::Recipient,
+                    &rec,
+                    &rec_resp,
+                    &sha256(b"other-request"),
+                    &rel_rec
+                )
+                .is_err()
+            );
+            let out_rec = open_chwgce02(
+                &auth,
+                Destination::Recipient,
+                &rec,
+                &rec_resp,
+                &req_digest,
+                &rel_rec,
+            )
+            .unwrap();
             assert_eq!(out_rec.as_slice(), pt);
 
             let rel_arc = acu_release_gate_chwgce02(
                 &auth,
                 &acu,
-                &resp.public_key(),
+                &arc_resp.public_key(),
                 Destination::Archive,
+                &req_digest,
                 Some(&decap),
             )
             .unwrap();
-            let out_arc =
-                open_chwgce02(&auth, Destination::Archive, &arc, &resp, &rel_arc).unwrap();
+            let out_arc = open_chwgce02(
+                &auth,
+                Destination::Archive,
+                &arc,
+                &arc_resp,
+                &req_digest,
+                &rel_arc,
+            )
+            .unwrap();
             assert_eq!(out_arc.as_slice(), pt);
 
             // 2. CWCARD02 offline binary .cwcard + 0-decap on forged runner sig
@@ -929,9 +1034,10 @@ mod tests {
             assert_eq!(opened_card.as_slice(), pt);
         }
 
-        // 3. Delegated ML-DSA-65 StorageReceiptV2 strictly <= 16 KiB + +1 byte refusal
+        // 3. Delegated ML-DSA-65 StorageReceiptV2 strictly <= 16 KiB + EXACT 16,384 B accept
+        // & EXACT 16,385 B refuse on BOTH encode and decode (closes ALISTAIR M-12)!
         let root_digest = [0x88; 32];
-        let stmt = StorageReceiptStatementV2 {
+        let base_stmt = StorageReceiptStatementV2 {
             schema: "chinwag.ci.durable-storage-receipt.v2".into(),
             version: 2,
             classification: "DURABLE_COMPLETE_ENVELOPE_READBACK_OBSERVATION_ONLY".into(),
@@ -947,28 +1053,36 @@ mod tests {
             policy_epoch: 2,
             complete_object_sha256: [0x93; 32],
             complete_object_bytes: 12_345,
-            object: "objects/chwgce02/93939393.bin".into(),
+            object: String::new(),
             created_inode_confirmed: true,
         };
-        let receipt_wire = stmt.sign(&receipt_seed).unwrap();
-        assert!(receipt_wire.len() <= MAX_CI_RECEIPT_BYTES_V2);
+        let base_len = base_stmt.clone().sign(&receipt_seed).unwrap().len();
+        let pad_len = MAX_CI_RECEIPT_BYTES_V2 - base_len;
+        let mut exact_stmt = base_stmt.clone();
+        exact_stmt.object = "a".repeat(pad_len);
+        let receipt_wire = exact_stmt.sign(&receipt_seed).unwrap();
+        assert_eq!(receipt_wire.len(), MAX_CI_RECEIPT_BYTES_V2);
         verify_storage_receipt_v2(&receipt_wire, &receipt_seed.verifying_key(), &root_digest)
             .unwrap();
         assert!(
             verify_storage_receipt_v2(&receipt_wire, &rogue_seed.verifying_key(), &root_digest)
                 .is_err()
         );
+        // Exact +1 B (16,385 B) fails on encode!
+        let mut over_stmt = base_stmt;
+        over_stmt.object = "a".repeat(pad_len + 1);
+        assert!(over_stmt.sign(&receipt_seed).is_err());
+        // Exact +1 B valid JSON (16,385 B) fails on decode!
+        let mut over_wire = receipt_wire.clone();
+        over_wire.push(b' ');
+        assert_eq!(over_wire.len(), MAX_CI_RECEIPT_BYTES_V2 + 1);
         assert!(
-            verify_storage_receipt_v2(
-                &vec![b' '; MAX_CI_RECEIPT_BYTES_V2 + 1],
-                &receipt_seed.verifying_key(),
-                &root_digest
-            )
-            .is_err()
+            verify_storage_receipt_v2(&over_wire, &receipt_seed.verifying_key(), &root_digest)
+                .is_err()
         );
 
         eprintln!(
-            "CHECK_09_CI_V2_OK receipt_v2_bytes={} max_receipt_bytes={}",
+            "CHECK_09_CI_V2_OK exact_receipt_v2_bytes={} max_receipt_bytes={}",
             receipt_wire.len(),
             MAX_CI_RECEIPT_BYTES_V2
         );

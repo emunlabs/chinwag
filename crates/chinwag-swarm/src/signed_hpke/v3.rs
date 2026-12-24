@@ -129,7 +129,7 @@ pub enum RelaySignaturePolicyV3<'a> {
     AllowDirectP2pK1Only,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SealBlobParamsV3<'a> {
     pub origin_signing_seed_k1: &'a MlDsa65Seed,
     pub recipient_kem_public: &'a KemPublicKey,
@@ -139,7 +139,19 @@ pub struct SealBlobParamsV3<'a> {
     pub plaintext: &'a [u8],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl std::fmt::Debug for SealBlobParamsV3<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SealBlobParamsV3")
+            .field("origin_signing_seed_k1", &"[REDACTED]")
+            .field("recipient_kem_suite", &self.recipient_kem_public.suite())
+            .field("sequence", &self.sequence)
+            .field("timestamp_unix_micros", &self.timestamp_unix_micros)
+            .field("plaintext_len", &self.plaintext.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct VerifiedPlaintextBlobV3 {
     pub kem_suite: HpkeKemSuite,
     pub sender_key_id: [u8; 32],
@@ -150,6 +162,22 @@ pub struct VerifiedPlaintextBlobV3 {
     pub flags: u16,
     pub fixed_header_bytes: usize,
     pub plaintext: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for VerifiedPlaintextBlobV3 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedPlaintextBlobV3")
+            .field("kem_suite", &self.kem_suite)
+            .field("sequence", &self.sequence)
+            .field("timestamp_unix_micros", &self.timestamp_unix_micros)
+            .field("flags", &self.flags)
+            .field("fixed_header_bytes", &self.fixed_header_bytes)
+            .field(
+                "plaintext",
+                &format!("[REDACTED {} B]", self.plaintext.len()),
+            )
+            .finish()
+    }
 }
 
 fn origin_sig_k1_v3_preimage(
