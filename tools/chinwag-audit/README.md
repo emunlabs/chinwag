@@ -87,3 +87,35 @@ if let Some(digest) = result.inventory_sha256() {
 ```
 
 `inventory_sha256()` sorts object keys and includes the final newline even if your application enables `serde_json/preserve_order`. Use that fingerprint for comparisons. The serialized summary also counts duplicate reports. A hold or conflict can have verified signatures while still returning no fingerprint.
+
+## Did the receiver enforce an issuer change?
+
+A command was signed by approver A while a simulated receiver was offline. The authority replaced A with B. To check the receiver's decision after reconnecting, obtain the public enrollment from an independent trusted source. Copy the exported bundles to the review machine.
+
+```sh
+chinwag-audit --authority /trusted/unit-a /cases/refusal.json /cases/after-restart.json
+```
+
+Use one request per invocation. Each bundle contains the original request, a device-signed reconnect challenge, the authority's signed response and the device's signed decision. The response binds the challenge, target, device and active approver. The decision binds both the request and the signed response. Use the original canonical JSON files without a trailing newline. The same limits apply as above, with 1–64 bundles per invocation. The library API is `chinwag_audit::authority::audit(trust, bundles)`.
+
+The trust directory contains a raw `target` name and five distinct ML-DSA-65 DER public keys.
+
+| File | Role |
+| --- | --- |
+| `builder.pub` | Signs the package |
+| `approver.pub` | Approver A, authorized in epoch 1 |
+| `successor.pub` | Approver B, authorized in epoch 2 |
+| `device.pub` | Signs challenges and receipts |
+| `authority.pub` | Signs challenge-bound policies |
+
+This simulation permits one permanent transition from A to B. The verifier checks the command's signature against both approvers and requires a unique match. It checks the policy against the signed device floor, caps its lifetime at 300 seconds from the challenge and checks the grant and policy windows at the recorded decision time. It assumes a trustworthy, nondecreasing receiver clock sampled during serialized decisions.
+
+Approver A can queue a request while the device is disconnected using `room-light v2-queue APPROVER TARGET PACKAGE OUT`. The signed output is `approve-offline-v2-` followed by the lowercase SHA-256 hex digest of the exact DER bytes of the enrolled `device.pub`. This binds the request to one simulated receiver without requiring an online policy at issuance. A matching target name alone is insufficient. The authority verifier rejects a plain legacy `approve` grant even if the device signed a refusal for it. The legacy verifier also rejects this device-bound grant.
+
+Approver B must sign a new grant for the exact epoch 2 policy. Its output is `approve-v2-` followed by the lowercase SHA-256 hex digest of the complete canonical signed policy, including the authority signature. Its issue time must be at or after the policy issue time. This prevents a legacy B grant from becoming usable on promotion. A replacement policy, even within epoch 2, requires a newly authorized grant. An old grant paired with the replacement policy yields `INVALID`, even if the device signed that pairing. An original historical bundle with its original policy can still verify.
+
+A refusal of A in epoch 2 appears as `reports.refused_revoked`. If those are the only decisions, `device_finding` is `REFUSED` and the exit code is 0. A later refusal cannot erase evidence of earlier consumption or simulation. `observed_policy_epochs` lists the supplied epochs. On exit 0, `evidence_inventory` uses schema `chinwag.authority-evidence.v1` and covers all five pins, the request, its actual signing issuer, and the sets of signed policy and bundle digests. Exact copies count once.
+
+Stop on exit 4. Two distinct simulation receipts or an epoch 1 decision dated after an epoch 2 decision produce `CONFLICT`. Equal timestamps cannot establish order. An unresolved decision produces `HELD` unless a conflict takes precedence. A mixed request, broken binding, invalid signature or inconsistent policy decision makes the entire set `INVALID`.
+
+An offline reviewer cannot establish when a disconnected device learned of a revocation. The bundle records which policy the device reported using. It cannot establish the latest policy, complete history, state persistence across a restart, or a physical action. Check restart behavior separately. Never use this output to authorize delivery or retry.
