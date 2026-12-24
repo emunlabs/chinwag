@@ -1,6 +1,7 @@
 //! Verify historical field evidence offline. A successful audit does not
 //! authorize delivery, establish freshness or prove a physical effect.
 #![forbid(unsafe_code)]
+pub mod authority;
 pub mod device;
 pub mod protocol;
 

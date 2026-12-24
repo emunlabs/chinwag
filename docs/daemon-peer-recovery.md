@@ -25,6 +25,12 @@ Read `network.binding` on each host.
 
 Some disconnects or expiries trigger bounded room reconnect attempts. After a reconnect, take fresh observations on both hosts before comparing revisions. Reconnection neither extends a stale peer advertisement nor replays an original.
 
+## Interpret HTTP 409
+
+Read the daemon's `HELD` line. `phase` distinguishes startup, reconnect and presence renewal. `operation=websocket_upgrade` means the client validated an attach challenge and received a conflict during the upgrade. The WebSocket library exposes only the status for a rejected upgrade. `operation=coordinator_post` means a challenge or advertisement request received a conflict. If a private room trace is already available, check the corresponding `http_response` operation or `websocket_upgrade` event.
+
+Both conflicts end the current room attempt. The status alone leaves the cause unknown. Compare the approved configuration and binding observations on both hosts and correlate the phase and time with authorized coordinator records. Avoid sharing URLs, headers, challenge values or response bodies. Keep unresolved deliveries marked unknown even after a later successful connection. A conflict does not authorize a reset or a resend.
+
 ## Reconcile an existing message
 
 On the originating host, use the original ID and lowercase SHA-256 digest.
