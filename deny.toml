@@ -65,6 +65,7 @@ unmaintained = "workspace"
 
 [bans]
 wildcards = "deny"
+allow-wildcard-paths = true
 # CHWG-PQC-01 Wave 1D (Check #6): Ban classical ring TLS provider & OpenSSL-licensed aws-lc-fips-sys;
 # defeat silent iroh presets.rs:66-75 tls-ring feature unification downgrade.
 deny = [
