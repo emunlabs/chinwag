@@ -1,0 +1,18 @@
+[package]
+name = "chinwag-audit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+license = "Apache-2.0"
+description = "Verify a Chinwag field evidence handoff offline"
+
+[dependencies]
+hex = "=0.4.3"
+ml-dsa = { version = "=0.1.3", default-features = false, features = ["alloc", "pkcs8"] }
+rustix = { version = "=1.1.5", features = ["fs"] }
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.154"
+sha2 = "=0.10.9"
+
+[workspace]

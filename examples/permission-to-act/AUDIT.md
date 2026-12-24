@@ -7,6 +7,8 @@ The Pi says `REPLAY`. You have the request and the signed refusal. An engineer l
 
 Neither check can tell you whether the light blinked. Keep delivery on hold until you have independent evidence.
 
+For a review machine with no device controls, use the [standalone verifier](../../tools/chinwag-audit/) instead of the simulator. Run `chinwag-audit trust REQUEST REPORT...` with the same files as `room-light audit-json trust REQUEST REPORT...`. Both call the same library.
+
 ## Prepare a public-only review
 
 Complete [the field simulation](README.md#follow-a-field-request-from-proposal-to-receipt) through the replay refusal. Stay in that shell. The simulation puts all three test roles on one machine. For this exercise, copy the public files you trust from that kit.

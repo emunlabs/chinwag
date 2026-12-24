@@ -52,6 +52,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "chinwag-audit"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "ml-dsa",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -391,11 +403,11 @@ checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 name = "room-light"
 version = "0.1.0"
 dependencies = [
+ "chinwag-audit",
  "getrandom",
  "hex",
  "ml-dsa",
  "ml-kem",
- "rustix",
  "serde",
  "serde_json",
  "serialport",

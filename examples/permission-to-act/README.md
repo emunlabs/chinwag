@@ -1,5 +1,7 @@
 # Permission to Act
 
+Keep [tools/chinwag-audit](../../tools/chinwag-audit/) in the same checkout. This example shares its offline verifier with that standalone command.
+
 Can a receiver tell when somebody edits a signed instruction? Can it recognize the same instruction after it restarts? This Rust example makes both decisions visible with a simulated lamp. It runs locally with no provider credentials, network service or hardware.
 
 The [Pico 2 W build](../pico2w-indicator/) reproduces the USB indicator used in the demo. To try the decision logic first, run the simulation below.
