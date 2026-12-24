@@ -92,6 +92,33 @@ perl -MJSON::PP -0777 -ne '
 ' "$tmp/inspection"
 perl -0777 -pe 's/SIMULATED LIGHT 1/SIMULATED LIGHT 2/ or die "missing decision"' "$tmp/first" >"$tmp/edited"
 expect_invalid edited
+# Compare a genuine signed refusal with a complete chain of evidence. The
+# receiver signature authenticates its statement even for a changed request.
+cp "$tmp/kit/pins/builder.pub" "$tmp/kit/pins/approver.pub" "$tmp/kit/auditor/"
+audit_chain() {
+    local packet=$1 expected=$2 want=$3 rc=0
+    shift 3
+    "$app" audit-json "$tmp/kit/auditor" "$tmp/$packet" "$@" >"$tmp/audit" || rc=$?
+    test "$rc" = "$want"
+    EXPECT="$expected" perl -MJSON::PP -0777 -ne '
+        my $s = decode_json($_);
+        my $invalid = $ENV{EXPECT} eq "INVALID";
+        die "unexpected audit result" unless
+            $s->{device_finding} eq $ENV{EXPECT} &&
+            JSON::PP::is_bool($s->{provenance_verified}) &&
+            !!$s->{provenance_verified} == !$invalid &&
+            $s->{physical_outcome} eq "UNKNOWN";
+        for my $key (qw(freshness_asserted current_permission_asserted retry_allowed)) {
+            die "unexpected permission claim" unless JSON::PP::is_bool($s->{$key}) && !$s->{$key};
+        }
+        die "unexpected report summary" if $invalid == exists $s->{reports};
+    ' "$tmp/audit"
+}
+audit_chain changed INVALID 4 "$tmp/refusal"
+audit_chain original CONSUMED 0 "$tmp/replay"
+audit_chain original SIMULATED 0 "$tmp/first" "$tmp/replay"
+audit_chain original INVALID 4 "$tmp/first" "$tmp/edited"
+echo 'PASS · builder, approver and device audited offline, incomplete or mixed proof rejected'
 echo 'PASS · changed command refused, original simulated once, replay refused, mismatched and edited reports rejected'
 
 # A separate authorization races across two processes on the disposable receiver.
