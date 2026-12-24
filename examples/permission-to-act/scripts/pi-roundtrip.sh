@@ -7,9 +7,11 @@ if [[ $# != 5 ]]; then
     echo "usage: $0 user@host known_hosts identity_file local-room-light linux-room-light" >&2
     exit 64
 fi
+# Bash 3.2 can continue after a failed standalone [[ ... ]] under set -e.
 peer=$1 pins=$2 identity=$3 app=$4 arm=$5
-[[ $peer =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*@[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
-[[ -s $pins && -s $identity && -x $app && -s $arm ]]
+[[ $peer =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*@[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || exit 64
+[[ -f $pins && -s $pins && -f $identity && -s $identity ]] || exit 64
+[[ -f $app && -x $app && -f $arm && -s $arm ]] || exit 64
 tmp=$(mktemp -d)
 remote=
 link() {
@@ -34,12 +36,12 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 remote=$(link 'umask 077; mktemp -d /tmp/room-light.XXXXXXXXXX' </dev/null)
-[[ $remote =~ ^/tmp/room-light\.[a-zA-Z0-9]{10}$ ]]
+[[ $remote =~ ^/tmp/room-light\.[a-zA-Z0-9]{10}$ ]] || exit 1
 echo 'Authenticated SSH · mlkem768x25519-sha256 · chacha20-poly1305@openssh.com'
 run() { link "set -eu; umask 077; cd '$remote'; $1"; }
 digest=$(shasum -a 256 <"$arm" | cut -d' ' -f1)
-[[ $digest =~ ^[0-9a-f]{64}$ ]]
-run "cat > room-light; echo '$digest  room-light' | sha256sum -c -; chmod 700 room-light; mkdir pins; uname -m" <"$arm"
+[[ $digest =~ ^[0-9a-f]{64}$ ]] || exit 1
+run "cat > room-light; echo '$digest  room-light' | sha256sum -c -; chmod 700 room-light; mkdir pins; test \"\$(uname -m)\" = aarch64; uname -m" <"$arm"
 echo "Receiver SHA-256 $digest"
 "$app" prepare "$tmp/kit" unit-a
 for pin in target builder.pub approver.pub; do
@@ -48,30 +50,48 @@ done
 run './room-light enroll device pins device.pub && cat device.pub' </dev/null >"$tmp/kit/auditor/device.pub"
 "$app" pack "$tmp/kit/builder" 1 "$tmp/pkg"
 "$app" approve "$tmp/kit/approver" unit-a "$tmp/pkg" "$tmp/original"
-perl -pe 's/LIGHT 1/LIGHT 2/' "$tmp/original" >"$tmp/changed"
-if cmp -s "$tmp/changed" "$tmp/original"; then exit 1; fi
+perl -0777 -pe 's/LIGHT 1/LIGHT 2/ or die "missing test action"' "$tmp/original" >"$tmp/changed"
+verify_report() {
+    local packet=$1 report=$2 decision=$3 result sum
+    result=$("$app" verify "$tmp/kit/auditor" "$tmp/$packet" "$tmp/$report")
+    sum=$(shasum -a 256 <"$tmp/$report" | cut -d' ' -f1)
+    [[ $sum =~ ^[0-9a-f]{64}$ && $result == "VERIFIED unit-a · $decision · SHA256 $sum" ]] || {
+        echo "Unexpected signed report for $report" >&2
+        exit 1
+    }
+    echo "$result"
+}
 check() {
-    local packet=$1 report=$2 code=$3 decision=$4 result
+    local packet=$1 report=$2 code=$3 decision=$4
     # Every call starts a new receiver process against the same durable ledger.
     run "cat > $report.in; rc=0; ./room-light apply device $report.in $report.out >&2 || rc=\$?; test \$rc = $code; cat $report.out" \
         <"$tmp/$packet" >"$tmp/$report"
-    result=$("$app" verify "$tmp/kit/auditor" "$tmp/$packet" "$tmp/$report")
-    [[ $result == "VERIFIED unit-a · $decision · SHA256 "* ]]
-    echo "$result"
+    verify_report "$packet" "$report" "$decision"
 }
 check changed refusal 2 'REFUSED PACKAGE SIGNATURE'
 check original first 0 'SIMULATED LIGHT 1'
 check original replay 3 REPLAY
-if "$app" verify "$tmp/kit/auditor" "$tmp/original" "$tmp/refusal" >/dev/null 2>&1; then
-    echo 'Unexpected acceptance of a different request' >&2
-    exit 1
-fi
-"$app" inspect-json "$tmp/kit/auditor" "$tmp/original" "$tmp/replay"
-perl -pe 's/SIMULATED LIGHT 1/SIMULATED LIGHT 2/' "$tmp/first" >"$tmp/edited"
-if "$app" verify "$tmp/kit/auditor" "$tmp/original" "$tmp/edited" >/dev/null 2>&1; then
-    echo 'Unexpected acceptance of an edited receipt' >&2
-    exit 1
-fi
+expect_invalid() {
+    local report=$1 rc=0 reason
+    reason=$("$app" verify "$tmp/kit/auditor" "$tmp/original" "$tmp/$report" 2>&1) || rc=$?
+    [[ $rc == 4 && $reason == 'HELD receipt verification failed' ]] || {
+        echo "Expected verification failure for $report" >&2
+        exit 1
+    }
+}
+expect_invalid refusal
+"$app" inspect-json "$tmp/kit/auditor" "$tmp/original" "$tmp/replay" >"$tmp/inspection"
+perl -MJSON::PP -0777 -ne '
+    my $s = decode_json($_);
+    my $r = $s->{reports};
+    die "unexpected replay inspection" unless
+        $s->{finding} eq "CONSUMED" && $s->{physical_outcome} eq "UNKNOWN" &&
+        JSON::PP::is_bool($s->{retry_allowed}) && !$s->{retry_allowed} &&
+        $r->{verified} == 1 && $r->{replay} == 1;
+    print;
+' "$tmp/inspection"
+perl -0777 -pe 's/SIMULATED LIGHT 1/SIMULATED LIGHT 2/ or die "missing decision"' "$tmp/first" >"$tmp/edited"
+expect_invalid edited
 echo 'PASS · changed command refused, original simulated once, replay refused, mismatched and edited reports rejected'
 
 # A separate authorization races across two processes on the disposable receiver.
@@ -92,10 +112,13 @@ case "$(cat left.code),$(cat right.code)" in
 esac' <"$tmp/race"
 for side in left right; do
     run "cat $side.out" </dev/null >"$tmp/$side"
-    "$app" verify "$tmp/kit/auditor" "$tmp/race" "$tmp/$side" >>"$tmp/verified"
+    code=$(run "cat $side.code" </dev/null)
+    case "$code" in
+        0) verify_report race "$side" 'SIMULATED LIGHT 1' ;;
+        3) verify_report race "$side" REPLAY ;;
+        *) exit 1 ;;
+    esac
 done
-grep -F 'VERIFIED unit-a · SIMULATED LIGHT 1 ·' "$tmp/verified"
-grep -F 'VERIFIED unit-a · REPLAY ·' "$tmp/verified"
 echo 'PASS · two processes, one admission'
 
 # Simulate losing only the claim files. Keep the surviving journal head.
