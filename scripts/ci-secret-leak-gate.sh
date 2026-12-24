@@ -10,8 +10,8 @@ cd "$REPO_ROOT"
 
 FAILED=0
 
-# 1. Filename gate (classical + PQC + DB artifacts)
-FORBIDDEN_PATH_RE='\.(crdb|crdb-shm|crdb-wal|leann|pem|key|p8|p12|pfx|agekey)$|_(ed25519|mldsa44|mldsa65|mldsa87|slhdsa|slhdsa128s|slhdsa192s|slhdsa256s|xwing|mlkem768)$'
+# 1. Filename gate (classical + PQC + raw FIPS 204 .seed + hyphenated PQC + DB artifacts)
+FORBIDDEN_PATH_RE='\.(crdb|crdb-shm|crdb-wal|leann|pem|key|p8|p12|pfx|agekey|seed)$|[_-](ed25519|seed|ml[-_]?dsa[-_0-9]*|slh[-_]?dsa[-_a-z0-9]*|x[-_]?wing|ml[-_]?kem[-_0-9]*)$'
 LEAKED_FILES="$(git ls-files | grep -E "$FORBIDDEN_PATH_RE" || true)"
 if [[ -n "$LEAKED_FILES" ]]; then
   echo "FAIL [C1:FORBIDDEN_FILENAME]: tracked database or private key path(s) detected:" >&2
@@ -26,7 +26,7 @@ fi
 DASH5="-----"
 PEM_RE="${DASH5}BEGIN ([A-Z0-9 -]* )?PRIVATE KEY${DASH5}"
 CHINWAG_ARMOR_RE="${DASH5}BEGIN CHINWAG (ML-DSA|SLH-DSA|XWING|ML-KEM) (SECRET|SEED|PRIVATE) KEY${DASH5}"
-AGE_RE="AGE-SECRET-"'KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{20,}'
+AGE_RE="AGE-SECRET-"'KEY-(PQ-)?1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{20,}'
 PQC_JSON_RE='"(ml_?dsa_?(44|65|87)?|slh_?dsa(_?[0-9a-z]+)?|xwing|ml_?kem_?768)_(seed|secret|private)(_key|_hex|_b64url)?"[[:space:]]*:[[:space:]]*"[A-Za-z0-9+/_-]{32,}"'
 API_RE='sk-''proj-[A-Za-z0-9_-]{20,}|xai''-[A-Za-z0-9_-]{20,}'
 
