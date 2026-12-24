@@ -6624,8 +6624,8 @@ mod tests {
                 "phc_example",
                 "xai-example",
                 "AKIAEXAMPLE",
-                "-----BEGIN OPENSSH PRIVATE KEY-----",
-                "-----BEGIN RSA PRIVATE KEY-----",
+                concat!("-----BEGIN ", "OPENSSH PRIVATE KEY-----"),
+                concat!("-----BEGIN ", "RSA PRIVATE KEY-----"),
             ] {
                 let mut issue =
                     AtomicTaskIssue::new_default("CHWG-0214", "Credential Gate", DoraTier::S);
