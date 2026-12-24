@@ -156,3 +156,23 @@ fn reject_symlink_and_oversize_input() {
     audit(dir, &["request", "link"], "INVALID");
     audit(dir, &["request", "oversize"], "INVALID");
 }
+
+#[test]
+fn undecodable_arguments_are_a_redacted_failure() {
+    use std::os::unix::ffi::OsStrExt;
+    let run = |path: &std::ffi::OsStr| {
+        Command::new(env!("CARGO_BIN_EXE_room-light"))
+            .args(["audit-json", "trust", "request"])
+            .arg(path)
+            .output()
+            .unwrap()
+    };
+    let bad = run(std::ffi::OsStr::from_bytes(b"sensitive-\xff"));
+    assert_eq!(bad.status.code(), Some(4));
+    assert!(bad.stderr.is_empty());
+    let invalid: Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(invalid["device_finding"], "INVALID");
+    assert_eq!(invalid["provenance_verified"], false);
+    assert_eq!(invalid["retry_allowed"], false);
+    assert!(!bad.stdout.windows(9).any(|w| w == b"sensitive"));
+}
