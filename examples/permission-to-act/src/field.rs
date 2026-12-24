@@ -1,75 +1,16 @@
 //! Offline teaching fixture. No network or production credentials.
 use super::*;
-use serde::{Deserialize, Serialize};
+use chinwag_audit::protocol::{
+    Authorization, Package, Report, Request, Signed, check_bytes, hash, name, read, valid_window,
+    wire,
+};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Signed<T> {
-    data: T,
-    signature: String,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Package {
-    action: String,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Authorization {
-    output: String,
-    target: String,
-    id: String,
-    issued: u64,
-    expires: u64,
-    package_sha256: String,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    package: Signed<Package>,
-    authorization: Signed<Authorization>,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Report {
-    device: String,
-    request_sha256: String,
-    recorded: u64,
-    decision: String,
-}
 fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
-}
-fn hash(b: &[u8]) -> String {
-    hex::encode(Sha256::digest(b))
-}
-fn read(path: &Path) -> Result<Vec<u8>> {
-    use rustix::fs::{Mode, OFlags, open};
-    // Trust the parent directory. Check the opened leaf, with no symlink
-    // traversal or blocking FIFO open between metadata and the bounded read.
-    if !path.symlink_metadata()?.is_file() {
-        return Err("expected regular input".into());
-    }
-    let flags =
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
-    let file = fs::File::from(open(path, flags, Mode::empty())?);
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > 65536 {
-        return Err("expected small regular input".into());
-    }
-    use std::io::Read;
-    let mut out = Vec::new();
-    file.take(65537).read_to_end(&mut out)?;
-    if out.len() > 65536 {
-        return Err("input grew beyond limit".into());
-    }
-    Ok(out)
-}
-fn wire<T: Serialize>(x: &T) -> Result<Vec<u8>> {
-    Ok(serde_json::to_vec(x)?)
 }
 fn key(dir: &Path) -> Result<SigningKey<MlDsa65>> {
     let raw = Zeroizing::new(read(&dir.join("secret.key"))?);
@@ -86,27 +27,6 @@ fn sign<T: Serialize>(key: &SigningKey<MlDsa65>, data: T) -> Result<Signed<T>> {
 }
 fn check<T: Serialize>(signed: &Signed<T>, pin: &Path) -> Result<bool> {
     check_bytes(signed, &read(pin)?)
-}
-fn check_bytes<T: Serialize>(signed: &Signed<T>, pin: &[u8]) -> Result<bool> {
-    let pk = VerifyingKey::<MlDsa65>::from_public_key_der(pin).map_err(|_| "invalid pin")?;
-    // A report has one wire spelling. Alternate hex case must not make a
-    // second distinct observation out of a copy of a genuine receipt.
-    if signed.signature.bytes().any(|ch| ch.is_ascii_uppercase()) {
-        return Ok(false);
-    }
-    let Ok(raw) = hex::decode(&signed.signature) else {
-        return Ok(false);
-    };
-    let Ok(sig) = Signature::<MlDsa65>::try_from(raw.as_slice()) else {
-        return Ok(false);
-    };
-    Ok(pk.verify(&wire(&signed.data)?, &sig).is_ok())
-}
-fn name(s: &str) -> Result<()> {
-    if !(1..=32).contains(&s.len()) || !s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
-        return Err("invalid target".into());
-    }
-    Ok(())
 }
 // Hash the same identity and keys used for this decision, without rereading them.
 struct Identity {
@@ -239,10 +159,6 @@ fn approve(output: &str, dir: &Path, target: &str, package: &Path, out: &Path) -
     Ok(())
 }
 
-fn valid_window(a: &Authorization, t: u64) -> bool {
-    a.issued <= t && t < a.expires && a.expires.saturating_sub(a.issued) <= 600
-}
-
 #[derive(Clone, Copy)]
 enum Output<'a> {
     Sim,
@@ -358,9 +274,14 @@ fn apply(dir: &Path, input: &Path, output: &Path, sink: Output<'_>) -> Result<u8
 }
 
 mod inspect;
+fn print_audit(args: &[&str]) -> u8 {
+    let result = chinwag_audit::audit_args(args);
+    println!("{}", result.json());
+    result.exit_code()
+}
 
 pub fn invalid_audit() -> u8 {
-    inspect::audit::run(&[])
+    print_audit(&[])
 }
 
 pub const COMMANDS: &str = "provision, prepare, enroll, pack, approve, approve-pi, approve-pico, apply, apply-pi, apply-pico, verify, inspect, inspect-json, audit-json";
@@ -428,7 +349,7 @@ pub fn run(args: &[String]) -> Result<u8> {
                 *mode == "inspect-json",
             );
         }
-        ["audit-json", args @ ..] => return Ok(inspect::audit::run(args)),
+        ["audit-json", args @ ..] => return Ok(print_audit(args)),
         ["verify", dir, input, receipt] => {
             let dir = Path::new(dir);
             let raw = read(Path::new(receipt))?;
@@ -441,7 +362,7 @@ pub fn run(args: &[String]) -> Result<u8> {
                 return Err("receipt verification failed".into());
             }
             name(&r.data.device)?;
-            inspect::known_decision(&r.data.decision)?;
+            chinwag_audit::device::known_decision(&r.data.decision)?;
             println!(
                 "VERIFIED {} · {} · SHA256 {}",
                 r.data.device,
