@@ -255,6 +255,10 @@ fn slh_dsa_192s_survives_128kib_musl_stack_torture_and_rejects_tamper() {
             let sig2 = SlhDsa192sSignature::from_b64url(&sig.to_b64url()).unwrap();
             pk2.verify_domain(b"chinwag-stack-torture-v1|", b"128 KiB caller stack", &sig2)
                 .unwrap();
+            println!(
+                "CHECK_06_128KIB_STACK_PASS caller_stack_bytes=131072 guarded_stack_bytes=2097152 host_arch={}",
+                std::env::consts::ARCH
+            );
         })
         .unwrap();
     handle
@@ -292,4 +296,78 @@ fn mldsa65_seed_0600_nofollow_custody_rejects_symlinks_and_loose_perms() {
         MlDsa65Seed::load_from_0600_file_nofollow(&key_path).unwrap_err(),
         PqcError::UnsafeCustodyPath
     );
+}
+
+#[test]
+fn kat_ietf_hpke_pq_xwing_0x647a_base_vector_and_negative_tamper() {
+    let raw = include_str!("vectors/hpke-pq-x25519-mlkem768-0x647a-base.json");
+    let doc: serde_json::Value = serde_json::from_str(raw).expect("parse IETF HPKE-PQ JSON");
+    let vec0 = &doc["vectors"][0];
+    assert_eq!(vec0["kem_id"].as_u64(), Some(0x647a));
+    assert_eq!(vec0["kdf_id"].as_u64(), Some(1));
+    assert_eq!(vec0["aead_id"].as_u64(), Some(3));
+
+    let ikm_r: [u8; 32] = hex::decode(vec0["ikmR"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let expected_pk_rm = hex::decode(vec0["pkRm"].as_str().unwrap()).unwrap();
+    let enc = hex::decode(vec0["enc"].as_str().unwrap()).unwrap();
+    let info = hex::decode(vec0["info"].as_str().unwrap()).unwrap();
+    let enc0 = &vec0["encryptions"][0];
+    let aad = hex::decode(enc0["aad"].as_str().unwrap()).unwrap();
+    let ct = hex::decode(enc0["ct"].as_str().unwrap()).unwrap();
+    let expected_pt = hex::decode(enc0["pt"].as_str().unwrap()).unwrap();
+
+    // 1. Verify ikmR derives exact IETF pkRm (1,216 B X-Wing public key)
+    let seed = KemSeed::from_bytes(HpkeKemSuite::XWing, ikm_r).unwrap();
+    let derived_pk = seed.public_key();
+    assert_eq!(derived_pk.as_bytes(), expected_pk_rm.as_slice());
+
+    // 2. Verify KemSeed::open_base decrypts IETF encryption[0] to exact pt
+    let pt = seed.open_base(&enc, &info, &aad, &ct).unwrap();
+    assert_eq!(&*pt, expected_pt.as_slice());
+
+    // 3. Negative tamper checks (flipped ciphertext, wrong AAD, wrong info MUST fail)
+    let mut bad_ct = ct.clone();
+    bad_ct[0] ^= 0x01;
+    assert!(seed.open_base(&enc, &info, &aad, &bad_ct).is_err());
+    assert!(seed.open_base(&enc, &info, b"wrong-aad", &ct).is_err());
+    assert!(seed.open_base(&enc, b"wrong-info", &aad, &ct).is_err());
+}
+
+#[test]
+fn canonical_signing_payload_recursively_sorts_nested_objects_immune_to_preserve_order() {
+    use chinwag_pqc::trust::canonical_signing_payload;
+
+    // Deliberately reverse-ordered nested keys to catch any serde_json/preserve_order drift.
+    #[derive(serde::Serialize)]
+    struct Inner {
+        z_field: u32,
+        a_field: &'static str,
+    }
+    #[derive(serde::Serialize)]
+    struct Outer {
+        z_items: Vec<Inner>,
+        m_nested: Inner,
+        a_top: bool,
+        sig_to_omit: &'static str,
+    }
+
+    let sample = Outer {
+        z_items: vec![Inner {
+            z_field: 2,
+            a_field: "item",
+        }],
+        m_nested: Inner {
+            z_field: 1,
+            a_field: "nested",
+        },
+        a_top: true,
+        sig_to_omit: "must_be_omitted",
+    };
+
+    let bytes = canonical_signing_payload(b"dom|", &sample, "sig_to_omit").unwrap();
+    let expected = br#"dom|{"a_top":true,"m_nested":{"a_field":"nested","z_field":1},"z_items":[{"a_field":"item","z_field":2}]}"#;
+    assert_eq!(bytes.as_slice(), expected);
 }
