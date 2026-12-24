@@ -712,7 +712,16 @@ impl AtomicTaskIssue {
         let mut in_receipt = false;
         let mut in_trailer_section = false;
 
-        for line in rest.lines() {
+        // The writer separates frontmatter and its heading with a blank line.
+        // Consume one exact generated heading and leave authored headings alone.
+        let heading = format!("# {id} — {title}");
+        let mut lines = rest
+            .lines()
+            .skip_while(|line| line.trim().is_empty())
+            .peekable();
+        lines.next_if_eq(&heading.as_str());
+
+        for line in lines {
             if line.trim() == "## Signed K1+K2 Receipt Trailers" {
                 in_trailer_section = true;
                 continue;
@@ -730,10 +739,6 @@ impl AtomicTaskIssue {
                     receipt_trailers.push(line.trim().to_string());
                 }
             } else if !in_trailer_section {
-                // Skip the top `# ID — Title` heading if present so round-tripping doesn't duplicate it
-                if body_lines.is_empty() && line.starts_with("# ") {
-                    continue;
-                }
                 body_lines.push(line);
             }
         }
@@ -5763,6 +5768,71 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
+
+    mod markdown {
+        use super::{AtomicTaskIssue, DoraTier};
+
+        const HEADING: &str = "# CHWG-1234.01 — Check a title";
+
+        fn issue(body: &str) -> AtomicTaskIssue {
+            let mut card =
+                AtomicTaskIssue::new_unscoped("CHWG-1234.01", "Check a title", DoraTier::S);
+            card.body = body.into();
+            card.receipt_trailers = vec![
+                "K1-Seat-Signature: ed25519:DEV:sha256:abc123".into(),
+                "K2-Reviewer-Signature: ed25519:QA:sha256:def456  scope=fixture".into(),
+            ];
+            card
+        }
+
+        fn check(input: &str, expected: &AtomicTaskIssue) {
+            let parsed = AtomicTaskIssue::from_markdown(input).unwrap();
+            assert_eq!(parsed.receipt_trailers, expected.receipt_trailers);
+            assert_eq!(parsed.body, expected.body);
+            assert_eq!(parsed.to_markdown(), expected.to_markdown());
+        }
+
+        #[test]
+        fn canonical_issue_is_stable_across_rewrites() {
+            let card = issue("Check a title");
+            let canonical = card.to_markdown();
+            assert_eq!(canonical.lines().filter(|s| *s == HEADING).count(), 1);
+            check(&canonical, &card);
+        }
+
+        #[test]
+        fn leading_blank_lines_and_crlf_do_not_hide_the_generated_heading() {
+            let card = issue("First line  \n    indented\n\nLast line");
+            let spaced = card
+                .to_markdown()
+                .replacen(HEADING, &format!(" \t\n\n{HEADING}\n \t"), 1);
+            check(&spaced, &card);
+            check(&spaced.replace('\n', "\r\n"), &card);
+        }
+
+        #[test]
+        fn a_different_first_heading_without_a_generated_heading_is_user_text() {
+            for heading in [
+                "# Notes",
+                "# CHWG-1234.01 — Check a title again",
+                "# CHWG-1234.02 — Check a title",
+            ] {
+                let card = issue(&format!("{heading}\n\nDetails"));
+                // The user heading follows the closing delimiter immediately.
+                let raw = card
+                    .to_markdown()
+                    .replacen(&format!("\n{HEADING}\n\n"), "", 1);
+                assert!(raw.contains(&format!("\n---\n{heading}\n")));
+                check(&raw, &card);
+            }
+        }
+
+        #[test]
+        fn remove_only_one_generated_heading_and_keep_later_matches() {
+            let card = issue(&format!("{HEADING}\n\n# Notes\n\n{HEADING}\n\nDetails"));
+            check(&card.to_markdown(), &card);
+        }
+    }
 
     fn temp_tasks_dir(label: &str) -> PathBuf {
         let id = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
