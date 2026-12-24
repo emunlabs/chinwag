@@ -1,6 +1,6 @@
 //! Read-only interpretation of a bounded set of device reports. Reported request
 //! metadata is untrusted. Even a signed refusal may refer to malformed bytes.
-use crate::{Result, protocol::*};
+use crate::{Finding, Result, protocol::*};
 use ml_dsa::{MlDsa65, VerifyingKey, pkcs8::DecodePublicKey};
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -67,6 +67,9 @@ impl Summary {
     }
 
     pub fn finding(&self) -> &'static str {
+        self.classify().as_str()
+    }
+    fn classify(&self) -> Finding {
         // Only one delivery can make a fresh claim. A replay observes that
         // claim, and a storage hold may occur before the claim is known.
         if self.simulated
@@ -75,19 +78,19 @@ impl Summary {
             + self.refused_after_recording
             > 1
         {
-            "CONFLICT"
+            Finding::Conflict
         } else if self.held > 0 {
-            "HELD"
+            Finding::Held
         } else if self.host_observations > 0 {
-            "HOST_OBSERVATION"
+            Finding::HostObservation
         } else if self.simulated > 0 {
-            "SIMULATED"
+            Finding::Simulated
         } else if self.replay > 0 || self.refused_after_recording > 0 {
-            "CONSUMED"
+            Finding::Consumed
         } else if self.refused > 0 {
-            "REFUSED"
+            Finding::Refused
         } else {
-            "MISSING"
+            Finding::Missing
         }
     }
     // These suggestions explain a verdict. There is no path from prose to execution.

@@ -85,7 +85,7 @@ fn verify(args: &[&str]) -> Result<(Summary, PinHashes)> {
     Ok((summary, pins))
 }
 
-fn verdict(result: Result<(Summary, PinHashes)>) -> (u8, Value) {
+fn verdict(result: Result<(Summary, PinHashes)>) -> (Finding, Value) {
     // An invalid set yields no partial findings or caller-supplied fields.
     let mut out = json!({
         "provenance_verified": false, "device_finding": "INVALID",
@@ -93,15 +93,15 @@ fn verdict(result: Result<(Summary, PinHashes)>) -> (u8, Value) {
         "physical_outcome": "UNKNOWN", "retry_allowed": false
     });
     let Ok((summary, pins)) = result else {
-        return (4, out);
+        return (Finding::Invalid, out);
     };
-    let finding = summary.finding();
-    out["device_finding"] = json!(finding);
+    let finding = summary.classify();
+    out["device_finding"] = json!(finding.as_str());
     out["provenance_verified"] = json!(true);
     out["reports"] = json!(summary);
     out["next_step"] = json!(summary.next_step());
-    if matches!(finding, "HELD" | "CONFLICT" | "MISSING") {
-        return (4, out);
+    if finding.exit_code() != 0 {
+        return (finding, out);
     }
     // A handoff compares the exact set observed, regardless of delivery order.
     // Never include local paths, private material, or the reviewer's clock.
@@ -115,9 +115,9 @@ fn verdict(result: Result<(Summary, PinHashes)>) -> (u8, Value) {
         "report_sha256":summary.report_hashes,
         "global_completeness_proved":false,
     });
-    (0, out)
+    (finding, out)
 }
 
-pub(crate) fn evaluate(args: &[&str]) -> (u8, Value) {
+pub(crate) fn evaluate(args: &[&str]) -> (Finding, Value) {
     verdict(verify(args))
 }

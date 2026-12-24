@@ -1,6 +1,6 @@
 //! Frozen, public-only handoff from the field simulator. The expected bytes
 //! come from the pre-extraction CLI, not a second call to this library.
-use chinwag_audit::audit;
+use chinwag_audit::{Finding, audit};
 use std::{path::Path, process::Command};
 
 fn root() -> &'static Path {
@@ -17,6 +17,8 @@ fn library_and_command_match_the_recorded_case() {
         &[&path.join("first.json"), &path.join("replay.json")],
     );
     assert_eq!(result.exit_code(), 0);
+    assert_eq!(result.finding(), Finding::Simulated);
+    assert!(result.provenance_verified());
     assert_eq!(format!("{}\n", result.json()).as_bytes(), expected);
     let output = Command::new(env!("CARGO_BIN_EXE_chinwag-audit"))
         .current_dir(path)
@@ -61,6 +63,8 @@ fn invalid_evidence_never_leaks_a_partial_result() {
         let files: Vec<_> = reports.into_iter().map(|p| p.as_path()).collect();
         let result = audit(&path.join("trust"), &wrong, &files);
         assert_eq!(result.exit_code(), 4);
+        assert_eq!(result.finding(), Finding::Invalid);
+        assert!(!result.provenance_verified());
         assert_eq!(
             result.json(),
             &serde_json::json!({

@@ -8,18 +8,72 @@ use serde_json::Value;
 use std::path::Path;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// The evidence available for one request. No variant grants permission to act.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Finding {
+    /// A required input was missing, malformed, or unauthenticated.
+    Invalid,
+    /// No reports in a device-only inspection. A full audit requires at least one.
+    Missing,
+    /// The receiver reported a problem requiring investigation.
+    Held,
+    /// More than one distinct report claims the single admission.
+    Conflict,
+    /// The delivery was refused. Earlier deliveries may have consumed the grant.
+    Refused,
+    /// The grant ID was recorded. The physical effect remains unknown.
+    Consumed,
+    /// A receiver reported a simulated effect.
+    Simulated,
+    /// Software reported a write or acknowledgement, without physical proof.
+    HostObservation,
+}
+
+impl Finding {
+    /// Stable wire label for field evidence v1.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Invalid => "INVALID",
+            Self::Missing => "MISSING",
+            Self::Held => "HELD",
+            Self::Conflict => "CONFLICT",
+            Self::Refused => "REFUSED",
+            Self::Consumed => "CONSUMED",
+            Self::Simulated => "SIMULATED",
+            Self::HostObservation => "HOST_OBSERVATION",
+        }
+    }
+    fn exit_code(self) -> u8 {
+        match self {
+            Self::Refused | Self::Consumed | Self::Simulated | Self::HostObservation => 0,
+            Self::Invalid | Self::Missing | Self::Held | Self::Conflict => 4,
+        }
+    }
+}
+
 /// Result of a historical verification. Treat nonzero status as a hold.
 #[must_use]
 #[derive(Debug)]
 pub struct AuditResult {
-    status: u8,
+    finding: Finding,
     value: Value,
 }
 
 impl AuditResult {
     /// Zero means the supplied chain verified. A signed refusal can qualify.
     pub fn exit_code(&self) -> u8 {
-        self.status
+        self.finding.exit_code()
+    }
+
+    /// A typed device finding, independent of any assumption about physical effects.
+    pub fn finding(&self) -> Finding {
+        self.finding
+    }
+
+    /// Whether the chain verified, even when the reports call for manual review.
+    pub fn provenance_verified(&self) -> bool {
+        !matches!(self.finding, Finding::Invalid | Finding::Missing)
     }
 
     /// Structured evidence, including a deterministic inventory only on success.
@@ -45,6 +99,6 @@ pub fn audit(trust: &Path, request: &Path, reports: &[&Path]) -> AuditResult {
 
 /// CLI equivalent with positional paths in trust, request, reports order.
 pub fn audit_args(args: &[&str]) -> AuditResult {
-    let (status, value) = device::audit::evaluate(args);
-    AuditResult { status, value }
+    let (finding, value) = device::audit::evaluate(args);
+    AuditResult { finding, value }
 }
