@@ -118,7 +118,7 @@ audit_chain changed INVALID 4 "$tmp/refusal"
 audit_chain original CONSUMED 0 "$tmp/replay"
 audit_chain original SIMULATED 0 "$tmp/first" "$tmp/replay"
 audit_chain original INVALID 4 "$tmp/first" "$tmp/edited"
-echo 'PASS · builder, approver and device audited offline, incomplete or mixed proof rejected'
+echo 'PASS · builder, approver and device audited offline, changed request and mixed invalid reports rejected'
 echo 'PASS · changed command refused, original simulated once, replay refused, mismatched and edited reports rejected'
 
 # A separate authorization races across two processes on the disposable receiver.
