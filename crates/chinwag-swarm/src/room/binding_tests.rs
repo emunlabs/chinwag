@@ -600,6 +600,97 @@ fn remaining_daemon_wait_uses_original_wall_and_monotonic_cutoff() {
     fixture.clock.millis.store(60_000, Ordering::SeqCst);
     assert!(fixture.owner.remaining_validity().is_err());
 }
+
+#[test]
+fn peer_receive_wait_before_first_peer_uses_own_budget_without_admission() {
+    let fixture = Fixture::new();
+    assert_eq!(
+        fixture.owner.peer_receive_wait(),
+        Ok(Duration::from_secs(60))
+    );
+    fixture.clock.millis.store(59_750, Ordering::SeqCst);
+    assert_eq!(
+        fixture.owner.peer_receive_wait(),
+        Ok(Duration::from_millis(250))
+    );
+    assert!(fixture.gate.current_peer().is_err());
+    fixture.clock.millis.store(60_000, Ordering::SeqCst);
+    assert_eq!(
+        fixture.owner.peer_receive_wait(),
+        Err(BindingError::Expired)
+    );
+}
+
+#[test]
+fn peer_receive_wait_never_outlives_a_shorter_own_lease() {
+    for (wall, millis, expected) in [(1059, 40_000, 1000), (1040, 59_999, 1)] {
+        let mut fixture = Fixture::new();
+        let peer = advertisement(&fixture.peer, 3, 1, 1090);
+        let receipt = storage_receipt_for_private_test(&fixture.coordinator, &peer);
+        fixture.owner.bind_peer(&peer, &receipt).unwrap();
+        fixture.clock.wall.store(wall, Ordering::SeqCst);
+        fixture.clock.millis.store(millis, Ordering::SeqCst);
+        assert_eq!(
+            fixture.owner.peer_receive_wait(),
+            Ok(Duration::from_millis(expected))
+        );
+    }
+}
+
+#[test]
+fn own_renewal_cannot_mask_peer_wall_or_monotonic_expiry() {
+    for (wall, millis, expected) in [(1059, 40_000, 1000), (1040, 59_999, 1)] {
+        let mut fixture = Fixture::new();
+        fixture.bind_peer(3, 1);
+        fixture.clock.wall.store(1030, Ordering::SeqCst);
+        fixture.clock.millis.store(30_000, Ordering::SeqCst);
+        let ticket = fixture.owner.prepare_renewal().unwrap();
+        let ad = renewed_own(&fixture, 2, 1090, 11);
+        let receipt = storage_receipt_for_private_test(&fixture.coordinator, &ad);
+        fixture.owner.commit_renewal(ticket, ad, receipt).unwrap();
+        fixture.clock.wall.store(wall, Ordering::SeqCst);
+        fixture.clock.millis.store(millis, Ordering::SeqCst);
+        assert_eq!(
+            fixture.owner.peer_receive_wait(),
+            Ok(Duration::from_millis(expected))
+        );
+        // Reach just one of the original peer cutoffs. Own renewal is still live.
+        if wall == 1059 {
+            fixture.clock.wall.store(1060, Ordering::SeqCst);
+        } else {
+            fixture.clock.millis.store(60_000, Ordering::SeqCst);
+        }
+        assert_eq!(
+            fixture.owner.peer_receive_wait(),
+            Err(BindingError::Expired)
+        );
+        assert_eq!(
+            fixture.owner.remaining_validity(),
+            Ok(Duration::from_secs(30))
+        );
+        assert!(fixture.gate.current_peer().is_err());
+    }
+}
+
+#[test]
+fn peer_receive_wait_tracks_a_fresh_verified_peer_revision() {
+    let mut fixture = Fixture::new();
+    let peer = advertisement(&fixture.peer, 3, 1, 1040);
+    let receipt = storage_receipt_for_private_test(&fixture.coordinator, &peer);
+    fixture.owner.bind_peer(&peer, &receipt).unwrap();
+    fixture.clock.wall.store(1030, Ordering::SeqCst);
+    fixture.clock.millis.store(30_000, Ordering::SeqCst);
+    assert_eq!(
+        fixture.owner.peer_receive_wait(),
+        Ok(Duration::from_secs(10))
+    );
+    fixture.bind_peer(3, 2);
+    assert_eq!(
+        fixture.owner.peer_receive_wait(),
+        Ok(Duration::from_secs(30))
+    );
+}
+
 #[test]
 fn own_advertisement_session_and_storage_receipt_cannot_be_replaced() {
     let local = identity();
@@ -747,12 +838,31 @@ fn suspend_and_reopen_keep_gate_denied_preserve_nonces_and_accept_unchanged_peer
     assert_eq!(fixture.gate.posture().unwrap().phase, "LIVE_AT_OBSERVATION");
     assert!(fixture.gate.current_peer().is_ok());
 
+    assert!(
+        !fixture
+            .gate
+            .current_peer()
+            .unwrap()
+            .advances_peer_revision()
+    );
+
     // Once bound on the active session, replaying the exact same revision again
     // on the same socket is still rejected as a replay.
     assert!(matches!(
         next_owner.bind_peer(&peer_ad, &peer_receipt),
         Err(BindingError::Replay)
     ));
+
+    let advance = advertisement(&fixture.peer, 3, 2, 1080);
+    let proof = storage_receipt_for_private_test(&fixture.coordinator, &advance);
+    next_owner.bind_peer(&advance, &proof).unwrap();
+    assert!(
+        fixture
+            .gate
+            .current_peer()
+            .unwrap()
+            .advances_peer_revision()
+    );
 
     // Terminal revocation permanently blocks reopen_owner.
     drop(next_owner);
@@ -899,4 +1009,66 @@ fn expired_inflight_renewal_retires_nonce_and_suspends_for_single_reopen() {
             .bind_own(replay_retired_nonce, bad_receipt, &"02".repeat(32))
             .is_err()
     );
+}
+
+#[test]
+fn own_renewal_cannot_slide_the_first_peer_deadline() {
+    for (wall, millis) in [(1060, 30_000), (1030, 60_000)] {
+        let mut fixture = Fixture::new();
+        fixture.clock.wall.store(1030, Ordering::SeqCst);
+        fixture.clock.millis.store(30_000, Ordering::SeqCst);
+        let ticket = fixture.owner.prepare_renewal().unwrap();
+        let ad = renewed_own(&fixture, 2, 1090, 11);
+        let receipt = storage_receipt_for_private_test(&fixture.coordinator, &ad);
+        fixture.owner.commit_renewal(ticket, ad, receipt).unwrap();
+        assert_eq!(
+            fixture.owner.peer_receive_wait(),
+            Ok(Duration::from_secs(30))
+        );
+        fixture.clock.wall.store(wall, Ordering::SeqCst);
+        fixture.clock.millis.store(millis, Ordering::SeqCst);
+        assert_eq!(
+            fixture.owner.peer_receive_wait(),
+            Err(BindingError::Expired)
+        );
+        assert!(fixture.owner.remaining_validity().is_ok());
+        assert!(fixture.gate.current_peer().is_err());
+    }
+}
+
+#[test]
+fn replacement_uses_new_attachment_budget_and_keeps_old_peer_closed() {
+    let mut fixture = Fixture::new();
+    fixture.bind_peer(3, 1);
+    let old = fixture.gate.current_peer().unwrap();
+    fixture.owner.suspend_for_reconnect().unwrap();
+    let mut next = fixture
+        .gate
+        .reopen_owner(
+            fixture.local.endpoint_id(),
+            fixture.coordinator.endpoint_id(),
+            fixture.gate.configuration().relay_policy(),
+            "https://owned-room.invalid/",
+        )
+        .unwrap();
+    let own = advertisement(&fixture.local, 2, 1, 1080);
+    let receipt = storage_receipt_for_private_test(&fixture.coordinator, &own);
+    next.bind_own(own, receipt, &"02".repeat(32)).unwrap();
+    fixture.clock.wall.store(1060, Ordering::SeqCst);
+    assert_eq!(next.peer_receive_wait(), Ok(Duration::from_secs(20)));
+    assert!(old.revalidate_for(fixture.peer.endpoint_id()).is_err());
+    assert!(fixture.gate.current_peer().is_err());
+    fixture.clock.wall.store(1080, Ordering::SeqCst);
+    assert_eq!(next.peer_receive_wait(), Err(BindingError::Expired));
+}
+
+#[test]
+fn only_verified_same_session_progress_can_reset_reconnect_backoff() {
+    let mut fixture = Fixture::new();
+    for (session, revision, advanced) in [(3, 1, false), (3, 2, true), (4, 1, false), (4, 2, true)]
+    {
+        fixture.bind_peer(session, revision);
+        let current = fixture.gate.current_peer().unwrap();
+        assert_eq!(current.advances_peer_revision(), advanced);
+    }
 }

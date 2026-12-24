@@ -198,6 +198,7 @@ impl OwnRenewal {
     }
 }
 struct PeerJoin {
+    advances_revision: bool,
     advertisement: Advertisement,
     receipt: Receipt,
     address: EndpointAddr,
@@ -363,6 +364,7 @@ impl DaemonPeerGate {
             gate: self.clone(),
             origin: origin.into(),
             suspended_for_reconnect: false,
+            first_peer_cutoff: None,
         })
     }
     /// Reopen an already-started, non-revoked gate after a transient room
@@ -399,6 +401,7 @@ impl DaemonPeerGate {
             gate: self.clone(),
             origin: origin.into(),
             suspended_for_reconnect: false,
+            first_peer_cutoff: None,
         })
     }
 }
@@ -448,6 +451,13 @@ pub struct VerifiedDaemonPeer {
     peer: Arc<PeerJoin>,
 }
 impl VerifiedDaemonPeer {
+    /// True only for a strictly increasing signed revision in a known session.
+    /// A first record or a cached, still-valid record cannot reset backoff.
+    /// This historical bit grants no authority to send a frame.
+    pub fn advances_peer_revision(&self) -> bool {
+        self.peer.advances_revision
+    }
+
     pub fn peer_advertisement(&self) -> &Advertisement {
         &self.peer.advertisement
     }
@@ -543,6 +553,7 @@ pub(crate) struct DaemonRoomOwner {
     gate: DaemonPeerGate,
     origin: String,
     suspended_for_reconnect: bool,
+    first_peer_cutoff: Option<(u64, Instant)>,
 }
 impl DaemonRoomOwner {
     pub(crate) fn origin(&self) -> &str {
@@ -724,6 +735,38 @@ impl DaemonRoomOwner {
         }));
         Ok(())
     }
+    // HTTP renewal races the WebSocket receive. Recomputing the wait after
+    // each renewal must never move the peer's earlier cutoff. A new socket
+    // starts with the original local attachment budget until a peer arrives.
+    pub(crate) fn peer_receive_wait(&self) -> Result<Duration, BindingError> {
+        let state = self
+            .gate
+            .shared
+            .state
+            .lock()
+            .map_err(|_| BindingError::Revoked)?;
+        let (now, instant) = self.gate.shared.clock.now()?;
+        if state.closed || !state.active_owner || self.suspended_for_reconnect {
+            return Err(BindingError::Revoked);
+        }
+        let remaining = |expiry: u64, deadline: Instant| {
+            check_time(expiry, deadline, now, instant)?;
+            Ok::<_, BindingError>(
+                Duration::from_secs(expiry - now).min(deadline.saturating_duration_since(instant)),
+            )
+        };
+        let own = state.own.as_ref().ok_or(BindingError::Unavailable)?;
+        let own_wait = remaining(own.advertisement.expiry_unix, own.deadline)?;
+        let (expiry, deadline) = match &state.peer {
+            Some(peer) if peer.generation == state.generation => {
+                (peer.advertisement.expiry_unix, peer.deadline)
+            }
+            Some(_) => return Err(BindingError::Revoked),
+            None => self.first_peer_cutoff.ok_or(BindingError::Unavailable)?,
+        };
+        Ok(own_wait.min(remaining(expiry, deadline)?))
+    }
+
     pub(crate) fn remaining_validity(&self) -> Result<Duration, BindingError> {
         let state = self
             .gate
@@ -792,6 +835,7 @@ impl DaemonRoomOwner {
             return Err(BindingError::Replay);
         }
         state.own_nonces.push(advertisement.challenge_nonce.clone());
+        self.first_peer_cutoff = Some((advertisement.expiry_unix, expires));
         state.own = Some(Arc::new(OwnJoin {
             advertisement,
             receipt,
@@ -854,6 +898,7 @@ impl DaemonRoomOwner {
         let own = state.own.as_ref().ok_or(BindingError::Unavailable)?;
         check_time(own.advertisement.expiry_unix, own.deadline, now, instant)?;
         let mut effective_deadline = expires;
+        let mut advances_revision = false;
         if let Some(&previous) = state.seen_peer_sessions.get(&advertisement.session_id) {
             if state.active_peer_session.as_deref() != Some(advertisement.session_id.as_str()) {
                 return Err(BindingError::Replay);
@@ -886,6 +931,8 @@ impl DaemonRoomOwner {
                 effective_deadline = expires.min(original_deadline);
             } else if advertisement.revision <= previous {
                 return Err(BindingError::Replay);
+            } else {
+                advances_revision = true;
             }
         } else if state.seen_peer_sessions.len() >= MAX_OWN_PRESENCE_NONCES {
             return Err(BindingError::Replay);
@@ -906,6 +953,7 @@ impl DaemonRoomOwner {
             .checked_add(1)
             .ok_or(BindingError::Revoked)?;
         state.peer = Some(Arc::new(PeerJoin {
+            advances_revision,
             advertisement: advertisement.clone(),
             receipt: receipt.clone(),
             address,
