@@ -26,6 +26,8 @@
 //! - `1392..1408`(`16 B`) : `aead_tag` (`16 B` `ChaCha20-Poly1305` authentication tag)
 //! - `1408..`             : `ciphertext_payload` (`ciphertext_len` bytes, sealed with `wire[0..1252]` as AAD)
 
+pub mod v3;
+
 use crate::relay_failover::{FailoverError, ReplayWindow, validate_timestamp_window};
 use core::convert::Infallible;
 use crc::{CRC_32_ISCSI, Crc};
