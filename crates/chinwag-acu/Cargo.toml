@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
 description = "Chinwag Access Control Unit (ACU) pairing-based encryption with dynamic policy evolution (derived from ePrint 2026/1141) over BLS12-381 + Ed25519 for CISO fat-client iroh P2P share issuance, Zero-Plaintext-At-Rest inboxes, CI/CD root-cause payload encryption, instant revocation, and Shadow-KV warm forks."
 
 [dependencies]

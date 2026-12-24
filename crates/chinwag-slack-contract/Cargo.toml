@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
 description = "Zero-source BlindSlackBeatV1 schema, RFC 8785 JCS canonicalizer, and K1+K2 Ed25519 receipt verification."
 
 [dependencies]
