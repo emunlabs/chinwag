@@ -84,8 +84,23 @@ fn optional_witness_eq(left: Option<&str>, right: Option<&str>) -> Choice {
 }
 impl ConstantTimeEq for OriginalWitnesses<'_> {
     fn ct_eq(&self, other: &Self) -> Choice {
-        optional_witness_eq(self.public_key, other.public_key)
-            & optional_witness_eq(self.signature, other.signature)
+        // ALISTAIR Wave 2 H-2 strip closure: when BOTH copies carry `chinwag-bus-sig-v4`
+        // ML-DSA-65 witnesses, legacy Ed25519 fields are optional transition metadata.
+        // Ignoring stripped/added Ed25519 fields prevents an on-path relay stripping Ed25519
+        // from a dual-signed message from poisoning the genuine copy with `ConflictingOriginal`,
+        // while still comparing `sender_key_id_mldsa65`, `signature_mldsa65_b64url`,
+        // `sender_endpoint_id`, and `digest` in constant time.
+        let both_v4 = Choice::from(u8::from(
+            self.sig_version == Some("chinwag-bus-sig-v4")
+                && other.sig_version == Some("chinwag-bus-sig-v4")
+                && self.sender_key_id_mldsa65.is_some()
+                && other.sender_key_id_mldsa65.is_some()
+                && self.signature_mldsa65_b64url.is_some()
+                && other.signature_mldsa65_b64url.is_some(),
+        ));
+        let legacy_eq = optional_witness_eq(self.public_key, other.public_key)
+            & optional_witness_eq(self.signature, other.signature);
+        (both_v4 | legacy_eq)
             & optional_witness_eq(self.sig_version, other.sig_version)
             & optional_witness_eq(self.sender_key_id_mldsa65, other.sender_key_id_mldsa65)
             & optional_witness_eq(
