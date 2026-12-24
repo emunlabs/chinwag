@@ -1,0 +1,38 @@
+[package]
+name = "chinwag-pqc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Chinwag Post-Quantum Cryptography core: ML-DSA-65 (FIPS 204), guarded SLH-DSA-SHA2-192s (FIPS 205), HPKE X-Wing (0x647a) & pure ML-KEM-768 (0x0041), and offline root-signed 2 MiB roster + trust bootstrap schemas."
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+base64 = { version = "=0.22.1", default-features = false, features = ["alloc"] }
+blake3 = { version = "=1.8.7", default-features = false }
+getrandom = "=0.4.3"
+hex = { version = "=0.4.3", default-features = false, features = ["alloc"] }
+hpke = { version = "=0.15.1", default-features = false, features = ["alloc", "x25519", "mlkem", "chacha", "hkdfsha2"] }
+ml-dsa = { version = "=0.1.3", default-features = false, features = ["alloc", "zeroize"] }
+rand_core = { version = "=0.10.1", default-features = false }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+sha2 = { version = "=0.11.1", default-features = false }
+slh-dsa = { version = "=0.2.0", features = ["zeroize"] }
+subtle = { version = "=2.6.1", default-features = false }
+thiserror = "2"
+zeroize = { version = "=1.9.1", default-features = false, features = ["alloc", "derive"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "=1.1.5", features = ["fs", "process"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "=0.4.3", features = ["wasm_js"] }
+
+[dev-dependencies]
+ml-kem = { version = "=0.3.4", features = ["hazmat"] }
+tempfile = "=3.27.0"
