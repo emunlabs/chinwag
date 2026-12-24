@@ -88,6 +88,13 @@ fn prepare(root: &Path, target: &str) -> Result<()> {
 
 // Supply the pins over a previously authenticated channel. Never import a secret.
 fn enroll(dir: &Path, pins: &Path, public: &Path) -> Result<()> {
+    for marker in ["authority.pub", "successor.pub"] {
+        match fs::symlink_metadata(pins.join(marker)) {
+            Ok(_) => return Err("authority profile requires v2-enroll".into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
     let target = String::from_utf8(read(&pins.join("target"))?)?;
     name(&target)?;
     let builder = read(&pins.join("builder.pub"))?;
@@ -161,6 +168,7 @@ fn approve(output: &str, dir: &Path, target: &str, package: &Path, out: &Path) -
 
 #[derive(Clone, Copy)]
 enum Output<'a> {
+    BoundSim(&'a str),
     Sim,
     Pi,
     Pico(&'a str),
@@ -192,6 +200,7 @@ fn decide(
     }
     let permitted = match sink {
         Output::Sim => "approve",
+        Output::BoundSim(scope) => scope,
         Output::Pi => "approve-pi",
         Output::Pico(_) => "approve-pico",
     };
@@ -208,7 +217,7 @@ fn decide(
     if !ledger::canonical_id(&a.id) || !matches!(action.as_str(), "LIGHT 1" | "LIGHT 2") {
         return refuse("POLICY");
     }
-    if !matches!(sink, Output::Sim) && action != "LIGHT 1" {
+    if !matches!(sink, Output::Sim | Output::BoundSim(_)) && action != "LIGHT 1" {
         return refuse("PI ONLY HAS LIGHT 1");
     }
     match ledger::claim_checked(dir, &a.id, &identity.binding, || {
@@ -274,8 +283,15 @@ fn apply(dir: &Path, input: &Path, output: &Path, sink: Output<'_>) -> Result<u8
 }
 
 mod inspect;
+mod rotation;
 fn print_audit(args: &[&str]) -> u8 {
-    let result = chinwag_audit::audit_args(args);
+    let result = match args {
+        ["--authority", dir, files @ ..] => {
+            let bundles: Vec<_> = files.iter().map(Path::new).collect();
+            chinwag_audit::authority::audit(Path::new(dir), &bundles)
+        }
+        _ => chinwag_audit::audit_args(args),
+    };
     println!("{}", result.json());
     result.exit_code()
 }
@@ -284,11 +300,12 @@ pub fn invalid_audit() -> u8 {
     print_audit(&[])
 }
 
-pub const COMMANDS: &str = "provision, prepare, enroll, pack, approve, approve-pi, approve-pico, apply, apply-pi, apply-pico, verify, inspect, inspect-json, audit-json";
+pub const COMMANDS: &str = "v2-provision, v2-prepare, v2-enroll, v2-pin, v2-disconnect, v2-queue, v2-approve, v2-begin, v2-issue, v2-revoke, v2-sync, v2-drain, provision, prepare, enroll, pack, approve, approve-pi, approve-pico, apply, apply-pi, apply-pico, verify, inspect, inspect-json, audit-json";
 
 pub fn run(args: &[String]) -> Result<u8> {
     let v: Vec<_> = args.iter().map(String::as_str).collect();
     match v.as_slice() {
+        [mode, ..] if mode.starts_with("v2-") => return rotation::run(&v),
         ["provision", dir, target] => provision(Path::new(dir), target)?,
         ["prepare", dir, target] => prepare(Path::new(dir), target)?,
         ["enroll", dir, pins, public] => {
