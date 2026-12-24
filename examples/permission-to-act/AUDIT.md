@@ -41,13 +41,13 @@ app=${app:-room-light}
 | `audit-json` with the replay | The builder signed this package, the approver signed a grant for its digest and target, and the receiver signed the replay finding. The ID was consumed. The original result is still missing. |
 | `audit-json` with both reports | The same receiver also reported a simulation. The finding becomes `SIMULATED`. A simulation says nothing about a physical effect. |
 
-**Exit 0 means the supplied chain verified.** A refusal or replay can pass that check. Read `device_finding` separately. Every result has `physical_outcome: "UNKNOWN"` and `retry_allowed: false`.
+**Exit 0 from `audit-json` means the supplied chain verified.** A refusal or replay can pass that check. Read `device_finding` separately. Every result has `physical_outcome: "UNKNOWN"` and `retry_allowed: false`.
 
-**Exit 4 means stop.** Missing, malformed or mismatched inputs give `INVALID` with no partial findings. Authenticated reports can also produce `HELD` or `CONFLICT`. Preserve those reports for review. No exit-4 result produces an inventory. Treat any other failure, missing output or malformed JSON as inconclusive.
+**Exit 4 from `audit-json` means stop.** Missing, malformed or mismatched inputs give `INVALID` with no partial findings. Authenticated reports can also produce `HELD` or `CONFLICT`. Preserve those reports for review. No exit-4 result produces an inventory. Treat any other failure, missing output or malformed JSON as inconclusive.
 
 ## Compare a fingerprint offline
 
-This optional step uses `jq` and the [field receipt queue](../field-receipts/). It creates a new private directory and queues one SHA-256 fingerprint locally. Nothing is uploaded. On the original machine the queue source is next to the field example. On another machine set `queue` to a trusted field-receipts executable first.
+This optional step uses `jq` and the [field receipt queue](../field-receipts/). It creates a new private directory and queues one SHA-256 fingerprint locally. Nothing is uploaded. On the original machine the queue source is next to the field example. Its locked dependencies must already be cached. To prepare in advance, run `cargo fetch --locked --manifest-path examples/field-receipts/Cargo.toml` from the repository root while online. On another machine set `queue` to a trusted field-receipts executable first.
 
 ```sh
 (
@@ -55,7 +55,7 @@ This optional step uses `jq` and the [field receipt queue](../field-receipts/). 
     umask 077
     if [ -z "${queue:-}" ]; then
         src=$(dirname "$app")/../../../field-receipts
-        cargo build --locked --manifest-path "$src/Cargo.toml"
+        cargo build --offline --locked --manifest-path "$src/Cargo.toml"
         queue="$src/target/debug/field-receipts"
     fi
     review=$(mktemp -d "${TMPDIR:-/tmp}/review.XXXXXX")
