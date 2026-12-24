@@ -6,7 +6,10 @@
 //!
 //! Binds a `48 B` `SLH-DSA-SHA2-192s` `RootTrustPinFile` and `<= 2 MiB` `OfflineRosterBundleV2`
 //! directly to an exact `5B` release binary SHA-256 without recompiling any binary.
-//! Refuses to touch `~/.chinwag/signing` unless `--allow-live-cutover` is passed explicitly.
+//! Enforces atomic `O_CREAT | O_EXCL | O_NOFOLLOW` `0600` private-key custody (`sync_all()`),
+//! zeroized root-key reads (`0600`, `nlink == 1`, owner UID, `O_NOFOLLOW`), non-downgrading
+//! epoch floors, and universal live-signing-directory refusal unless `--allow-live-cutover` is
+//! explicitly passed.
 
 #![forbid(unsafe_code)]
 
@@ -17,22 +20,22 @@ use chinwag_pqc::{
     trust::{OfflineRosterBundleV2, RootTrustPinFile, RosterEntryV2},
 };
 use std::{
+    collections::BTreeSet,
     fs,
-    path::{Path, PathBuf},
+    io::{Read, Write},
+    path::{Component, Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+use zeroize::Zeroizing;
 
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-fn usage_and_exit() -> ! {
-    eprintln!(
-        "Usage:\n  \
-         chinwag-pqc-ceremony init-root --out-dir <DIR> --release-sha256 <64HEX> [--epoch <N>] [--valid-days <D>] [--seat <SEAT>:<ROLE> ...] [--allow-live-cutover]\n  \
-         chinwag-pqc-ceremony verify-roster --pin <PIN_JSON> --roster <ROSTER_JSON> --release-sha256 <64HEX> [--min-epoch <N>]\n  \
-         chinwag-pqc-ceremony rotate-roster --root-sk <ROOT_SK_BIN> --prev-roster <ROSTER_JSON> --out-roster <OUT_JSON> --epoch <N> --release-sha256 <64HEX> [--revoke-kid <64HEX> ...] [--valid-days <D>]"
-    );
-    std::process::exit(2);
+fn usage_string() -> &'static str {
+    "Usage:\n  \
+     chinwag-pqc-ceremony init-root --out-dir <DIR> --release-sha256 <64HEX> [--epoch <N>=1] [--valid-days <D>=365] [--seat <SEAT>:<ROLE> ...] [--allow-live-cutover]\n  \
+     chinwag-pqc-ceremony verify-roster --pin <PIN_JSON> --roster <ROSTER_JSON> --release-sha256 <64HEX> [--min-epoch <N>] [--allow-live-cutover]\n  \
+     chinwag-pqc-ceremony rotate-roster --root-sk <ROOT_SK_BIN> --prev-roster <ROSTER_JSON> --out-roster <OUT_JSON> --epoch <N> --release-sha256 <64HEX> [--revoke-kid <64HEX> ...] [--valid-days <D>=365] [--allow-live-cutover]"
 }
 
 fn now_unix() -> u64 {
@@ -46,30 +49,157 @@ fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-fn refuse_live_signing_dir(path: &Path, allow_live: bool) {
+fn is_valid_ident_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Normalizes a path by resolving relative paths against `current_dir()`, canonicalizing the
+/// longest existing ancestor (catching symlinks, `//`, and `..` traversal), and rebuilding clean
+/// lexical components.
+fn normalize_path_for_guard(path: &Path) -> Result<PathBuf, String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("failed to resolve current_dir: {e}"))?
+            .join(path)
+    };
+
+    let mut existing = abs.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() && fs::symlink_metadata(&existing).is_err() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        if !existing.pop() {
+            break;
+        }
+    }
+    let base = fs::canonicalize(&existing).unwrap_or(existing);
+    let mut joined = base;
+    for seg in tail.into_iter().rev() {
+        joined.push(seg);
+    }
+
+    let mut clean = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    Ok(clean)
+}
+
+fn path_targets_live_signing(norm: &Path) -> bool {
+    let comps: Vec<String> = norm
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    if comps.iter().any(|c| c.contains("owner_ed25519")) {
+        return true;
+    }
+    for win in comps.windows(2) {
+        if win[0] == ".chinwag" && win[1] == "signing" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Universally refuses any path (direct, relative, `//`, or symlinked) targeting
+/// `~/.chinwag/signing` or `owner_ed25519` unless `--allow-live-cutover` was explicitly passed.
+fn refuse_live_signing_dir(path: &Path, allow_live: bool) -> Result<(), String> {
     if allow_live {
-        return;
+        return Ok(());
     }
-    let s = path.to_string_lossy();
-    if s.contains(".chinwag/signing") || s.contains("owner_ed25519") {
-        eprintln!(
-            "REFUSED: target path touches live ~/.chinwag/signing; pass --allow-live-cutover explicitly only at Wave 5C."
+    // Check raw lexical form AND resolved/canonicalized form so symlinked targets cannot bypass.
+    if path_targets_live_signing(path) {
+        return Err(
+            "REFUSED: target path touches live ~/.chinwag/signing or owner_ed25519; pass --allow-live-cutover explicitly only at Wave 5C."
+                .to_owned(),
         );
-        std::process::exit(3);
     }
+    let norm = normalize_path_for_guard(path)?;
+    if path_targets_live_signing(&norm) {
+        return Err(
+            "REFUSED: resolved target path touches live ~/.chinwag/signing or owner_ed25519; pass --allow-live-cutover explicitly only at Wave 5C."
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
-fn write_0600_new_file(path: &Path, bytes: &[u8]) {
-    if path.exists() {
-        eprintln!("REFUSED: output file already exists (never overwrite keys): {}", path.display());
-        std::process::exit(4);
-    }
-    fs::write(path, bytes).expect("write private output");
-    #[cfg(unix)]
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+/// Atomically creates a brand-new regular file with `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`,
+/// exact initial permissions (`mode`), and `sync_all()`. Never overwrites existing files, never
+/// follows symlinks (even dangling ones), and eliminates any transient `0644` window for secrets.
+#[cfg(unix)]
+fn write_new_file_atomic_nofollow(path: &Path, bytes: &[u8], mode_bits: u32) -> Result<(), String> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mode = Mode::from_raw_mode(mode_bits as rustix::fs::RawMode);
+    let fd = open(path, flags, mode)
+        .map_err(|e| format!("REFUSED atomic create_new nofollow {}: {e}", path.display()))?;
+    let mut file = fs::File::from(fd);
+    file.write_all(bytes)
+        .map_err(|e| format!("write failed {}: {e}", path.display()))?;
+    file.sync_all()
+        .map_err(|e| format!("sync_all failed {}: {e}", path.display()))?;
+    Ok(())
 }
 
-fn cmd_init_root(args: &[String]) {
+/// Reads an offline 96-byte `SLH-DSA-SHA2-192s` secret key with `O_NOFOLLOW`, verifying regular
+/// file type, owner UID, `nlink == 1`, strict `0600` permissions, and exact length into a
+/// `Zeroizing` buffer.
+#[cfg(unix)]
+fn read_0600_root_sk_nofollow(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("REFUSED root-sk open nofollow {}: {e}", path.display()))?;
+    let file = fs::File::from(fd);
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("root-sk stat failed {}: {e}", path.display()))?;
+    let euid = rustix::process::geteuid().as_raw();
+    if !meta.is_file()
+        || meta.uid() != euid
+        || meta.nlink() != 1
+        || (meta.mode() & 0o077) != 0
+        || meta.len() != SLH_DSA_192S_SK_BYTES as u64
+    {
+        return Err(format!(
+            "REFUSED unsafe root-sk custody {} (must be 0600 regular file, nlink==1, owned by euid, {} B)",
+            path.display(),
+            SLH_DSA_192S_SK_BYTES
+        ));
+    }
+    let mut buf = Zeroizing::new(Vec::with_capacity(SLH_DSA_192S_SK_BYTES));
+    file.take((SLH_DSA_192S_SK_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("root-sk read failed {}: {e}", path.display()))?;
+    if buf.len() != SLH_DSA_192S_SK_BYTES {
+        return Err("REFUSED root-sk unexpected byte length".to_owned());
+    }
+    Ok(buf)
+}
+
+fn cmd_init_root(args: &[String]) -> Result<String, String> {
     let mut out_dir: Option<PathBuf> = None;
     let mut release_sha256: Option<String> = None;
     let mut epoch: u64 = 1;
@@ -82,101 +212,118 @@ fn cmd_init_root(args: &[String]) {
         match args[i].as_str() {
             "--out-dir" => {
                 i += 1;
-                out_dir = Some(PathBuf::from(args.get(i).unwrap_or_else(|| usage_and_exit())));
+                out_dir = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| usage_string().to_owned())?,
+                ));
             }
             "--release-sha256" => {
                 i += 1;
-                release_sha256 = Some(args.get(i).unwrap_or_else(|| usage_and_exit()).clone());
+                release_sha256 = Some(
+                    args.get(i)
+                        .ok_or_else(|| usage_string().to_owned())?
+                        .clone(),
+                );
             }
             "--epoch" => {
                 i += 1;
                 epoch = args
                     .get(i)
-                    .unwrap_or_else(|| usage_and_exit())
+                    .ok_or_else(|| usage_string().to_owned())?
                     .parse()
-                    .expect("invalid --epoch");
+                    .map_err(|_| "ERR: invalid --epoch".to_owned())?;
             }
             "--valid-days" => {
                 i += 1;
                 valid_days = args
                     .get(i)
-                    .unwrap_or_else(|| usage_and_exit())
+                    .ok_or_else(|| usage_string().to_owned())?
                     .parse()
-                    .expect("invalid --valid-days");
+                    .map_err(|_| "ERR: invalid --valid-days".to_owned())?;
             }
             "--seat" => {
                 i += 1;
-                let spec = args.get(i).unwrap_or_else(|| usage_and_exit());
+                let spec = args.get(i).ok_or_else(|| usage_string().to_owned())?;
                 let (seat, role) = spec
                     .split_once(':')
-                    .expect("--seat must be formatted as SEAT:ROLE");
+                    .ok_or_else(|| "ERR: --seat must be formatted as SEAT:ROLE".to_owned())?;
                 seats.push((seat.to_ascii_uppercase(), role.to_owned()));
             }
             "--allow-live-cutover" => allow_live = true,
-            _ => usage_and_exit(),
+            _ => return Err(usage_string().to_owned()),
         }
         i += 1;
     }
 
-    let out_dir = out_dir.unwrap_or_else(|| usage_and_exit());
-    let release_sha = release_sha256.unwrap_or_else(|| usage_and_exit());
+    // Validate EVERY input strictly BEFORE creating any directories or writing any key material!
+    let out_dir = out_dir.ok_or_else(|| usage_string().to_owned())?;
+    let release_sha = release_sha256.ok_or_else(|| usage_string().to_owned())?;
     if !is_valid_sha256_hex(&release_sha) {
-        eprintln!("ERR: --release-sha256 must be 64 lowercase hex characters");
-        std::process::exit(2);
+        return Err("ERR: --release-sha256 must be 64 lowercase hex characters".to_owned());
     }
-    refuse_live_signing_dir(&out_dir, allow_live);
-    fs::create_dir_all(&out_dir).expect("create ceremony output dir");
-    #[cfg(unix)]
-    fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700 out-dir");
-
-    let seeds_dir = out_dir.join("seat-seeds");
-    fs::create_dir_all(&seeds_dir).expect("create seat-seeds dir");
-    #[cfg(unix)]
-    fs::set_permissions(&seeds_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700 seeds");
-
+    if epoch == 0 {
+        return Err("ERR: --epoch must be >= 1".to_owned());
+    }
+    if valid_days == 0 {
+        return Err("ERR: --valid-days must be >= 1".to_owned());
+    }
     if seats.is_empty() {
         seats.push(("GEMINI-PM".to_owned(), "bus_signing".to_owned()));
         seats.push(("WORKHORSE".to_owned(), "bus_signing".to_owned()));
     }
+    let mut unique_seats: BTreeSet<(String, String)> = BTreeSet::new();
+    for (seat, role) in &seats {
+        if !is_valid_ident_segment(seat) || !is_valid_ident_segment(role) {
+            return Err(format!(
+                "ERR: invalid --seat '{seat}:{role}' (ASCII [A-Za-z0-9_-], 1..=64 bytes required)"
+            ));
+        }
+        if !unique_seats.insert((seat.clone(), role.clone())) {
+            return Err(format!("ERR: duplicate --seat '{seat}:{role}'"));
+        }
+    }
+    refuse_live_signing_dir(&out_dir, allow_live)?;
 
-    let root_a = SlhDsa192sSigningKey::generate().expect("generate SLH-DSA-SHA2-192s Root A");
+    // Generate all keys, pin, and signed roster in memory and self-verify BEFORE writing any file!
+    let root_a = SlhDsa192sSigningKey::generate()
+        .map_err(|e| format!("SLH-DSA Root A generation failed: {e}"))?;
     let root_a_pk = root_a.verifying_key();
     let root_a_sk = root_a.to_zeroizing_bytes();
-    assert_eq!(root_a_sk.len(), SLH_DSA_192S_SK_BYTES);
+    if root_a_sk.len() != SLH_DSA_192S_SK_BYTES {
+        return Err("ERR: unexpected Root A secret length".to_owned());
+    }
 
-    let root_b =
-        SlhDsa192sSigningKey::generate().expect("generate SLH-DSA-SHA2-192s Successor Root B");
+    let root_b = SlhDsa192sSigningKey::generate()
+        .map_err(|e| format!("SLH-DSA Successor Root B generation failed: {e}"))?;
     let root_b_pk = root_b.verifying_key();
     let root_b_sk = root_b.to_zeroizing_bytes();
-    assert_eq!(root_b_sk.len(), SLH_DSA_192S_SK_BYTES);
-
-    write_0600_new_file(&out_dir.join("root-a.sk"), &*root_a_sk);
-    write_0600_new_file(&out_dir.join("root-b.sk"), &*root_b_sk);
+    if root_b_sk.len() != SLH_DSA_192S_SK_BYTES {
+        return Err("ERR: unexpected Root B secret length".to_owned());
+    }
 
     let issued = now_unix();
     let expires = issued.saturating_add(valid_days.saturating_mul(86_400));
 
+    let mut generated_seeds: Vec<(String, MlDsa65Seed)> = Vec::with_capacity(seats.len());
     let mut entries = Vec::with_capacity(seats.len());
     for (seat, role) in &seats {
-        let seed = MlDsa65Seed::generate().expect("generate ML-DSA-65 seed");
+        let seed =
+            MlDsa65Seed::generate().map_err(|e| format!("ML-DSA-65 seed generation failed: {e}"))?;
         let seed_filename = format!("{}_{}.seed", seat.to_ascii_lowercase(), role);
-        seed.write_new_0600_file_nofollow(&seeds_dir.join(seed_filename))
-            .expect("write 0600 NOFOLLOW seat seed");
         entries.push(
             RosterEntryV2::new(seat, role, 1, &seed.verifying_key(), issued, expires)
-                .expect("build roster entry"),
+                .map_err(|e| format!("build roster entry failed: {e}"))?,
         );
+        generated_seeds.push((seed_filename, seed));
     }
 
     let pin = RootTrustPinFile::new(&root_a_pk, Some(release_sha.clone()), epoch, 1)
-        .expect("build RootTrustPinFile");
-    let pin_bytes = serde_json::to_vec_pretty(&pin).expect("serialize pin");
-    fs::write(out_dir.join("root-trust-pin.json"), &pin_bytes).expect("write root-trust-pin.json");
+        .map_err(|e| format!("build RootTrustPinFile failed: {e}"))?;
+    let pin_bytes = serde_json::to_vec_pretty(&pin).map_err(|e| format!("serialize pin: {e}"))?;
 
     let (_bundle, roster_bytes) = OfflineRosterBundleV2::sign_new(
         &root_a,
         epoch,
-        1,
+        epoch,
         issued,
         expires,
         Some(release_sha.clone()),
@@ -184,7 +331,7 @@ fn cmd_init_root(args: &[String]) {
         entries,
         vec![],
     )
-    .expect("sign OfflineRosterBundleV2");
+    .map_err(|e| format!("sign OfflineRosterBundleV2 failed: {e}"))?;
 
     // Self-verify immediately against the newly generated 48 B pin & exact 5B SHA-256!
     let verified = OfflineRosterBundleV2::verify_bytes(
@@ -194,73 +341,118 @@ fn cmd_init_root(args: &[String]) {
         Some(&release_sha),
         issued,
     )
-    .expect("self-verify initial offline roster");
+    .map_err(|e| format!("self-verify initial offline roster failed: {e}"))?;
 
+    // All cryptographic & policy checks succeeded -> persist atomically without ever overwriting!
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("create ceremony output dir {}: {e}", out_dir.display()))?;
+    #[cfg(unix)]
+    fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod 0700 {}: {e}", out_dir.display()))?;
+
+    let seeds_dir = out_dir.join("seat-seeds");
+    fs::create_dir_all(&seeds_dir)
+        .map_err(|e| format!("create seat-seeds dir {}: {e}", seeds_dir.display()))?;
+    #[cfg(unix)]
+    fs::set_permissions(&seeds_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod 0700 {}: {e}", seeds_dir.display()))?;
+
+    write_new_file_atomic_nofollow(&out_dir.join("root-a.sk"), &*root_a_sk, 0o600)?;
+    write_new_file_atomic_nofollow(&out_dir.join("root-b.sk"), &*root_b_sk, 0o600)?;
+    for (seed_filename, seed) in &generated_seeds {
+        seed.write_new_0600_file_nofollow(&seeds_dir.join(seed_filename))
+            .map_err(|e| format!("write 0600 NOFOLLOW seat seed {seed_filename}: {e}"))?;
+    }
+    write_new_file_atomic_nofollow(&out_dir.join("root-trust-pin.json"), &pin_bytes, 0o644)?;
     let roster_path = out_dir.join(format!("offline-roster-epoch{epoch}.json"));
-    fs::write(&roster_path, &roster_bytes).expect("write offline roster");
+    write_new_file_atomic_nofollow(&roster_path, &roster_bytes, 0o644)?;
 
-    println!(
-        "CEREMONY_INIT_OK root_a_kid={} root_a_pk_b64url={} root_b_kid={} epoch={} seats={} roster_bytes={} pinned_release_sha256={}",
+    Ok(format!(
+        "CEREMONY_INIT_OK root_a_kid={} root_a_pk_b64url={} root_b_kid={} epoch={} min_epoch={} seats={} roster_bytes={} pinned_release_sha256={}",
         hex::encode(root_a_pk.key_id()),
         encode_b64url(root_a_pk.as_bytes()),
         hex::encode(root_b_pk.key_id()),
         verified.roster_epoch,
+        verified.min_roster_epoch,
         verified.active_keys.len(),
         roster_bytes.len(),
         release_sha
-    );
+    ))
 }
 
-fn cmd_verify_roster(args: &[String]) {
+fn cmd_verify_roster(args: &[String]) -> Result<String, String> {
     let mut pin_path: Option<PathBuf> = None;
     let mut roster_path: Option<PathBuf> = None;
     let mut release_sha256: Option<String> = None;
     let mut min_epoch: Option<u64> = None;
+    let mut allow_live = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--pin" => {
                 i += 1;
-                pin_path = Some(PathBuf::from(args.get(i).unwrap_or_else(|| usage_and_exit())));
+                pin_path = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| usage_string().to_owned())?,
+                ));
             }
             "--roster" => {
                 i += 1;
-                roster_path = Some(PathBuf::from(args.get(i).unwrap_or_else(|| usage_and_exit())));
+                roster_path = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| usage_string().to_owned())?,
+                ));
             }
             "--release-sha256" => {
                 i += 1;
-                release_sha256 = Some(args.get(i).unwrap_or_else(|| usage_and_exit()).clone());
+                release_sha256 = Some(
+                    args.get(i)
+                        .ok_or_else(|| usage_string().to_owned())?
+                        .clone(),
+                );
             }
             "--min-epoch" => {
                 i += 1;
                 min_epoch = Some(
                     args.get(i)
-                        .unwrap_or_else(|| usage_and_exit())
+                        .ok_or_else(|| usage_string().to_owned())?
                         .parse()
-                        .expect("invalid --min-epoch"),
+                        .map_err(|_| "ERR: invalid --min-epoch".to_owned())?,
                 );
             }
-            _ => usage_and_exit(),
+            "--allow-live-cutover" => allow_live = true,
+            _ => return Err(usage_string().to_owned()),
         }
         i += 1;
     }
 
-    let pin_path = pin_path.unwrap_or_else(|| usage_and_exit());
-    let roster_path = roster_path.unwrap_or_else(|| usage_and_exit());
-    let release_sha = release_sha256.unwrap_or_else(|| usage_and_exit());
+    let pin_path = pin_path.ok_or_else(|| usage_string().to_owned())?;
+    let roster_path = roster_path.ok_or_else(|| usage_string().to_owned())?;
+    let release_sha = release_sha256.ok_or_else(|| usage_string().to_owned())?;
     if !is_valid_sha256_hex(&release_sha) {
-        eprintln!("ERR: --release-sha256 must be 64 lowercase hex characters");
-        std::process::exit(2);
+        return Err("ERR: --release-sha256 must be 64 lowercase hex characters".to_owned());
     }
+    refuse_live_signing_dir(&pin_path, allow_live)?;
+    refuse_live_signing_dir(&roster_path, allow_live)?;
 
+    let pin_raw = fs::read(&pin_path).map_err(|e| format!("read pin failed: {e}"))?;
     let pin: RootTrustPinFile =
-        serde_json::from_slice(&fs::read(&pin_path).expect("read pin")).expect("parse pin");
+        serde_json::from_slice(&pin_raw).map_err(|e| format!("parse pin failed: {e}"))?;
     let root_pk = pin
         .verify_pin(Some(&release_sha))
-        .expect("RootTrustPinFile verification failed");
-    let floor = min_epoch.unwrap_or(pin.min_roster_epoch);
-    let raw_roster = fs::read(&roster_path).expect("read roster");
+        .map_err(|e| format!("RootTrustPinFile verification failed: {e}"))?;
+
+    // NEVER allow CLI --min-epoch to lower the pinned minimum roster epoch floor!
+    if let Some(requested_floor) = min_epoch
+        && requested_floor < pin.min_roster_epoch
+    {
+        return Err(format!(
+            "REFUSED: --min-epoch ({requested_floor}) cannot lower pin.min_roster_epoch ({})",
+            pin.min_roster_epoch
+        ));
+    }
+    let floor = pin.min_roster_epoch.max(min_epoch.unwrap_or(0));
+
+    let raw_roster = fs::read(&roster_path).map_err(|e| format!("read roster failed: {e}"))?;
     let verified = OfflineRosterBundleV2::verify_bytes(
         &raw_roster,
         &root_pk,
@@ -268,20 +460,21 @@ fn cmd_verify_roster(args: &[String]) {
         Some(&release_sha),
         now_unix(),
     )
-    .expect("OfflineRosterBundleV2 verification failed");
+    .map_err(|e| format!("OfflineRosterBundleV2 verification failed: {e}"))?;
 
-    println!(
-        "CEREMONY_VERIFY_OK root_kid={} epoch={} entries={} revoked={} roster_bytes={} pinned_release_sha256={}",
+    Ok(format!(
+        "CEREMONY_VERIFY_OK root_kid={} epoch={} min_epoch={} entries={} revoked={} roster_bytes={} pinned_release_sha256={}",
         hex::encode(root_pk.key_id()),
         verified.roster_epoch,
+        floor,
         verified.active_keys.len(),
         verified.revoked_ids.len(),
         raw_roster.len(),
         release_sha
-    );
+    ))
 }
 
-fn cmd_rotate_roster(args: &[String]) {
+fn cmd_rotate_roster(args: &[String]) -> Result<String, String> {
     let mut root_sk_path: Option<PathBuf> = None;
     let mut prev_roster_path: Option<PathBuf> = None;
     let mut out_roster_path: Option<PathBuf> = None;
@@ -289,43 +482,54 @@ fn cmd_rotate_roster(args: &[String]) {
     let mut release_sha256: Option<String> = None;
     let mut revoke_kids: Vec<String> = Vec::new();
     let mut valid_days: u64 = 365;
+    let mut allow_live = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--root-sk" => {
                 i += 1;
-                root_sk_path = Some(PathBuf::from(args.get(i).unwrap_or_else(|| usage_and_exit())));
+                root_sk_path = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| usage_string().to_owned())?,
+                ));
             }
             "--prev-roster" => {
                 i += 1;
-                prev_roster_path =
-                    Some(PathBuf::from(args.get(i).unwrap_or_else(|| usage_and_exit())));
+                prev_roster_path = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| usage_string().to_owned())?,
+                ));
             }
             "--out-roster" => {
                 i += 1;
-                out_roster_path =
-                    Some(PathBuf::from(args.get(i).unwrap_or_else(|| usage_and_exit())));
+                out_roster_path = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| usage_string().to_owned())?,
+                ));
             }
             "--epoch" => {
                 i += 1;
                 epoch = Some(
                     args.get(i)
-                        .unwrap_or_else(|| usage_and_exit())
+                        .ok_or_else(|| usage_string().to_owned())?
                         .parse()
-                        .expect("invalid --epoch"),
+                        .map_err(|_| "ERR: invalid --epoch".to_owned())?,
                 );
             }
             "--release-sha256" => {
                 i += 1;
-                release_sha256 = Some(args.get(i).unwrap_or_else(|| usage_and_exit()).clone());
+                release_sha256 = Some(
+                    args.get(i)
+                        .ok_or_else(|| usage_string().to_owned())?
+                        .clone(),
+                );
             }
             "--revoke-kid" => {
                 i += 1;
-                let kid = args.get(i).unwrap_or_else(|| usage_and_exit()).clone();
+                let kid = args
+                    .get(i)
+                    .ok_or_else(|| usage_string().to_owned())?
+                    .clone();
                 if !is_valid_sha256_hex(&kid) {
-                    eprintln!("ERR: --revoke-kid must be 64 lowercase hex characters");
-                    std::process::exit(2);
+                    return Err("ERR: --revoke-kid must be 64 lowercase hex characters".to_owned());
                 }
                 revoke_kids.push(kid);
             }
@@ -333,32 +537,39 @@ fn cmd_rotate_roster(args: &[String]) {
                 i += 1;
                 valid_days = args
                     .get(i)
-                    .unwrap_or_else(|| usage_and_exit())
+                    .ok_or_else(|| usage_string().to_owned())?
                     .parse()
-                    .expect("invalid --valid-days");
+                    .map_err(|_| "ERR: invalid --valid-days".to_owned())?;
             }
-            _ => usage_and_exit(),
+            "--allow-live-cutover" => allow_live = true,
+            _ => return Err(usage_string().to_owned()),
         }
         i += 1;
     }
 
-    let root_sk_path = root_sk_path.unwrap_or_else(|| usage_and_exit());
-    let prev_roster_path = prev_roster_path.unwrap_or_else(|| usage_and_exit());
-    let out_roster_path = out_roster_path.unwrap_or_else(|| usage_and_exit());
-    let next_epoch = epoch.unwrap_or_else(|| usage_and_exit());
-    let release_sha = release_sha256.unwrap_or_else(|| usage_and_exit());
+    let root_sk_path = root_sk_path.ok_or_else(|| usage_string().to_owned())?;
+    let prev_roster_path = prev_roster_path.ok_or_else(|| usage_string().to_owned())?;
+    let out_roster_path = out_roster_path.ok_or_else(|| usage_string().to_owned())?;
+    let next_epoch = epoch.ok_or_else(|| usage_string().to_owned())?;
+    let release_sha = release_sha256.ok_or_else(|| usage_string().to_owned())?;
     if !is_valid_sha256_hex(&release_sha) {
-        eprintln!("ERR: --release-sha256 must be 64 lowercase hex characters");
-        std::process::exit(2);
+        return Err("ERR: --release-sha256 must be 64 lowercase hex characters".to_owned());
     }
+    if valid_days == 0 {
+        return Err("ERR: --valid-days must be >= 1".to_owned());
+    }
+    refuse_live_signing_dir(&root_sk_path, allow_live)?;
+    refuse_live_signing_dir(&prev_roster_path, allow_live)?;
+    refuse_live_signing_dir(&out_roster_path, allow_live)?;
 
-    let sk_bytes = fs::read(&root_sk_path).expect("read root sk");
-    let root_sk = SlhDsa192sSigningKey::from_bytes(&sk_bytes).expect("parse SLH-DSA-SHA2-192s sk");
+    let sk_bytes = read_0600_root_sk_nofollow(&root_sk_path)?;
+    let root_sk = SlhDsa192sSigningKey::from_bytes(&sk_bytes)
+        .map_err(|e| format!("parse SLH-DSA-SHA2-192s sk failed: {e}"))?;
     let root_pk = root_sk.verifying_key();
 
-    let prev_raw = fs::read(&prev_roster_path).expect("read prev roster");
+    let prev_raw = fs::read(&prev_roster_path).map_err(|e| format!("read prev roster: {e}"))?;
     let prev: OfflineRosterBundleV2 =
-        serde_json::from_slice(&prev_raw).expect("parse prev OfflineRosterBundleV2");
+        serde_json::from_slice(&prev_raw).map_err(|e| format!("parse prev roster: {e}"))?;
     let prev_verified = OfflineRosterBundleV2::verify_bytes(
         &prev_raw,
         &root_pk,
@@ -366,14 +577,13 @@ fn cmd_rotate_roster(args: &[String]) {
         prev.bound_release_artifact_sha256.as_deref(),
         now_unix(),
     )
-    .expect("prev roster failed verification under root key");
+    .map_err(|e| format!("prev roster failed verification under root key: {e}"))?;
 
     if next_epoch <= prev_verified.roster_epoch {
-        eprintln!(
+        return Err(format!(
             "REFUSED: --epoch ({next_epoch}) must be strictly greater than previous epoch ({}) (never lower epoch floor)",
             prev_verified.roster_epoch
-        );
-        std::process::exit(5);
+        ));
     }
 
     let mut revoked = prev.revoked_key_ids_sha256_hex.clone();
@@ -403,7 +613,7 @@ fn cmd_rotate_roster(args: &[String]) {
         kept_entries,
         revoked,
     )
-    .expect("sign rotated OfflineRosterBundleV2");
+    .map_err(|e| format!("sign rotated OfflineRosterBundleV2 failed: {e}"))?;
 
     let verified = OfflineRosterBundleV2::verify_bytes(
         &next_bytes,
@@ -412,10 +622,10 @@ fn cmd_rotate_roster(args: &[String]) {
         Some(&release_sha),
         issued,
     )
-    .expect("self-verify rotated roster");
-    fs::write(&out_roster_path, &next_bytes).expect("write rotated roster");
+    .map_err(|e| format!("self-verify rotated roster failed: {e}"))?;
+    write_new_file_atomic_nofollow(&out_roster_path, &next_bytes, 0o644)?;
 
-    println!(
+    Ok(format!(
         "CEREMONY_ROTATE_OK root_kid={} epoch={}->{} entries={} revoked={} roster_bytes={} pinned_release_sha256={}",
         hex::encode(root_pk.key_id()),
         prev_verified.roster_epoch,
@@ -424,18 +634,228 @@ fn cmd_rotate_roster(args: &[String]) {
         verified.revoked_ids.len(),
         next_bytes.len(),
         release_sha
-    );
+    ))
+}
+
+fn dispatch(args: &[String]) -> Result<String, String> {
+    if args.is_empty() {
+        return Err(usage_string().to_owned());
+    }
+    match args[0].as_str() {
+        "init-root" => cmd_init_root(&args[1..]),
+        "verify-roster" => cmd_verify_roster(&args[1..]),
+        "rotate-roster" => cmd_rotate_roster(&args[1..]),
+        _ => Err(usage_string().to_owned()),
+    }
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() < 2 {
-        usage_and_exit();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match dispatch(&args) {
+        Ok(line) => println!("{line}"),
+        Err(msg) => {
+            eprintln!("{msg}");
+            let code = if msg.starts_with("REFUSED:") { 3 } else { 2 };
+            std::process::exit(code);
+        }
     }
-    match args[1].as_str() {
-        "init-root" => cmd_init_root(&args[2..]),
-        "verify-roster" => cmd_verify_roster(&args[2..]),
-        "rotate-roster" => cmd_rotate_roster(&args[2..]),
-        _ => usage_and_exit(),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    const TEST_SHA: &str = "5d3ed264e24eb6e2b3bd340fb5d11c8b48ca5c319c89f7652205c5a92cf90804";
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_owned()).collect()
+    }
+
+    #[test]
+    fn ceremony_init_epoch1_and_epoch2_verify_floor_and_rotate_ok() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir1 = tmp.path().join("ep1");
+        let out1 = dispatch(&s(&[
+            "init-root",
+            "--out-dir",
+            dir1.to_str().unwrap(),
+            "--release-sha256",
+            TEST_SHA,
+            "--epoch",
+            "1",
+            "--valid-days",
+            "30",
+            "--seat",
+            "GEMINI-PM:bus_signing",
+            "--seat",
+            "WORKHORSE:bus_signing",
+        ]))
+        .unwrap();
+        assert!(out1.contains("CEREMONY_INIT_OK"));
+        assert!(out1.contains("epoch=1 min_epoch=1"));
+        assert_eq!(
+            fs::metadata(dir1.join("root-a.sk")).unwrap().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(dir1.join("root-b.sk")).unwrap().mode() & 0o777,
+            0o600
+        );
+
+        // Epoch >= 2 must also initialize & self-verify cleanly (closes ALISTAIR NEW-M2)!
+        let dir2 = tmp.path().join("ep2");
+        let out2 = dispatch(&s(&[
+            "init-root",
+            "--out-dir",
+            dir2.to_str().unwrap(),
+            "--release-sha256",
+            TEST_SHA,
+            "--epoch",
+            "2",
+            "--valid-days",
+            "30",
+        ]))
+        .unwrap();
+        assert!(out2.contains("epoch=2 min_epoch=2"));
+
+        // verify-roster MUST refuse --min-epoch < pin.min_roster_epoch (floor downgrade)!
+        let err_floor = dispatch(&s(&[
+            "verify-roster",
+            "--pin",
+            dir2.join("root-trust-pin.json").to_str().unwrap(),
+            "--roster",
+            dir2.join("offline-roster-epoch2.json").to_str().unwrap(),
+            "--release-sha256",
+            TEST_SHA,
+            "--min-epoch",
+            "1",
+        ]))
+        .unwrap_err();
+        assert!(err_floor.contains("REFUSED") && err_floor.contains("cannot lower"));
+
+        // Valid verify-roster succeeds at pin floor
+        let v_ok = dispatch(&s(&[
+            "verify-roster",
+            "--pin",
+            dir2.join("root-trust-pin.json").to_str().unwrap(),
+            "--roster",
+            dir2.join("offline-roster-epoch2.json").to_str().unwrap(),
+            "--release-sha256",
+            TEST_SHA,
+        ]))
+        .unwrap();
+        assert!(v_ok.contains("CEREMONY_VERIFY_OK"));
+
+        // rotate-roster epoch <= prev fails closed; epoch 3 succeeds
+        let r_bad = dispatch(&s(&[
+            "rotate-roster",
+            "--root-sk",
+            dir2.join("root-a.sk").to_str().unwrap(),
+            "--prev-roster",
+            dir2.join("offline-roster-epoch2.json").to_str().unwrap(),
+            "--out-roster",
+            dir2.join("offline-roster-epoch2-dup.json").to_str().unwrap(),
+            "--epoch",
+            "2",
+            "--release-sha256",
+            TEST_SHA,
+        ]))
+        .unwrap_err();
+        assert!(r_bad.contains("strictly greater"));
+
+        let ep3_path = dir2.join("offline-roster-epoch3.json");
+        let r_ok = dispatch(&s(&[
+            "rotate-roster",
+            "--root-sk",
+            dir2.join("root-a.sk").to_str().unwrap(),
+            "--prev-roster",
+            dir2.join("offline-roster-epoch2.json").to_str().unwrap(),
+            "--out-roster",
+            ep3_path.to_str().unwrap(),
+            "--epoch",
+            "3",
+            "--release-sha256",
+            TEST_SHA,
+        ]))
+        .unwrap();
+        assert!(r_ok.contains("epoch=2->3"));
+
+        // Re-writing existing --out-roster MUST refuse overwrite!
+        let r_overwrite = dispatch(&s(&[
+            "rotate-roster",
+            "--root-sk",
+            dir2.join("root-a.sk").to_str().unwrap(),
+            "--prev-roster",
+            dir2.join("offline-roster-epoch2.json").to_str().unwrap(),
+            "--out-roster",
+            ep3_path.to_str().unwrap(),
+            "--epoch",
+            "3",
+            "--release-sha256",
+            TEST_SHA,
+        ]))
+        .unwrap_err();
+        assert!(r_overwrite.contains("REFUSED atomic create_new nofollow"));
+    }
+
+    #[test]
+    fn ceremony_refuses_bad_inputs_symlinks_loose_sk_and_live_signing_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Pre-write validation catches --epoch 0, --valid-days 0, path-traversal --seat, duplicate --seat
+        // WITHOUT creating the output directory!
+        for bad_args in [
+            vec!["init-root", "--out-dir", "x", "--release-sha256", TEST_SHA, "--epoch", "0"],
+            vec!["init-root", "--out-dir", "x", "--release-sha256", TEST_SHA, "--valid-days", "0"],
+            vec!["init-root", "--out-dir", "x", "--release-sha256", TEST_SHA, "--seat", "../evil:bus"],
+            vec![
+                "init-root", "--out-dir", "x", "--release-sha256", TEST_SHA,
+                "--seat", "RUST:bus", "--seat", "RUST:bus",
+            ],
+        ] {
+            let target = tmp.path().join(format!("bad_{}", bad_args.len()));
+            let mut v = s(&bad_args);
+            v[2] = target.to_str().unwrap().to_owned();
+            assert!(dispatch(&v).is_err());
+            assert!(!target.exists(), "invalid args must fail before writing any files");
+        }
+
+        // Universal live ~/.chinwag/signing refusal across ALL 3 subcommands (including // and symlinks!)
+        let fake_live = tmp.path().join(".chinwag").join("signing");
+        fs::create_dir_all(&fake_live).unwrap();
+        let symlink_to_live = tmp.path().join("sneaky-link");
+        symlink(&fake_live, &symlink_to_live).unwrap();
+
+        assert!(refuse_live_signing_dir(&fake_live.join("out"), false).is_err());
+        assert!(refuse_live_signing_dir(&symlink_to_live.join("out"), false).is_err());
+        assert!(refuse_live_signing_dir(Path::new("/tmp//.chinwag//signing/x"), false).is_err());
+        assert!(refuse_live_signing_dir(Path::new("/tmp/owner_ed25519"), false).is_err());
+        assert!(refuse_live_signing_dir(&fake_live.join("out"), true).is_ok());
+
+        // Dangling symlink output refused by atomic O_CREAT|O_EXCL|O_NOFOLLOW
+        let dir = tmp.path().join("custody");
+        dispatch(&s(&[
+            "init-root",
+            "--out-dir",
+            dir.to_str().unwrap(),
+            "--release-sha256",
+            TEST_SHA,
+        ]))
+        .unwrap();
+
+        let dangling = dir.join("dangling.json");
+        symlink(dir.join("nonexistent-target"), &dangling).unwrap();
+        assert!(write_new_file_atomic_nofollow(&dangling, b"{}", 0o644).is_err());
+
+        // Loose 0644 root-sk and symlink root-sk MUST be refused by rotate-roster!
+        let sk_symlink = dir.join("root-a-link.sk");
+        symlink(dir.join("root-a.sk"), &sk_symlink).unwrap();
+        assert!(read_0600_root_sk_nofollow(&sk_symlink).is_err());
+
+        let loose_sk = dir.join("loose.sk");
+        fs::copy(dir.join("root-a.sk"), &loose_sk).unwrap();
+        fs::set_permissions(&loose_sk, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_0600_root_sk_nofollow(&loose_sk).is_err());
     }
 }
