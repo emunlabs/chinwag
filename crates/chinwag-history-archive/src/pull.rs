@@ -200,7 +200,9 @@ mod tests {
     struct Scratch(PathBuf);
     impl Scratch {
         fn new() -> Self {
-            let parent = PathBuf::from(std::env::var("TMPDIR").expect("owned TMPDIR required"));
+            let parent = PathBuf::from(std::env::var("TMPDIR").expect("owned TMPDIR required"))
+                .canonicalize()
+                .expect("physical test directory");
             private_dir(&parent).unwrap();
             let p = parent.join(format!(
                 "pull-test-{}-{}",
