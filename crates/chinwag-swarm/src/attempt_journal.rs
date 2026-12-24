@@ -836,7 +836,12 @@ fn valid_refusal(status: u16, code: &str) -> bool {
             "claim_malformed" | "claim_overflow" | "malformed" | "oversized"
         ) | (
             401,
-            "claim_signature" | "claim_actor" | "bad_signature" | "actor_mismatch"
+            "claim_signature"
+                | "claim_actor"
+                | "bad_signature"
+                | "actor_mismatch"
+                | "actor_not_pinned"
+                | "expired"
         ) | (403, "claim_policy" | "unauthorized")
             | (413, "oversized" | "claim_overflow")
             | (

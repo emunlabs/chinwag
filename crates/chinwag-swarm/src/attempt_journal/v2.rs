@@ -799,7 +799,18 @@ mod tests {
         let reply_wire =
             encode_claim_reply_v2(ReportedDispositionV2::FreshlyStored, &receipt_json).unwrap();
 
-        // H-3 / M-01 cross-crate golden-vector verification against swarm-coordinator-do output!
+        // H-3 / M-01: UNCONDITIONAL pinned cross-crate golden-vector SHA-256 assertions matching
+        // `swarm-coordinator-do::pqc_v2` (runs on every `cargo test` without env vars!).
+        const GOLDEN_REQ_SHA256: &str =
+            "69834c00ab567d352a1f40500c9c882dd6fdf6ed70f5fe8ad32fdaafa70e75aa";
+        const GOLDEN_FRESH_REPLY_SHA256: &str =
+            "0ee71d903175ccfc3d83df819aac6790c97e83b92968e07f83895aa2bcc47346";
+        assert_eq!(
+            encode_hex(&sha256(prepared.request_json().as_bytes())),
+            GOLDEN_REQ_SHA256
+        );
+        assert_eq!(encode_hex(&sha256(&reply_wire)), GOLDEN_FRESH_REPLY_SHA256);
+
         if let Ok(golden_path) = std::env::var("CHINWAG_CHECK08_GOLDEN_IN") {
             let golden_raw = std::fs::read_to_string(&golden_path).unwrap();
             let golden: serde_json::Value = serde_json::from_str(&golden_raw).unwrap();
