@@ -43,7 +43,7 @@ On the hardware bench, the Raspberry Pi 5 makes the decision. The [Pico 2 W](exa
 | What you can check | Where it runs |
 | --- | --- |
 | **ML-DSA-65 signatures** | [Everyone’s Here](examples/everyones-here/src/pair.rs) signs the optional inventory exchange. [Permission to Act](examples/permission-to-act/) verifies the command against a pinned public key. The receiver checks for a previously used ID separately. |
-| **ML-KEM-768 key establishment** | The [local self-test](examples/permission-to-act/src/main.rs) checks that two parties derive the same secret. The lamp command and the USB link in the demo carry plaintext. |
+| **ML-KEM-768 key establishment** | The [local self-test](examples/permission-to-act/src/main.rs) checks that two parties derive the same secret. The filmed lamp demo uses plaintext commands. The new [Mac-to-Pi bench](examples/permission-to-act/PI.md) sends signed requests and receipts over pinned hybrid SSH. USB stays outside that channel. |
 | **Hybrid key establishment** | [Relay resumption](crates/chinwag-seed/src/relay_resumption.rs) wraps a capsule in an X25519-MLKEM768 envelope. The [Git note format](docs/seed-capsule-v1.md) uses X25519 for its recipient slots. |
 
 The [repository signing crate](crates/chinwag-signing/) still uses Ed25519 and [split-key access control](crates/chinwag-acu/) still uses BLS12-381.
