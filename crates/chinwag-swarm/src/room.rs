@@ -1134,7 +1134,7 @@ impl RoomSession {
             .daemon_owner
             .as_ref()
             .ok_or(BindingError::Unavailable)
-            .and_then(DaemonRoomOwner::remaining_validity)
+            .and_then(DaemonRoomOwner::peer_receive_wait)
         {
             Ok(wait) => wait,
             Err(error) => {

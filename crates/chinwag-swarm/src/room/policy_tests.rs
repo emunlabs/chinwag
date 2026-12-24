@@ -112,6 +112,13 @@ impl Drop for Sender {
 }
 
 async fn session_with(policy: Arc<RelayPolicy>) -> (RoomSession, mpsc::Sender<String>, Sender) {
+    session_with_idle(policy, BOUND).await
+}
+
+async fn session_with_idle(
+    policy: Arc<RelayPolicy>,
+    idle: Duration,
+) -> (RoomSession, mpsc::Sender<String>, Sender) {
     let listener = within(TcpListener::bind(SocketAddr::from((
         Ipv4Addr::LOCALHOST,
         0,
@@ -125,7 +132,7 @@ async fn session_with(policy: Arc<RelayPolicy>) -> (RoomSession, mpsc::Sender<St
     let mut server = ServerBuilder::new().serve(MaybeTlsStream::Plain(server_tcp));
     let (tx, mut rx) = mpsc::channel(4);
     let handle = tokio::spawn(async move {
-        while let Ok(Some(text)) = tokio::time::timeout(BOUND, rx.recv()).await {
+        while let Ok(Some(text)) = tokio::time::timeout(idle, rx.recv()).await {
             if tokio::time::timeout(BOUND, server.send(Message::text(text)))
                 .await
                 .ok()
@@ -362,6 +369,42 @@ async fn invalid_remote_receipt_never_populates_daemon_peer_book_or_gate() {
     assert!(within(session.receive_daemon_peer()).await.is_err());
     assert!(published(&session).is_none());
     assert!(gate.current_peer().is_err());
+    drop(tx);
+    sender.finish().await;
+}
+
+#[tokio::test]
+async fn silent_socket_stops_at_peer_deadline_and_suspends_admission() {
+    // Keep the socket open beyond the outer test deadline. A close or an
+    // exhausted local lease cannot satisfy the expected peer timeout.
+    let (mut session, tx, sender) = session_with_idle(own_policy(), Duration::from_secs(10)).await;
+    let (gate, coordinator) = attach_private_daemon_owner(&mut session);
+    let now = super::now_unix().unwrap();
+    let advert = signed(&identity(), SESSION_B, NONCE_B, 1, 10, now + 2, now);
+    let receipt = room_wire::storage_receipt_for_private_test(&coordinator, &advert);
+    push_with_receipt(&tx, &advert, &receipt).await;
+    let snapshot = within(session.receive_daemon_peer()).await.unwrap();
+    assert!(
+        session
+            .daemon_owner
+            .as_ref()
+            .unwrap()
+            .remaining_validity()
+            .unwrap()
+            > Duration::from_secs(10)
+    );
+    let failure = tokio::time::timeout(Duration::from_secs(5), session.receive_daemon_peer())
+        .await
+        .expect("silent peer must not wait for our own deadline");
+    assert!(matches!(
+        failure,
+        Err(Error::PhaseTimeout("peer_advertisement")
+            | Error::DaemonBinding(crate::room_binding::BindingError::Expired))
+    ));
+    assert_eq!(gate.posture().unwrap().phase, "PENDING");
+    assert!(snapshot.revalidate_for(session.other).is_err());
+    assert!(gate.current_peer().is_err());
+    session.close_for_reconnect().await;
     drop(tx);
     sender.finish().await;
 }

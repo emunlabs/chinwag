@@ -1986,7 +1986,6 @@ async fn drive_daemon_room(
     room_events: tokio::sync::mpsc::Sender<Value>,
 ) -> RoomOwnerFailure {
     let mut reconnect_attempt: u32 = 0;
-    let mut reconnecting = false;
     loop {
         let mut disconnect_reason: Option<String> = None;
         match session.daemon_renewal_wait() {
@@ -1995,8 +1994,7 @@ async fn drive_daemon_room(
                     _ = tokio::time::sleep(wait) => {
                         match client.renew_daemon_presence(identity, session).await {
                             Ok(()) => {
-                                reconnect_attempt = 0;
-                                reconnecting = false;
+                                // Own presence says nothing about the peer receive path.
                                 let _ = room_events.try_send(json!({
                                     "event": "native_transport_presence_renewed",
                                     "scope": "TRANSPORT_ONLY_NOT_TASK_AUTHORITY",
@@ -2015,10 +2013,9 @@ async fn drive_daemon_room(
                     }
                     update = session.receive_daemon_peer() => {
                         match update {
-                            Ok(_) => {
-                                if reconnecting {
+                            Ok(peer) => {
+                                if reconnect_attempt > 0 && peer.advances_peer_revision() {
                                     reconnect_attempt = 0;
-                                    reconnecting = false;
                                     let _ = room_events.try_send(json!({
                                         "event": "native_room_reconnected",
                                         "scope": "TRANSPORT_ONLY_NOT_TASK_AUTHORITY"
@@ -2053,7 +2050,6 @@ async fn drive_daemon_room(
 
         if let Some(reason) = disconnect_reason {
             session.close_for_reconnect().await;
-            reconnecting = true;
             match attempt_room_reconnect_with_cap(
                 reconnect_attempt,
                 reason,
