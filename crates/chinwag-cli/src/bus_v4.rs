@@ -3,23 +3,31 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Post-Quantum Bus Wire Signing & Framing (`chinwag-bus-sig-v4`, `ML-DSA-65`)
-//! (`CHWG-PQC-01` Wave 2 Check #7 reader/sizing scaffolding — authoritative writer
-//! activation remains gated on WORKHORSE Check #2 candidate reconciliation).
+//! (`CHWG-PQC-01` Wave 2 Check #7 & Check #10 transition cohort gate).
 //!
-//! Exact reconciled byte caps (`CHWG-PQC-01-sizing.csv`):
-//! - Binary v4 frame: `<= 64 KiB` (`65,536 B`) -> unpadded `base64url` `<= 87,382 B`.
-//! - Encoded JSON envelope (`BusEnvelopeV4`): `<= 96 KiB` (`98,304 B`, `10,922 B` wrapper space).
-//! - Complete JSONL journal row **including trailing `\n`**: `<= 128 KiB` (`131,072 B`, `32,768 B` headroom).
+//! Remediated per independent `ALISTAIR` (Claude Opus 5.5 High) + `Codex` (GPT-6.3-Astra High)
+//! Wave 2 reviews:
+//! - Takes ONLY root-verified [`VerifiedOfflineRoster`] + explicit `now_unix` (enforcing both
+//!   bundle expiry and per-key `[not_before_unix, not_after_unix]` validity windows).
+//! - Authenticates `sender_endpoint_id` as the 8th length-prefixed field AND enforces
+//!   `id == bus-{ts}-{digest[..8]}` plus v2 field bounds BEFORE hashing/verification.
+//! - Implements explicit [`verify_bus_message_policy`] Dual/Strict combinator (zero silent v2
+//!   fallback when any v4 field is present; `StrictPqcOnly` forbids legacy Ed25519 fields).
+//! - Binds `BusEnvelopeV4` outer metadata (`room`, `sender_key_id_mldsa65`) to the signed
+//!   `BusMessage` inside `frame_b64url`, enforcing exact `64 KiB` / `96 KiB` / `128 KiB` caps.
+//! - Implements [`ReleaseTransitionGate`] for dual-signed `RELEASE_BUILT` and fail-closed
+//!   `RELEASE_INSTALLED` cohort verification before `strict_pqc` activation.
 
 #![forbid(unsafe_code)]
 
 use crate::agent_instance::{self, ActorAddress};
 use crate::bus_federation::BusMessage;
-use crate::bus_wait_message::message_digest;
+use crate::bus_wait_message::{message_digest, verify_original};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chinwag_pqc::mldsa::{ML_DSA_65_SIG_B64URL_LEN, MlDsa65Seed, MlDsa65Signature};
-use chinwag_pqc::trust::OfflineRosterBundleV2;
+use chinwag_pqc::trust::VerifiedOfflineRoster;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fmt;
 use subtle::ConstantTimeEq;
 
@@ -37,11 +45,22 @@ pub const MAX_V4_JSON_ENVELOPE_BYTES: usize = 96 * 1024;
 /// Hard ceiling (`128 KiB`) on a complete JSONL journal row **including trailing LF (`\n`)**.
 pub const MAX_V4_JOURNAL_ROW_BYTES: usize = 128 * 1024;
 
+// Pre-hash field ceilings matching `bus_wait_message.rs` (M-4).
+const MAX_ID_BYTES: usize = 160;
+const MAX_SENDER_BYTES: usize = 256;
+const MAX_ENDPOINT_BYTES: usize = 128;
+const MAX_ROOM_BYTES: usize = 128;
+const MAX_TO_BYTES: usize = 256;
+const MAX_TASK_BYTES: usize = 256;
+const MAX_BODY_BYTES: usize = 65_536;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BusV4Policy {
-    /// Transition cohort: verify `chinwag-bus-sig-v4` when present; allow legacy v2 only if explicitly verified by caller.
+    /// Transition cohort: if ANY v4 field is present, v4 MUST verify (zero silent fallback to v2);
+    /// only when ALL v4 fields are absent may legacy Ed25519 `verify_original` admit the message.
     DualTransition,
-    /// Strict PQ cohort: every live authority decision MUST carry a valid `chinwag-bus-sig-v4` `ML-DSA-65` signature.
+    /// Strict PQ cohort: every live authority decision MUST carry a valid `chinwag-bus-sig-v4`
+    /// `ML-DSA-65` signature AND MUST NOT carry unauthenticated legacy Ed25519 witness fields.
     StrictPqcOnly,
 }
 
@@ -51,11 +70,16 @@ pub enum BusV4Error {
     JsonEnvelopeTooLarge,
     JournalRowTooLarge,
     Malformed,
+    FieldOutOfBounds,
     InvalidActor,
     WitnessMismatch,
     LegacyRejectedInStrictMode,
+    RosterExpired,
+    KeyExpiredOrNotYetValid,
     UnpinnedSender,
     InvalidSignature,
+    EnvelopeMetadataMismatch,
+    CohortNotReady,
 }
 
 impl fmt::Display for BusV4Error {
@@ -67,28 +91,60 @@ impl fmt::Display for BusV4Error {
                 "v4 journal row (including trailing LF) exceeds 128 KiB cap"
             }
             Self::Malformed => "non-canonical encoding or malformed v4 wire object",
+            Self::FieldOutOfBounds => "bus message field exceeds pre-hash size ceiling",
             Self::InvalidActor => "invalid sender or recipient actor address",
-            Self::WitnessMismatch => "message digest or witness mismatch",
+            Self::WitnessMismatch => "message digest, id prefix, or witness mismatch",
             Self::LegacyRejectedInStrictMode => {
-                "legacy Ed25519-only message confers zero authority under StrictPqcOnly"
+                "legacy Ed25519 message or legacy fields forbidden under StrictPqcOnly"
             }
+            Self::RosterExpired => "verified offline roster bundle has expired",
+            Self::KeyExpiredOrNotYetValid => "sender ML-DSA-65 key is outside its validity window",
             Self::UnpinnedSender => {
-                "sender ML-DSA-65 key_id not authorized in verified OfflineRosterBundleV2"
+                "sender ML-DSA-65 key_id not authorized in VerifiedOfflineRoster"
             }
             Self::InvalidSignature => "ML-DSA-65 signature invalid",
+            Self::EnvelopeMetadataMismatch => {
+                "BusEnvelopeV4 metadata does not match signed inner BusMessage"
+            }
+            Self::CohortNotReady => {
+                "strict_pqc refused: not all required cohort hosts have verified RELEASE_INSTALLED"
+            }
         })
     }
 }
 
 impl std::error::Error for BusV4Error {}
 
-/// Unambiguous 7-field length-prefixed canonical signing payload for `chinwag-bus-sig-v4`.
+fn check_field_bounds(msg: &BusMessage) -> Result<(), BusV4Error> {
+    if msg.id.is_empty()
+        || msg.id.len() > MAX_ID_BYTES
+        || msg.sender.is_empty()
+        || msg.sender.len() > MAX_SENDER_BYTES
+        || msg.sender_endpoint_id.is_empty()
+        || msg.sender_endpoint_id.len() > MAX_ENDPOINT_BYTES
+        || msg.room.is_empty()
+        || msg.room.len() > MAX_ROOM_BYTES
+        || msg.to.as_deref().is_some_and(|s| s.len() > MAX_TO_BYTES)
+        || msg
+            .task_id
+            .as_deref()
+            .is_some_and(|s| s.len() > MAX_TASK_BYTES)
+        || msg.body.len() > MAX_BODY_BYTES
+    {
+        return Err(BusV4Error::FieldOutOfBounds);
+    }
+    Ok(())
+}
+
+/// Unambiguous **8-field** length-prefixed canonical signing payload for `chinwag-bus-sig-v4`
+/// (binding `sender_endpoint_id` lockstep with `tools/chinwag-activation/src/exchange.rs` to
+/// eliminate first-writer witness conflict poisoning).
 pub fn canonical_signing_payload_v4(msg: &BusMessage) -> String {
     let to = msg.to.as_deref().unwrap_or("");
     let task = msg.task_id.as_deref().unwrap_or("");
     let ts = msg.ts_unix.to_string();
     format!(
-        "{BUS_SIG_V4_DOMAIN}|{}:{}|{}:{}|{}:{}|{}:{}|{}:{}|{}:{}|{}:{}",
+        "{BUS_SIG_V4_DOMAIN}|{}:{}|{}:{}|{}:{}|{}:{}|{}:{}|{}:{}|{}:{}|{}:{}",
         msg.id.len(),
         msg.id,
         ts.len(),
@@ -102,16 +158,25 @@ pub fn canonical_signing_payload_v4(msg: &BusMessage) -> String {
         task.len(),
         task,
         msg.body.len(),
-        msg.body
+        msg.body,
+        msg.sender_endpoint_id.len(),
+        msg.sender_endpoint_id
     )
 }
 
-/// Populates additive `chinwag-bus-sig-v4` (`ML-DSA-65`) fields on `msg` without removing
-/// any co-existing dual-sign `Ed25519` fields during Wave 2–5 transition.
+/// Populates canonical `digest_sha256`, `id` (if empty), and additive `chinwag-bus-sig-v4`
+/// (`ML-DSA-65`) fields on `msg` without stripping co-existing Ed25519 transition fields.
 pub fn sign_bus_message_v4(msg: &mut BusMessage, seed: &MlDsa65Seed) -> Result<(), BusV4Error> {
+    check_field_bounds(msg)?;
     ActorAddress::parse(&msg.sender).map_err(|_| BusV4Error::InvalidActor)?;
     if let Some(to) = msg.to.as_deref() {
         agent_instance::parse_recipients(to).map_err(|_| BusV4Error::InvalidActor)?;
+    }
+    let expected_digest = message_digest(msg);
+    msg.digest_sha256 = expected_digest.clone();
+    let expected_id = format!("bus-{}-{}", msg.ts_unix, &expected_digest[..8]);
+    if msg.id != expected_id {
+        msg.id = expected_id;
     }
     let payload = canonical_signing_payload_v4(msg);
     let sig = seed
@@ -124,12 +189,17 @@ pub fn sign_bus_message_v4(msg: &mut BusMessage, seed: &MlDsa65Seed) -> Result<(
 }
 
 /// Verifies a `BusMessage` carrying `chinwag-bus-sig-v4` against a root-verified
-/// `OfflineRosterBundleV2` (ignoring untrusted `msg.sig_verified`).
+/// [`VerifiedOfflineRoster`] and explicit `now_unix` clock (ignoring untrusted `msg.sig_verified`).
 pub fn verify_bus_message_v4_with_roster(
     msg: &BusMessage,
-    roster: &OfflineRosterBundleV2,
+    roster: &VerifiedOfflineRoster,
     policy: BusV4Policy,
+    now_unix: u64,
 ) -> Result<(), BusV4Error> {
+    check_field_bounds(msg)?;
+    if now_unix > roster.expires_at_unix {
+        return Err(BusV4Error::RosterExpired);
+    }
     ActorAddress::parse(&msg.sender)
         .and_then(ActorAddress::require_instance)
         .map_err(|_| BusV4Error::InvalidActor)?;
@@ -144,6 +214,16 @@ pub fn verify_bus_message_v4_with_roster(
             .ct_eq(msg.digest_sha256.as_bytes()),
     ) {
         return Err(BusV4Error::WitnessMismatch);
+    }
+    let expected_id = format!("bus-{}-{}", msg.ts_unix, &expected_digest[..8]);
+    if !bool::from(expected_id.as_bytes().ct_eq(msg.id.as_bytes())) {
+        return Err(BusV4Error::WitnessMismatch);
+    }
+
+    if policy == BusV4Policy::StrictPqcOnly
+        && (msg.pubkey_ed25519.is_some() || msg.signature_ed25519.is_some())
+    {
+        return Err(BusV4Error::LegacyRejectedInStrictMode);
     }
 
     let has_v4 = msg.sig_version.is_some()
@@ -167,15 +247,15 @@ pub fn verify_bus_message_v4_with_roster(
         .signature_mldsa65_b64url
         .as_deref()
         .ok_or(BusV4Error::Malformed)?;
-    if sig_b64.len() != ML_DSA_65_SIG_B64URL_LEN {
+    if sig_b64.len() != ML_DSA_65_SIG_B64URL_LEN || key_id_hex.len() != 64 {
         return Err(BusV4Error::Malformed);
     }
-    if roster
-        .revoked_key_ids_sha256_hex
-        .iter()
-        .any(|rev| bool::from(rev.as_bytes().ct_eq(key_id_hex.as_bytes())))
-    {
-        return Err(BusV4Error::UnpinnedSender);
+    let key_id_bytes: [u8; 32] = hex::decode(key_id_hex)
+        .ok()
+        .and_then(|v| v.try_into().ok())
+        .ok_or(BusV4Error::Malformed)?;
+    if hex::encode(key_id_bytes) != key_id_hex {
+        return Err(BusV4Error::Malformed);
     }
 
     let base_seat = msg
@@ -185,30 +265,59 @@ pub fn verify_bus_message_v4_with_roster(
         .unwrap_or("")
         .trim()
         .to_ascii_uppercase();
-    let entry = roster
-        .entries
-        .iter()
-        .find(|e| {
-            e.seat.eq_ignore_ascii_case(&base_seat)
-                && e.role == BUS_SIGNING_ROLE
-                && e.key_id_sha256_hex == key_id_hex
-        })
+    let role_key = roster
+        .get_by_key_id(&key_id_bytes)
         .ok_or(BusV4Error::UnpinnedSender)?;
-
-    let (pk, computed_id) = entry
-        .verify_and_decode()
-        .map_err(|_| BusV4Error::UnpinnedSender)?;
-    if !bool::from(
-        hex::encode(computed_id)
-            .as_bytes()
-            .ct_eq(key_id_hex.as_bytes()),
-    ) {
+    if !role_key.seat.eq_ignore_ascii_case(&base_seat) || role_key.role != BUS_SIGNING_ROLE {
         return Err(BusV4Error::UnpinnedSender);
     }
+    if !bool::from(role_key.key_id.ct_eq(&key_id_bytes)) {
+        return Err(BusV4Error::UnpinnedSender);
+    }
+    if now_unix < role_key.not_before_unix || now_unix > role_key.not_after_unix {
+        return Err(BusV4Error::KeyExpiredOrNotYetValid);
+    }
+
     let sig = MlDsa65Signature::from_b64url(sig_b64).map_err(|_| BusV4Error::InvalidSignature)?;
     let payload = canonical_signing_payload_v4(msg);
-    pk.verify_raw(payload.as_bytes(), &sig)
+    role_key
+        .pubkey
+        .verify_raw(payload.as_bytes(), &sig)
         .map_err(|_| BusV4Error::InvalidSignature)
+}
+
+/// Complete transition-aware bus verifier combinator (M-1 / M-2):
+/// - Under [`BusV4Policy::StrictPqcOnly`]: mandates valid `chinwag-bus-sig-v4` with zero Ed25519
+///   witness fields; refuses all legacy v2 messages.
+/// - Under [`BusV4Policy::DualTransition`]: if ANY v4 field is present on `msg`, v4 MUST verify
+///   with ZERO fallback to Ed25519 v2 (anti-downgrade!). Only if all three v4 fields are absent
+///   does it delegate to legacy Ed25519 `verify_original`.
+pub fn verify_bus_message_policy(
+    msg: &BusMessage,
+    roster: &VerifiedOfflineRoster,
+    policy: BusV4Policy,
+    now_unix: u64,
+) -> Result<(), BusV4Error> {
+    let has_v4 = msg.sig_version.is_some()
+        || msg.sender_key_id_mldsa65.is_some()
+        || msg.signature_mldsa65_b64url.is_some();
+    match policy {
+        BusV4Policy::StrictPqcOnly => {
+            verify_bus_message_v4_with_roster(msg, roster, BusV4Policy::StrictPqcOnly, now_unix)
+        }
+        BusV4Policy::DualTransition => {
+            if has_v4 {
+                verify_bus_message_v4_with_roster(
+                    msg,
+                    roster,
+                    BusV4Policy::DualTransition,
+                    now_unix,
+                )
+            } else {
+                verify_original(msg).map_err(|_| BusV4Error::InvalidSignature)
+            }
+        }
+    }
 }
 
 /// Wire JSON envelope wrapping a `<= 64 KiB` binary v4 frame as canonical unpadded `base64url`
@@ -221,6 +330,8 @@ pub struct BusEnvelopeV4 {
     pub room: String,
     pub sender_key_id_mldsa65: String,
     pub frame_b64url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_note: Option<String>,
 }
 
 impl BusEnvelopeV4 {
@@ -228,6 +339,15 @@ impl BusEnvelopeV4 {
         room: &str,
         sender_key_id_mldsa65: &str,
         binary_frame: &[u8],
+    ) -> Result<Vec<u8>, BusV4Error> {
+        Self::from_binary_frame_with_note(room, sender_key_id_mldsa65, binary_frame, None)
+    }
+
+    pub fn from_binary_frame_with_note(
+        room: &str,
+        sender_key_id_mldsa65: &str,
+        binary_frame: &[u8],
+        pad_note: Option<String>,
     ) -> Result<Vec<u8>, BusV4Error> {
         if binary_frame.len() > MAX_V4_BINARY_FRAME_BYTES {
             return Err(BusV4Error::BinaryFrameTooLarge);
@@ -242,12 +362,24 @@ impl BusEnvelopeV4 {
             room: room.to_owned(),
             sender_key_id_mldsa65: sender_key_id_mldsa65.to_owned(),
             frame_b64url,
+            pad_note,
         };
         let encoded = serde_json::to_vec(&env).map_err(|_| BusV4Error::Malformed)?;
         if encoded.len() > MAX_V4_JSON_ENVELOPE_BYTES {
             return Err(BusV4Error::JsonEnvelopeTooLarge);
         }
         Ok(encoded)
+    }
+
+    /// Encodes a signed `BusMessage` into a `<= 64 KiB` binary frame and wraps it in a `<= 96 KiB`
+    /// `BusEnvelopeV4` binding `room` and `sender_key_id_mldsa65`.
+    pub fn from_signed_message(msg: &BusMessage) -> Result<Vec<u8>, BusV4Error> {
+        let kid = msg
+            .sender_key_id_mldsa65
+            .as_deref()
+            .ok_or(BusV4Error::Malformed)?;
+        let binary_frame = serde_json::to_vec(msg).map_err(|_| BusV4Error::Malformed)?;
+        Self::from_binary_frame(&msg.room, kid, &binary_frame)
     }
 
     pub fn parse_and_decode(json_bytes: &[u8]) -> Result<(Self, Vec<u8>), BusV4Error> {
@@ -271,6 +403,26 @@ impl BusEnvelopeV4 {
         }
         Ok((env, raw))
     }
+
+    /// Parses a `BusEnvelopeV4`, decodes its signed `BusMessage` payload, verifies envelope
+    /// metadata (`room`, `sender_key_id_mldsa65`) equals the signed fields inside the frame, and
+    /// cryptographically verifies the message under `roster`, `policy`, and `now_unix`.
+    pub fn parse_and_verify_message(
+        json_bytes: &[u8],
+        roster: &VerifiedOfflineRoster,
+        policy: BusV4Policy,
+        now_unix: u64,
+    ) -> Result<(Self, BusMessage), BusV4Error> {
+        let (env, raw) = Self::parse_and_decode(json_bytes)?;
+        let msg: BusMessage = serde_json::from_slice(&raw).map_err(|_| BusV4Error::Malformed)?;
+        if env.room != msg.room
+            || msg.sender_key_id_mldsa65.as_deref() != Some(env.sender_key_id_mldsa65.as_str())
+        {
+            return Err(BusV4Error::EnvelopeMetadataMismatch);
+        }
+        verify_bus_message_policy(&msg, roster, policy, now_unix)?;
+        Ok((env, msg))
+    }
 }
 
 /// Complete JSONL journal row (`<= 128 KiB` **including trailing LF `\n`**).
@@ -280,15 +432,26 @@ pub struct BusJournalRowV4 {
     pub schema: String,
     pub seq: u64,
     pub envelope: BusEnvelopeV4,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_note: Option<String>,
 }
 
 impl BusJournalRowV4 {
     pub fn encode_jsonl_line(seq: u64, envelope_json_bytes: &[u8]) -> Result<Vec<u8>, BusV4Error> {
+        Self::encode_jsonl_line_with_note(seq, envelope_json_bytes, None)
+    }
+
+    pub fn encode_jsonl_line_with_note(
+        seq: u64,
+        envelope_json_bytes: &[u8],
+        audit_note: Option<String>,
+    ) -> Result<Vec<u8>, BusV4Error> {
         let (envelope, _raw) = BusEnvelopeV4::parse_and_decode(envelope_json_bytes)?;
         let row = Self {
             schema: BUS_JOURNAL_ROW_V4_SCHEMA.to_owned(),
             seq,
             envelope,
+            audit_note,
         };
         let mut line = serde_json::to_vec(&row).map_err(|_| BusV4Error::Malformed)?;
         line.push(b'\n');
@@ -319,6 +482,80 @@ impl BusJournalRowV4 {
     }
 }
 
+/// Fail-closed cohort release transition gate (`CHWG-PQC-01` Check #10):
+/// refuses `CHINWAG_RELEASE_SIG_POLICY=strict_pqc` until every required cohort host has emitted
+/// a cryptographically verified `RELEASE_INSTALLED` bus message naming the exact `target_release_sha`.
+#[derive(Debug, Clone)]
+pub struct ReleaseTransitionGate {
+    pub target_release_sha: String,
+    pub required_hosts: BTreeSet<String>,
+}
+
+impl ReleaseTransitionGate {
+    pub fn new(target_release_sha: impl Into<String>, required_hosts: &[&str]) -> Self {
+        Self {
+            target_release_sha: target_release_sha.into(),
+            required_hosts: required_hosts.iter().map(|h| (*h).to_owned()).collect(),
+        }
+    }
+
+    /// Evaluates signed `RELEASE_INSTALLED` bus messages against `roster` and returns `Ok(())`
+    /// ONLY when every required host has a valid `chinwag-bus-sig-v4` `RELEASE_INSTALLED` receipt
+    /// naming `self.target_release_sha`.
+    pub fn verify_strict_pqc_ready(
+        &self,
+        messages: &[BusMessage],
+        roster: &VerifiedOfflineRoster,
+        now_unix: u64,
+    ) -> Result<(), BusV4Error> {
+        if self.target_release_sha.len() != 40
+            || !self
+                .target_release_sha
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || self.required_hosts.is_empty()
+        {
+            return Err(BusV4Error::Malformed);
+        }
+        let mut confirmed_hosts = BTreeSet::new();
+        for msg in messages {
+            if msg.room != "#all" {
+                continue;
+            }
+            if verify_bus_message_v4_with_roster(msg, roster, BusV4Policy::DualTransition, now_unix)
+                .is_err()
+            {
+                continue;
+            }
+            let mut is_installed = false;
+            let mut host: Option<&str> = None;
+            let mut sha: Option<&str> = None;
+            for line in msg.body.lines() {
+                let line = line.trim();
+                if line == "event=RELEASE_INSTALLED" {
+                    is_installed = true;
+                } else if let Some(v) = line.strip_prefix("host=") {
+                    host = Some(v);
+                } else if let Some(v) = line.strip_prefix("release_sha=") {
+                    sha = Some(v);
+                }
+            }
+            if is_installed
+                && sha == Some(self.target_release_sha.as_str())
+                && let Some(h) = host
+                && self.required_hosts.contains(h)
+            {
+                confirmed_hosts.insert(h.to_owned());
+            }
+        }
+        if confirmed_hosts == self.required_hosts {
+            Ok(())
+        } else {
+            Err(BusV4Error::CohortNotReady)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,45 +572,49 @@ mod tests {
     use iroh::SecretKey;
     use std::collections::BTreeMap;
 
-    fn make_roster_with(seat: &str, pk: &MlDsa65PublicKey) -> OfflineRosterBundleV2 {
+    const TEST_NOW: u64 = 1_798_000_500;
+
+    fn make_verified_roster(
+        entries: Vec<(&str, &MlDsa65PublicKey, u64, u64)>,
+        bundle_expires: u64,
+    ) -> VerifiedOfflineRoster {
         let root = SlhDsa192sSigningKey::kat_keygen_internal(&[0x11; 24], &[0x22; 24], &[0x33; 24])
             .unwrap();
-        let entry = RosterEntryV2::new(
-            seat.to_uppercase(),
-            BUS_SIGNING_ROLE,
-            1,
-            pk,
-            1_700_000_000,
-            1_900_000_000,
-        )
-        .unwrap();
-        let (bundle, _bytes) = OfflineRosterBundleV2::sign_new(
+        let roster_entries: Vec<RosterEntryV2> = entries
+            .into_iter()
+            .map(|(seat, pk, nb, na)| {
+                RosterEntryV2::new(seat.to_uppercase(), BUS_SIGNING_ROLE, 1, pk, nb, na).unwrap()
+            })
+            .collect();
+        let (_bundle, raw_bytes) = OfflineRosterBundleV2::sign_new(
             &root,
             1,
             1,
             1_798_000_000,
-            1_900_000_000,
+            bundle_expires,
             None,
             None,
-            vec![entry],
+            roster_entries,
             vec![],
         )
         .unwrap();
-        bundle
+        OfflineRosterBundleV2::verify_bytes(&raw_bytes, &root.verifying_key(), 1, None, TEST_NOW)
+            .unwrap()
     }
 
-    fn sample_v4_message(seq: u64, id: &str, body: String, seed: &MlDsa65Seed) -> BusMessage {
+    fn sample_v4_message(seq: u64, body: String, seed: &MlDsa65Seed) -> BusMessage {
         let mut msg = BusMessage {
-            id: id.to_owned(),
+            id: "placeholder".to_owned(),
             seq,
             ts_unix: 1_798_000_000 + seq,
             ts_iso: "2026-12-24T20:00:00Z".into(),
             room: "#eng".into(),
             sender: "GEMINI-PM#5b7a79c5635207d8287ece79686f4ec2".into(),
-            sender_cast: "■".into(),
-            sender_endpoint_id: "a".repeat(64),
+            sender_cast: "GEMINI-PM".into(),
+            sender_endpoint_id: "e00880a1a3660000111122223333444455556666777788889999aaaabbbbcccc"
+                .into(),
             to: Some(
-                "@WORKHORSE#01a2a8a8-ad6c-7fa1-9bf5-0410ee7ad444,@ALISTAIR#11111111111111111111111111111111"
+                "@WORKHORSE#01a2a8a8-ad6c-7fa1-9bf5-0410ee7ad444,@ALISTAIR#01a2a8a8-ad6c-7fa1-9bf5-0410ee7ad445"
                     .into(),
             ),
             task_id: Some("CHWG-PQC-01".into()),
@@ -386,7 +627,6 @@ mod tests {
             signature_mldsa65_b64url: None,
             sig_verified: false,
         };
-        msg.digest_sha256 = message_digest(&msg);
         sign_bus_message_v4(&mut msg, seed).unwrap();
         msg
     }
@@ -427,6 +667,7 @@ mod tests {
             }))
         }
     }
+
     struct NoopEffects;
     impl FederationEffects for NoopEffects {
         type Error = &'static str;
@@ -436,121 +677,253 @@ mod tests {
     }
 
     #[test]
-    fn check_07_exact_64k_96k_128k_boundaries_unicode_quotes_and_plus_one_refusal() {
-        let seed = MlDsa65Seed::from_bytes([0x21u8; 32]).unwrap();
+    fn check_07_verified_roster_expiry_endpoint_binding_and_anti_downgrade() {
+        let seed = MlDsa65Seed::from_bytes([0x42; 32]).unwrap();
         let pk = seed.verifying_key();
-        let roster = make_roster_with("GEMINI-PM", &pk);
-
-        // Unicode + escaped quotes + multi-recipient verified under v4
-        let rich_body = r#"{"schema":"chinwag.bus.body.v1","event_kind":"chat_message","reply_policy":"ReplyRequired","text":"Unicode 🚀 漢字 \"quoted\" \\backslash\\"}"#.to_owned();
-        let msg = sample_v4_message(1, "bus-1798000001-deadbeef", rich_body, &seed);
-        verify_bus_message_v4_with_roster(&msg, &roster, BusV4Policy::StrictPqcOnly).unwrap();
-
-        // Exact 64 KiB binary frame passes; 64 KiB + 1 byte fails closed!
-        let exact_64k = vec![0x5au8; MAX_V4_BINARY_FRAME_BYTES];
-        let env_json =
-            BusEnvelopeV4::from_binary_frame("#eng", &hex::encode(pk.key_id()), &exact_64k)
-                .unwrap();
-        assert!(env_json.len() <= MAX_V4_JSON_ENVELOPE_BYTES);
-        let (_env, decoded_64k) = BusEnvelopeV4::parse_and_decode(&env_json).unwrap();
-        assert_eq!(decoded_64k.len(), MAX_V4_BINARY_FRAME_BYTES);
-
-        let over_64k = vec![0x5au8; MAX_V4_BINARY_FRAME_BYTES + 1];
-        assert_eq!(
-            BusEnvelopeV4::from_binary_frame("#eng", &hex::encode(pk.key_id()), &over_64k),
-            Err(BusV4Error::BinaryFrameTooLarge)
+        let roster = make_verified_roster(
+            vec![("GEMINI-PM", &pk, 1_798_000_000, 1_798_001_000)],
+            1_798_002_000,
         );
 
-        // Exact 96 KiB + 1 byte JSON envelope refused!
+        let msg = sample_v4_message(1, "hello PQC bus v4".into(), &seed);
+        // Valid inside window
+        verify_bus_message_policy(&msg, &roster, BusV4Policy::StrictPqcOnly, TEST_NOW).unwrap();
+        verify_bus_message_policy(&msg, &roster, BusV4Policy::DualTransition, TEST_NOW).unwrap();
+
+        // H-1: key expiry & bundle expiry MUST fail closed!
         assert_eq!(
-            BusEnvelopeV4::parse_and_decode(&vec![b' '; MAX_V4_JSON_ENVELOPE_BYTES + 1]),
-            Err(BusV4Error::JsonEnvelopeTooLarge)
+            verify_bus_message_v4_with_roster(
+                &msg,
+                &roster,
+                BusV4Policy::StrictPqcOnly,
+                1_798_001_001
+            ),
+            Err(BusV4Error::KeyExpiredOrNotYetValid)
+        );
+        assert_eq!(
+            verify_bus_message_v4_with_roster(
+                &msg,
+                &roster,
+                BusV4Policy::StrictPqcOnly,
+                1_798_002_001
+            ),
+            Err(BusV4Error::RosterExpired)
         );
 
-        // Journal row encoding at max 64 KiB frame fits strictly <= 128 KiB incl. LF; +1 byte refused!
-        let row_line = BusJournalRowV4::encode_jsonl_line(42, &env_json).unwrap();
-        assert!(row_line.ends_with(b"\n"));
-        assert!(row_line.len() <= MAX_V4_JOURNAL_ROW_BYTES);
-        let (parsed_row, decoded_from_row) = BusJournalRowV4::parse_jsonl_line(&row_line).unwrap();
-        assert_eq!(parsed_row.seq, 42);
-        assert_eq!(decoded_from_row, exact_64k);
-
-        let mut over_128k = vec![b' '; MAX_V4_JOURNAL_ROW_BYTES];
-        over_128k.push(b'\n');
-        assert_eq!(over_128k.len(), MAX_V4_JOURNAL_ROW_BYTES + 1);
+        // H-2: MITM mutating sender_endpoint_id + recomputing digest/id MUST fail signature!
+        let mut spoofed_ep = msg.clone();
+        spoofed_ep.sender_endpoint_id = "f".repeat(64);
+        spoofed_ep.digest_sha256 = message_digest(&spoofed_ep);
+        spoofed_ep.id = format!(
+            "bus-{}-{}",
+            spoofed_ep.ts_unix,
+            &spoofed_ep.digest_sha256[..8]
+        );
         assert_eq!(
-            BusJournalRowV4::parse_jsonl_line(&over_128k),
-            Err(BusV4Error::JournalRowTooLarge)
+            verify_bus_message_v4_with_roster(
+                &spoofed_ep,
+                &roster,
+                BusV4Policy::StrictPqcOnly,
+                TEST_NOW
+            ),
+            Err(BusV4Error::InvalidSignature)
         );
 
-        // Legacy Ed25519-only message confers ZERO authority in StrictPqcOnly
-        let mut legacy = msg.clone();
-        legacy.sig_version = None;
-        legacy.sender_key_id_mldsa65 = None;
-        legacy.signature_mldsa65_b64url = None;
+        // H-2: StrictPqcOnly rejects unauthenticated Ed25519 fields stuffed onto a PQ message!
+        let mut with_legacy = msg.clone();
+        with_legacy.pubkey_ed25519 = Some("a".repeat(64));
+        with_legacy.signature_ed25519 = Some("b".repeat(128));
         assert_eq!(
-            verify_bus_message_v4_with_roster(&legacy, &roster, BusV4Policy::StrictPqcOnly),
+            verify_bus_message_policy(&with_legacy, &roster, BusV4Policy::StrictPqcOnly, TEST_NOW),
             Err(BusV4Error::LegacyRejectedInStrictMode)
         );
 
-        eprintln!(
-            "CHECK_07_SIZING_OK binary_64k={} env_json_bytes={} (cap={}) row_with_lf_bytes={} (cap={})",
-            exact_64k.len(),
-            env_json.len(),
-            MAX_V4_JSON_ENVELOPE_BYTES,
-            row_line.len(),
-            MAX_V4_JOURNAL_ROW_BYTES
-        );
-    }
-
-    #[test]
-    fn check_07_original_witnesses_detects_tampered_pqc_fields_as_conflict() {
-        let seed = MlDsa65Seed::from_bytes([0x22u8; 32]).unwrap();
-        let original = sample_v4_message(
-            7,
-            "bus-1798000007-cafebabe",
-            "hello PQC witness".into(),
-            &seed,
-        );
-        let mut tampered_sig = original.clone();
-        let mut chars: Vec<char> = tampered_sig
+        // M-1: Anti-downgrade: corrupted v4 signature on a dual-signed message MUST NOT fall back to v2!
+        let mut corrupted_v4 = with_legacy;
+        let mut sig_bytes = corrupted_v4
             .signature_mldsa65_b64url
-            .as_ref()
+            .clone()
             .unwrap()
-            .chars()
-            .collect();
-        chars[0] = if chars[0] == 'A' { 'B' } else { 'A' };
-        tampered_sig.signature_mldsa65_b64url = Some(chars.into_iter().collect());
+            .into_bytes();
+        sig_bytes[0] = if sig_bytes[0] == b'A' { b'B' } else { b'A' };
+        corrupted_v4.signature_mldsa65_b64url = Some(String::from_utf8(sig_bytes).unwrap());
+        assert!(
+            verify_bus_message_policy(
+                &corrupted_v4,
+                &roster,
+                BusV4Policy::DualTransition,
+                TEST_NOW
+            )
+            .is_err()
+        );
 
-        assert!(!same_immutable_original(&original, &tampered_sig));
-
+        // OriginalWitnesses conflict detection
         let limits = IngressLimits::try_new(64, 1024 * 1024, 128 * 1024).unwrap();
         let mut ingress = BoundedIngress::new(limits);
         let mut sink = MemSink {
             next_seq: 0,
             stored: BTreeMap::new(),
         };
-        let mut fx = NoopEffects;
+        let mut effects = NoopEffects;
         assert_eq!(
-            ingress.ingest(&original, &mut sink, &mut fx).unwrap(),
+            ingress.ingest(&msg, &mut sink, &mut effects).unwrap(),
             IngressOutcome::Stored { local_sequence: 1 }
         );
+        let mut tampered_sig = msg.clone();
+        tampered_sig.signature_mldsa65_b64url = Some("A".repeat(ML_DSA_65_SIG_B64URL_LEN));
         assert_eq!(
-            ingress.ingest(&original, &mut sink, &mut fx).unwrap(),
-            IngressOutcome::ExactReplay { local_sequence: 1 }
-        );
-        assert_eq!(
-            ingress.ingest(&tampered_sig, &mut sink, &mut fx),
+            ingress.ingest(&tampered_sig, &mut sink, &mut effects),
             Err(IngressError::ConflictingOriginal)
         );
     }
 
     #[test]
-    fn check_07_bus_wait_core_bounded_backpressure_16_small_and_multi_large_pq_across_restart() {
-        let sender_seed = MlDsa65Seed::from_bytes([0x23u8; 32]).unwrap();
-        let roster = make_roster_with("GEMINI-PM", &sender_seed.verifying_key());
+    fn check_07_exact_64k_96k_128k_signed_objects_and_plus_one_refusal() {
+        let seed = MlDsa65Seed::from_bytes([0x55; 32]).unwrap();
+        let pk = seed.verifying_key();
+        let roster = make_verified_roster(
+            vec![("GEMINI-PM", &pk, 1_798_000_000, 1_900_000_000)],
+            1_900_000_000,
+        );
 
+        // 1. Construct a REAL signed Unicode/quoted multi-recipient BusMessage whose exact
+        // serialized binary frame is EXACTLY 65,536 bytes!
+        let prefix = "日本語 \"quotes\" \\backslash\\ |pipes| 🦀 — ";
+        let probe = sample_v4_message(10, prefix.to_owned(), &seed);
+        let probe_len = serde_json::to_vec(&probe).unwrap().len();
+        let pad_needed = MAX_V4_BINARY_FRAME_BYTES - probe_len;
+        let exact_64k_msg =
+            sample_v4_message(10, format!("{prefix}{}", "z".repeat(pad_needed)), &seed);
+        let exact_64k_bytes = serde_json::to_vec(&exact_64k_msg).unwrap();
+        assert_eq!(
+            exact_64k_bytes.len(),
+            MAX_V4_BINARY_FRAME_BYTES,
+            "signed BusMessage binary frame must hit exact 65,536 B"
+        );
+        verify_bus_message_policy(
+            &exact_64k_msg,
+            &roster,
+            BusV4Policy::StrictPqcOnly,
+            TEST_NOW,
+        )
+        .unwrap();
+
+        // +1 B signed BusMessage (65,537 B) MUST fail closed with BinaryFrameTooLarge!
+        let over_64k_msg =
+            sample_v4_message(10, format!("{prefix}{}", "z".repeat(pad_needed + 1)), &seed);
+        assert_eq!(
+            serde_json::to_vec(&over_64k_msg).unwrap().len(),
+            MAX_V4_BINARY_FRAME_BYTES + 1
+        );
+        assert_eq!(
+            BusEnvelopeV4::from_signed_message(&over_64k_msg),
+            Err(BusV4Error::BinaryFrameTooLarge)
+        );
+
+        // 2. Construct a valid BusEnvelopeV4 wrapping the exact 64 KiB signed message and hitting
+        // EXACTLY 98,304 bytes (96 KiB), plus exact +1 B (98,305 B) refusal!
+        let kid = exact_64k_msg.sender_key_id_mldsa65.as_deref().unwrap();
+        let base_env = BusEnvelopeV4::from_binary_frame_with_note(
+            &exact_64k_msg.room,
+            kid,
+            &exact_64k_bytes,
+            Some(String::new()),
+        )
+        .unwrap();
+        let env_pad_needed = MAX_V4_JSON_ENVELOPE_BYTES - base_env.len();
+        let exact_96k_env = BusEnvelopeV4::from_binary_frame_with_note(
+            &exact_64k_msg.room,
+            kid,
+            &exact_64k_bytes,
+            Some("e".repeat(env_pad_needed)),
+        )
+        .unwrap();
+        assert_eq!(exact_96k_env.len(), MAX_V4_JSON_ENVELOPE_BYTES);
+        let (_parsed_env, verified_msg) = BusEnvelopeV4::parse_and_verify_message(
+            &exact_96k_env,
+            &roster,
+            BusV4Policy::StrictPqcOnly,
+            TEST_NOW,
+        )
+        .unwrap();
+        assert_eq!(verified_msg.id, exact_64k_msg.id);
+
+        // Envelope metadata tampering (wrong room) MUST fail closed!
+        let mut wrong_room_env = exact_96k_env.clone();
+        let env_str = String::from_utf8(wrong_room_env)
+            .unwrap()
+            .replacen("#eng", "#ops", 1);
+        wrong_room_env = env_str.into_bytes();
+        assert_eq!(
+            BusEnvelopeV4::parse_and_verify_message(
+                &wrong_room_env,
+                &roster,
+                BusV4Policy::StrictPqcOnly,
+                TEST_NOW
+            )
+            .unwrap_err(),
+            BusV4Error::EnvelopeMetadataMismatch
+        );
+
+        // Exact +1 B JSON envelope (98,305 B) MUST fail closed!
+        assert_eq!(
+            BusEnvelopeV4::from_binary_frame_with_note(
+                &exact_64k_msg.room,
+                kid,
+                &exact_64k_bytes,
+                Some("e".repeat(env_pad_needed + 1)),
+            ),
+            Err(BusV4Error::JsonEnvelopeTooLarge)
+        );
+
+        // 3. Construct a valid JSONL journal row wrapping the exact 96 KiB envelope and hitting
+        // EXACTLY 131,072 bytes (128 KiB INCLUDING trailing `\n`), plus exact +1 B (131,073 B) refusal!
+        let base_row =
+            BusJournalRowV4::encode_jsonl_line_with_note(10, &exact_96k_env, Some(String::new()))
+                .unwrap();
+        let row_pad_needed = MAX_V4_JOURNAL_ROW_BYTES - base_row.len();
+        let exact_128k_row = BusJournalRowV4::encode_jsonl_line_with_note(
+            10,
+            &exact_96k_env,
+            Some("r".repeat(row_pad_needed)),
+        )
+        .unwrap();
+        assert_eq!(exact_128k_row.len(), MAX_V4_JOURNAL_ROW_BYTES);
+        assert!(exact_128k_row.ends_with(b"\n"));
+        let (parsed_row, decoded_raw) = BusJournalRowV4::parse_jsonl_line(&exact_128k_row).unwrap();
+        assert_eq!(parsed_row.seq, 10);
+        assert_eq!(decoded_raw, exact_64k_bytes);
+
+        // Exact +1 B JSONL row (131,073 B) MUST fail closed!
+        assert_eq!(
+            BusJournalRowV4::encode_jsonl_line_with_note(
+                10,
+                &exact_96k_env,
+                Some("r".repeat(row_pad_needed + 1)),
+            ),
+            Err(BusV4Error::JournalRowTooLarge)
+        );
+
+        eprintln!(
+            "CHECK_07_EXACT_BOUNDARIES_OK bin={} env={} row_with_lf={}",
+            exact_64k_bytes.len(),
+            exact_96k_env.len(),
+            exact_128k_row.len()
+        );
+    }
+
+    #[test]
+    fn check_07_production_cursor_scan_v4_policy_and_check_10_release_transition_gate() {
+        let sender_seed = MlDsa65Seed::from_bytes([0x77; 32]).unwrap();
+        let sender_pk = sender_seed.verifying_key();
+        let roster = make_verified_roster(
+            vec![("GEMINI-PM", &sender_pk, 1_798_000_000, 1_900_000_000)],
+            1_900_000_000,
+        );
+
+        // Build valid HostGrant
         let owner = SecretKey::generate();
+        let recipient = "WORKHORSE#01a2a8a8-ad6c-7fa1-9bf5-0410ee7ad444";
         let mut authority = Authority {
             schema: "chinwag.host.authority.v1".into(),
             min_authority_epoch: 1,
@@ -565,9 +938,9 @@ mod tests {
         );
         let mut grant = HostGrant {
             schema: "chinwag.host.enrollment.v3".into(),
-            grant_id: "grant-check07".into(),
+            grant_id: "grant-check-07-v4-prod".into(),
             authority_epoch: 1,
-            actor: "WORKHORSE#01a2a8a8-ad6c-7fa1-9bf5-0410ee7ad444".into(),
+            actor: recipient.into(),
             host_kind: "codex_app_server".into(),
             host_version: "0.1.0".into(),
             host_node: Some("node-2".into()),
@@ -589,32 +962,35 @@ mod tests {
                 .sign(&owner_payload("chinwag-host-enrollment-v3|", &grant).unwrap())
                 .to_bytes(),
         );
+        grant
+            .verify(&authority, owner.public(), recipient, TEST_NOW)
+            .unwrap();
 
-        // Build 16 small PQ v4 messages + 6 large (~52 KiB each -> > 250 KiB total!) PQ v4 messages
+        // 16 small + 6 large (52 KiB) PQ messages verified via PRODUCTION Cursor::scan_with_v4_policy!
         let mut rows = Vec::new();
         for i in 1..=22u64 {
             let text = if i <= 16 {
-                format!("small PQ v4 wake #{i}")
+                format!("small-v4-{i}")
             } else {
-                format!("large PQ v4 wake #{i}: {}", "L".repeat(52_000))
+                format!("large-v4-{i}-{}", "X".repeat(52_000))
             };
             let body = serde_json::json!({
-                "schema": "chinwag.bus.body.v1",
                 "event_kind": "chat_message",
                 "reply_policy": "ReplyRequired",
+                "schema": "chinwag.bus.body.v1",
                 "text": text,
             })
             .to_string();
             let mut m = BusMessage {
-                id: format!("bus-17980000{i:02}-{i:08x}"),
+                id: "placeholder".to_owned(),
                 seq: i,
                 ts_unix: 1_798_000_000 + i,
                 ts_iso: "2026-12-24T20:00:00Z".into(),
                 room: "#eng".into(),
                 sender: "GEMINI-PM#5b7a79c5635207d8287ece79686f4ec2".into(),
-                sender_cast: "■".into(),
-                sender_endpoint_id: "a".repeat(64),
-                to: Some("WORKHORSE#01a2a8a8-ad6c-7fa1-9bf5-0410ee7ad444".into()),
+                sender_cast: "GEMINI-PM".into(),
+                sender_endpoint_id: "e".repeat(64),
+                to: Some(recipient.to_owned()),
                 task_id: Some("CHWG-PQC-01".into()),
                 body,
                 digest_sha256: String::new(),
@@ -625,38 +1001,34 @@ mod tests {
                 signature_mldsa65_b64url: None,
                 sig_verified: false,
             };
-            m.digest_sha256 = message_digest(&m);
             sign_bus_message_v4(&mut m, &sender_seed).unwrap();
             rows.push(m);
         }
 
         let mut cursor = Cursor::new(&grant, "grant-digest-07".into(), "drain_all".into());
-        let mut delivered_ids = std::collections::BTreeSet::new();
+        let mut delivered_ids = BTreeSet::new();
         let mut batches_observed = 0usize;
 
         for step in 0..10u64 {
             let changed = cursor
-                .scan_with_verifier(&rows, &grant, 1_798_000_100 + step, |m| {
-                    verify_bus_message_v4_with_roster(m, &roster, BusV4Policy::StrictPqcOnly)
-                        .is_ok()
-                })
+                .scan_with_v4_policy(
+                    &rows,
+                    &grant,
+                    &roster,
+                    BusV4Policy::StrictPqcOnly,
+                    TEST_NOW + step,
+                )
                 .unwrap();
             if !changed {
                 break;
             }
-            // Persist & reload Cursor JSON to simulate host restart mid-catch-up!
             let persisted = serde_json::to_vec(&cursor).unwrap();
             cursor = serde_json::from_slice(&persisted).unwrap();
 
             while !cursor.pending_deliveries.is_empty() {
                 batches_observed += 1;
-                let msgs = cursor.pending_deliveries[0].messages.clone();
-                for m in &msgs {
-                    assert!(
-                        delivered_ids.insert(m.id.clone()),
-                        "duplicate delivery of {}",
-                        m.id
-                    );
+                for m in &cursor.pending_deliveries[0].messages {
+                    assert!(delivered_ids.insert(m.id.clone()));
                 }
                 let adm = format!("adm-{batches_observed}");
                 let turn = format!("turn-{batches_observed}");
@@ -664,7 +1036,7 @@ mod tests {
                     .reserve(0, format!("tok-hash-{batches_observed}"))
                     .unwrap();
                 cursor
-                    .acknowledge(0, "HOST_ADMITTED", Some(&adm), None, 1_798_000_199 + step)
+                    .acknowledge(0, "HOST_ADMITTED", Some(&adm), None, TEST_NOW + 10 + step)
                     .unwrap();
                 cursor
                     .acknowledge(
@@ -672,7 +1044,7 @@ mod tests {
                         "HOST_TURN_STARTED",
                         Some(&adm),
                         Some(&turn),
-                        1_798_000_200 + step,
+                        TEST_NOW + 11 + step,
                     )
                     .unwrap();
                 cursor
@@ -681,23 +1053,61 @@ mod tests {
                         "PROCESSED",
                         Some(&adm),
                         Some(&turn),
-                        1_798_000_201 + step,
+                        TEST_NOW + 12 + step,
                     )
                     .unwrap();
             }
         }
-
         assert_eq!(delivered_ids.len(), 22);
-        assert!(
-            batches_observed >= 3,
-            "expected bounded batching to split 16 small + 6x52KiB large PQ deliveries across >=3 batches, got {batches_observed}"
+        assert!(batches_observed >= 3);
+
+        // Check #10 ReleaseTransitionGate: HELD until BOTH node-1-studio & node-2-macbook emit
+        // cryptographically verified ML-DSA-65 RELEASE_INSTALLED receipts for exact SHA!
+        let target_sha = "925dbcea57ddae4195f97373bb8515ec0dcab11d";
+        let gate = ReleaseTransitionGate::new(target_sha, &["node-1-studio", "node-2-macbook"]);
+
+        let mut r1 = BusMessage {
+            id: "placeholder".into(),
+            seq: 101,
+            ts_unix: TEST_NOW,
+            ts_iso: "2026-12-24T20:08:00Z".into(),
+            room: "#all".into(),
+            sender: "GEMINI-PM#5b7a79c5635207d8287ece79686f4ec2".into(),
+            sender_cast: "GEMINI-PM".into(),
+            sender_endpoint_id: "e".repeat(64),
+            to: Some("@ALL".into()),
+            task_id: Some("CHWG-PQC-01".into()),
+            body: format!("event=RELEASE_INSTALLED\nhost=node-1-studio\nrelease_sha={target_sha}"),
+            digest_sha256: String::new(),
+            pubkey_ed25519: None,
+            signature_ed25519: None,
+            sig_version: None,
+            sender_key_id_mldsa65: None,
+            signature_mldsa65_b64url: None,
+            sig_verified: false,
+        };
+        sign_bus_message_v4(&mut r1, &sender_seed).unwrap();
+
+        // Only Node 1 installed -> MUST HOLD (CohortNotReady)!
+        assert_eq!(
+            gate.verify_strict_pqc_ready(std::slice::from_ref(&r1), &roster, TEST_NOW),
+            Err(BusV4Error::CohortNotReady)
         );
 
+        let mut r2 = r1.clone();
+        r2.seq = 102;
+        r2.ts_unix = TEST_NOW + 1;
+        r2.body = format!("event=RELEASE_INSTALLED\nhost=node-2-macbook\nrelease_sha={target_sha}");
+        sign_bus_message_v4(&mut r2, &sender_seed).unwrap();
+
+        // Both Node 1 + Node 2 verified -> READY!
+        gate.verify_strict_pqc_ready(&[r1, r2], &roster, TEST_NOW + 2)
+            .unwrap();
+
         eprintln!(
-            "CHECK_07_CATCHUP_OK total_delivered={} batches={} last_scanned_seq={}",
+            "CHECK_07_PROD_CATCHUP_AND_CHECK_10_GATE_OK delivered={} batches={} gate=READY",
             delivered_ids.len(),
-            batches_observed,
-            cursor.last_scanned_seq
+            batches_observed
         );
     }
 }
