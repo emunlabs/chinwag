@@ -312,7 +312,15 @@ pub fn verify_bus_message_policy(
                     roster,
                     BusV4Policy::DualTransition,
                     now_unix,
-                )
+                )?;
+                // ALISTAIR H-2 dual-mode gap closure: if ANY legacy Ed25519 field is present
+                // alongside v4, it MUST also verify cryptographically (preventing unauthenticated
+                // Ed25519 witness stuffing); if both Ed25519 fields are absent, v4 alone governs.
+                let has_ed = msg.pubkey_ed25519.is_some() || msg.signature_ed25519.is_some();
+                if has_ed {
+                    verify_original(msg).map_err(|_| BusV4Error::WitnessMismatch)?;
+                }
+                Ok(())
             } else {
                 verify_original(msg).map_err(|_| BusV4Error::InvalidSignature)
             }
@@ -482,26 +490,34 @@ impl BusJournalRowV4 {
     }
 }
 
-/// Fail-closed cohort release transition gate (`CHWG-PQC-01` Check #10):
-/// refuses `CHINWAG_RELEASE_SIG_POLICY=strict_pqc` until every required cohort host has emitted
-/// a cryptographically verified `RELEASE_INSTALLED` bus message naming the exact `target_release_sha`.
+/// Fail-closed cohort release transition gate (`CHWG-PQC-01` Check #10, closes ALISTAIR N-2):
+/// binds each required cohort `host` to its OWN designated `seat` in `VerifiedOfflineRoster`,
+/// refusing `strict_pqc` until every `(host, expected_seat)` pair has emitted a cryptographically
+/// verified `RELEASE_INSTALLED` bus message naming `target_release_sha`.
 #[derive(Debug, Clone)]
 pub struct ReleaseTransitionGate {
     pub target_release_sha: String,
-    pub required_hosts: BTreeSet<String>,
+    /// `host_name -> required_seat_uppercase` (distinct seat per host; no cross-host attestation).
+    pub required_host_seats: std::collections::BTreeMap<String, String>,
 }
 
 impl ReleaseTransitionGate {
-    pub fn new(target_release_sha: impl Into<String>, required_hosts: &[&str]) -> Self {
+    pub fn new(
+        target_release_sha: impl Into<String>,
+        required_host_seats: &[(&str, &str)],
+    ) -> Self {
         Self {
             target_release_sha: target_release_sha.into(),
-            required_hosts: required_hosts.iter().map(|h| (*h).to_owned()).collect(),
+            required_host_seats: required_host_seats
+                .iter()
+                .map(|(h, s)| ((*h).to_owned(), s.trim().to_ascii_uppercase()))
+                .collect(),
         }
     }
 
     /// Evaluates signed `RELEASE_INSTALLED` bus messages against `roster` and returns `Ok(())`
     /// ONLY when every required host has a valid `chinwag-bus-sig-v4` `RELEASE_INSTALLED` receipt
-    /// naming `self.target_release_sha`.
+    /// signed by THAT host's designated seat naming `self.target_release_sha`.
     pub fn verify_strict_pqc_ready(
         &self,
         messages: &[BusMessage],
@@ -513,8 +529,17 @@ impl ReleaseTransitionGate {
                 .target_release_sha
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            || self.required_hosts.is_empty()
+            || self.required_host_seats.is_empty()
         {
+            return Err(BusV4Error::Malformed);
+        }
+        // Require distinct seats per host so one compromised host cannot attest another.
+        let unique_seats: BTreeSet<&str> = self
+            .required_host_seats
+            .values()
+            .map(String::as_str)
+            .collect();
+        if unique_seats.len() != self.required_host_seats.len() {
             return Err(BusV4Error::Malformed);
         }
         let mut confirmed_hosts = BTreeSet::new();
@@ -527,6 +552,13 @@ impl ReleaseTransitionGate {
             {
                 continue;
             }
+            let sender_seat = msg
+                .sender
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase();
             let mut is_installed = false;
             let mut host: Option<&str> = None;
             let mut sha: Option<&str> = None;
@@ -543,12 +575,15 @@ impl ReleaseTransitionGate {
             if is_installed
                 && sha == Some(self.target_release_sha.as_str())
                 && let Some(h) = host
-                && self.required_hosts.contains(h)
+                && self
+                    .required_host_seats
+                    .get(h)
+                    .is_some_and(|expected_seat| expected_seat == &sender_seat)
             {
                 confirmed_hosts.insert(h.to_owned());
             }
         }
-        if confirmed_hosts == self.required_hosts {
+        if confirmed_hosts.len() == self.required_host_seats.len() {
             Ok(())
         } else {
             Err(BusV4Error::CohortNotReady)
@@ -729,13 +764,18 @@ mod tests {
             Err(BusV4Error::InvalidSignature)
         );
 
-        // H-2: StrictPqcOnly rejects unauthenticated Ed25519 fields stuffed onto a PQ message!
+        // H-2 dual-mode closure: stuffing forged/unverified Ed25519 fields onto a valid v4 message
+        // MUST fail closed in BOTH StrictPqcOnly AND DualTransition!
         let mut with_legacy = msg.clone();
         with_legacy.pubkey_ed25519 = Some("a".repeat(64));
         with_legacy.signature_ed25519 = Some("b".repeat(128));
         assert_eq!(
             verify_bus_message_policy(&with_legacy, &roster, BusV4Policy::StrictPqcOnly, TEST_NOW),
             Err(BusV4Error::LegacyRejectedInStrictMode)
+        );
+        assert_eq!(
+            verify_bus_message_policy(&with_legacy, &roster, BusV4Policy::DualTransition, TEST_NOW),
+            Err(BusV4Error::WitnessMismatch)
         );
 
         // M-1: Anti-downgrade: corrupted v4 signature on a dual-signed message MUST NOT fall back to v2!
@@ -1061,10 +1101,25 @@ mod tests {
         assert_eq!(delivered_ids.len(), 22);
         assert!(batches_observed >= 3);
 
-        // Check #10 ReleaseTransitionGate: HELD until BOTH node-1-studio & node-2-macbook emit
-        // cryptographically verified ML-DSA-65 RELEASE_INSTALLED receipts for exact SHA!
+        // Check #10 ReleaseTransitionGate (N-2 per-host seat binding): HELD until node-1-studio
+        // (INFRAJR) AND node-2-macbook (WORKHORSE) each sign with their OWN distinct roster key!
+        let node2_seed = MlDsa65Seed::from_bytes([0x78; 32]).unwrap();
+        let node2_pk = node2_seed.verifying_key();
+        let cohort_roster = make_verified_roster(
+            vec![
+                ("INFRAJR", &sender_pk, 1_798_000_000, 1_900_000_000),
+                ("WORKHORSE", &node2_pk, 1_798_000_000, 1_900_000_000),
+            ],
+            1_900_000_000,
+        );
         let target_sha = "925dbcea57ddae4195f97373bb8515ec0dcab11d";
-        let gate = ReleaseTransitionGate::new(target_sha, &["node-1-studio", "node-2-macbook"]);
+        let gate = ReleaseTransitionGate::new(
+            target_sha,
+            &[
+                ("node-1-studio", "INFRAJR"),
+                ("node-2-macbook", "WORKHORSE"),
+            ],
+        );
 
         let mut r1 = BusMessage {
             id: "placeholder".into(),
@@ -1072,8 +1127,8 @@ mod tests {
             ts_unix: TEST_NOW,
             ts_iso: "2026-12-24T20:08:00Z".into(),
             room: "#all".into(),
-            sender: "GEMINI-PM#5b7a79c5635207d8287ece79686f4ec2".into(),
-            sender_cast: "GEMINI-PM".into(),
+            sender: "INFRAJR#5b7a79c5635207d8287ece79686f4ec2".into(),
+            sender_cast: "INFRAJR".into(),
             sender_endpoint_id: "e".repeat(64),
             to: Some("@ALL".into()),
             task_id: Some("CHWG-PQC-01".into()),
@@ -1088,20 +1143,32 @@ mod tests {
         };
         sign_bus_message_v4(&mut r1, &sender_seed).unwrap();
 
-        // Only Node 1 installed -> MUST HOLD (CohortNotReady)!
+        // N-2 attack: Studio (INFRAJR) signing host=node-2-macbook MUST HOLD!
+        let mut r2_spoof_host = r1.clone();
+        r2_spoof_host.seq = 102;
+        r2_spoof_host.ts_unix = TEST_NOW + 1;
+        r2_spoof_host.body =
+            format!("event=RELEASE_INSTALLED\nhost=node-2-macbook\nrelease_sha={target_sha}");
+        sign_bus_message_v4(&mut r2_spoof_host, &sender_seed).unwrap();
         assert_eq!(
-            gate.verify_strict_pqc_ready(std::slice::from_ref(&r1), &roster, TEST_NOW),
+            gate.verify_strict_pqc_ready(
+                &[r1.clone(), r2_spoof_host],
+                &cohort_roster,
+                TEST_NOW + 2
+            ),
             Err(BusV4Error::CohortNotReady)
         );
 
+        // Genuine Node 2 (WORKHORSE) receipt -> READY!
         let mut r2 = r1.clone();
-        r2.seq = 102;
-        r2.ts_unix = TEST_NOW + 1;
+        r2.seq = 103;
+        r2.ts_unix = TEST_NOW + 2;
+        r2.sender = "WORKHORSE#01a2a8a8-ad6c-7fa1-9bf5-0410ee7ad444".into();
+        r2.sender_cast = "WORKHORSE".into();
         r2.body = format!("event=RELEASE_INSTALLED\nhost=node-2-macbook\nrelease_sha={target_sha}");
-        sign_bus_message_v4(&mut r2, &sender_seed).unwrap();
+        sign_bus_message_v4(&mut r2, &node2_seed).unwrap();
 
-        // Both Node 1 + Node 2 verified -> READY!
-        gate.verify_strict_pqc_ready(&[r1, r2], &roster, TEST_NOW + 2)
+        gate.verify_strict_pqc_ready(&[r1, r2], &cohort_roster, TEST_NOW + 3)
             .unwrap();
 
         eprintln!(
