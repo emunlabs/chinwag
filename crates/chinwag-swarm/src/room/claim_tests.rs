@@ -147,7 +147,7 @@ impl Server {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("https://{}/", listener.local_addr().unwrap());
         let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -262,7 +262,7 @@ impl Server {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(CertificateDer::from(ROOT.to_vec())).unwrap();
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -701,5 +701,72 @@ async fn session_id_needs_a_proof_and_close_clears_it() {
     );
     println!(
         "driver_ttl internal_clock=true future_snapshot_bounded=true expired_refused=true closed_refused=true loopback_fixture_only=true"
+    );
+}
+
+#[tokio::test]
+async fn aws_lc_rs_loopback_tls13_negotiates_x25519mlkem768() {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(LEAF.to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(KEY.to_vec())),
+        )
+        .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(ROOT.to_vec())).unwrap();
+    let client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+    let server_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let group = tls
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .expect("server must report negotiated key exchange group")
+            .name();
+        let version = tls.get_ref().1.protocol_version();
+        let mut buf = [0u8; 4];
+        tls.read_exact(&mut buf).await.unwrap();
+        tls.write_all(b"pong").await.unwrap();
+        tls.shutdown().await.unwrap();
+        (version, group)
+    });
+
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+    let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut client_tls = connector.connect(server_name, tcp).await.unwrap();
+    let client_group = client_tls
+        .get_ref()
+        .1
+        .negotiated_key_exchange_group()
+        .expect("client must report negotiated key exchange group")
+        .name();
+    let client_version = client_tls.get_ref().1.protocol_version();
+    client_tls.write_all(b"ping").await.unwrap();
+    let mut reply = [0u8; 4];
+    client_tls.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"pong");
+    drop(client_tls);
+
+    let (server_version, server_group) = server_task.await.unwrap();
+    assert_eq!(client_version, Some(rustls::ProtocolVersion::TLSv1_3));
+    assert_eq!(server_version, Some(rustls::ProtocolVersion::TLSv1_3));
+    assert_eq!(client_group, rustls::NamedGroup::X25519MLKEM768);
+    assert_eq!(server_group, rustls::NamedGroup::X25519MLKEM768);
+    println!(
+        "CHECK_06_TLS13_NEGOTIATED_KX client={client_group:?} server={server_group:?} version={client_version:?}"
     );
 }
