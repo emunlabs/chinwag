@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
 description = "Ephemeral Apple Silicon Tart cleanroom VM driver, read-only VirtioFS + XNU Seatbelt enforcement, zero-Nix flake.lock compiler, 2-tier runner trust split, and HPKE diagnostic bundle sealing."
 
 [dependencies]

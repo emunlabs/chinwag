@@ -1134,11 +1134,14 @@ impl AcuObjectLifecycleStore {
         operator_seat_id: &str,
         operator_mldsa_seed: &MlDsa65Seed,
     ) -> Result<Self, AcuTrackAError> {
+        if !guard.active_profile().preserves_dynamic_policy_evolution() {
+            return Err(AcuTrackAError::DynamicPolicyEvolutionDropRefused);
+        }
         let payload = EncryptedCiPayload::from_bytes(&preexisting_wire)?;
-        if payload.acu_ciphertext.policy_epoch < guard.min_policy_epoch_floor {
+        if payload.acu_ciphertext.policy_epoch < guard.min_policy_epoch_floor() {
             return Err(AcuTrackAError::EpochFloorViolation {
                 attempted: payload.acu_ciphertext.policy_epoch,
-                floor: guard.min_policy_epoch_floor,
+                floor: guard.min_policy_epoch_floor(),
             });
         }
         let immutable_aead_blake3 = payload.immutable_aead_blake3();
@@ -1416,6 +1419,13 @@ impl AcuObjectLifecycleStore {
         }
         if let Some(ref sc) = working_sidecar {
             sc.validate()?;
+            if sc.object_digest_hex != hex::encode(working.acu_ciphertext.object_digest)
+                || sc.policy_epoch != working.acu_ciphertext.policy_epoch
+                || sc.immutable_aead_blake3_hex != hex::encode(self.immutable_aead_blake3)
+                || sc.acu_seat_id != working.acu_ciphertext.acu_seat_id
+            {
+                return Err(AcuTrackAError::PureMlKem768SidecarFailed);
+            }
         }
 
         let next_version = self.committed_version + 1;
