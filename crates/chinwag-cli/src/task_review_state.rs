@@ -13,11 +13,10 @@ use crate::task_acceptance::{
     SignedFixtureAssignmentV1, SignedFixtureSubmissionV1, TrustedFixtureVerifier,
     VerifiedFixtureAcceptanceV1, digest_json, key_json, verify_fixture_quorum,
 };
+use crate::task_lock::Exclusive;
 use crate::task_ref::{Sha256Digest, TaskRefV1, checked_next_revision, validate_id};
 use crate::task_writer::WriterCommitProof;
-use rustix::fs::{
-    AtFlags, FileType, FlockOperation, Mode, OFlags, Stat, flock, fstat, openat, statat,
-};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat, fstat, openat, statat};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
@@ -58,6 +57,26 @@ pub enum ReviewStateError {
     FixtureNotProduction,
     Poisoned,
 }
+fn lock_error(error: rustix::io::Errno) -> ReviewStateError {
+    if error == rustix::io::Errno::WOULDBLOCK {
+        ReviewStateError::LockUnavailable
+    } else {
+        ReviewStateError::Io(error.into())
+    }
+}
+
+#[test]
+fn only_real_contention_maps_to_busy() {
+    use rustix::io::Errno;
+    assert!(matches!(
+        lock_error(Errno::WOULDBLOCK),
+        ReviewStateError::LockUnavailable
+    ));
+    assert!(
+        matches!(lock_error(Errno::BADF), ReviewStateError::Io(e) if e.raw_os_error() == Some(Errno::BADF.raw_os_error()))
+    );
+}
+
 impl fmt::Display for ReviewStateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "review state held: {self:?}")
@@ -341,8 +360,9 @@ fn reservation_digest(r: &ReservedV1) -> Result<String, ReviewStateError> {
 #[derive(Debug)]
 pub struct ReviewStateStoreV1 {
     parent: File,
-    namespace: File,
-    file: File,
+    // Release the file before its enclosing directory lock.
+    file: Exclusive,
+    namespace: Exclusive,
     namespace_name: String,
     uid: u32,
     parent_identity: (u64, u64),
@@ -397,8 +417,7 @@ impl ReviewStateStoreV1 {
         if ns.key() != (p.provenance().namespace_dev, p.provenance().namespace_ino) {
             return Err(ReviewStateError::FixtureNamespaceMismatch);
         }
-        flock(&namespace, FlockOperation::NonBlockingLockExclusive)
-            .map_err(|_| ReviewStateError::LockUnavailable)?;
+        let namespace = Exclusive::acquire(namespace).map_err(lock_error)?;
         let existing = openat(
             &namespace,
             REVIEW_STATE_FILE_NAME,
@@ -442,8 +461,7 @@ impl ReviewStateStoreV1 {
             )?),
             Err(e) => return Err(e.into()),
         };
-        flock(&file, FlockOperation::NonBlockingLockExclusive)
-            .map_err(|_| ReviewStateError::LockUnavailable)?;
+        let file = Exclusive::acquire(file).map_err(lock_error)?;
         let id = regular(&fstat(&file)?, uid)?;
         let mut store = Self {
             parent: retained_parent,
@@ -547,9 +565,9 @@ impl ReviewStateStoreV1 {
     }
     fn check_exact(&mut self) -> Result<(), ReviewStateError> {
         self.check_identity()?;
-        self.file.seek(SeekFrom::Start(0))?;
+        (&*self.file).seek(SeekFrom::Start(0))?;
         let mut bytes = Vec::new();
-        (&mut self.file)
+        (&*self.file)
             .take(MAX_REVIEW_FILE_BYTES + 1)
             .read_to_end(&mut bytes)?;
         self.check_identity()?;
@@ -559,12 +577,12 @@ impl ReviewStateStoreV1 {
         Ok(())
     }
     fn load(&mut self, p: &TrustedFixtureVerifier) -> Result<(), ReviewStateError> {
-        self.file.seek(SeekFrom::Start(0))?;
+        (&*self.file).seek(SeekFrom::Start(0))?;
         let mut buffer = [0; 8192];
         let mut line = Vec::new();
         let mut total = 0_u64;
         loop {
-            let count = self.file.read(&mut buffer)?;
+            let count = (&*self.file).read(&mut buffer)?;
             if count == 0 {
                 break;
             }
@@ -843,7 +861,7 @@ impl ReviewStateStoreV1 {
         self.capacity(&encoded, &record.event)?;
         // Poison before the first byte; uncertain writes can only be reopened.
         self.poisoned = true;
-        self.file.write_all(&encoded)?;
+        (&*self.file).write_all(&encoded)?;
         self.file.sync_all()?;
         self.namespace.sync_all()?;
         self.file_identity = regular(&fstat(&self.file)?, self.uid)?;

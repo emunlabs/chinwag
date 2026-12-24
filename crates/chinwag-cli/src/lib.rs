@@ -76,6 +76,8 @@ pub mod task_dependency;
 #[cfg(target_os = "macos")]
 pub mod task_legacy;
 #[cfg(target_os = "macos")]
+mod task_lock;
+#[cfg(target_os = "macos")]
 pub mod task_normalization;
 #[cfg(target_os = "macos")]
 pub mod task_projection;
