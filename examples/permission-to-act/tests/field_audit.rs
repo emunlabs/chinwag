@@ -176,3 +176,96 @@ fn undecodable_arguments_are_a_redacted_failure() {
     assert_eq!(invalid["retry_allowed"], false);
     assert!(!bad.stdout.windows(9).any(|w| w == b"sensitive"));
 }
+
+#[test]
+fn empty_trust_argument_cannot_fall_back_to_working_directory() {
+    let tmp = fixture();
+    let dir = tmp.path().join("trust");
+    for (trust, status, valid) in [("", 4, false), (".", 0, true)] {
+        let bytes = run(
+            &dir,
+            &["audit-json", trust, "../request", "../first"],
+            status,
+        );
+        let out: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(out["provenance_verified"], valid);
+    }
+}
+#[test]
+fn inventory_identifies_exact_inputs_independent_of_order_and_copies() {
+    use sha2::{Digest, Sha256};
+
+    let tmp = fixture();
+    let dir = tmp.path();
+    fs::copy(dir.join("first"), dir.join("copy")).unwrap();
+    let digest = |name: &str| hex::encode(Sha256::digest(fs::read(dir.join(name)).unwrap()));
+    let mut reports = [digest("first"), digest("replay")];
+    reports.sort_unstable();
+    assert_ne!(reports[0], reports[1]);
+    let mut expected = json!({
+        "schema": "chinwag.field-evidence.v1",
+        "target": "unit-a",
+        "builder_sha256": digest("trust/builder.pub"),
+        "approver_sha256": digest("trust/approver.pub"),
+        "device_sha256": digest("trust/device.pub"),
+        "request_sha256": digest("request"),
+        "report_sha256": reports,
+        "global_completeness_proved": false
+    });
+    let before = snapshot(dir);
+    let check = |files: &[&str], code| -> Value {
+        let mut args = vec!["audit-json", "trust", "request"];
+        args.extend_from_slice(files);
+        serde_json::from_slice(&run(dir, &args, code)).unwrap()
+    };
+    for files in [
+        &["first", "replay"][..],
+        &["replay", "first"],
+        &["copy", "replay", "first", "replay"],
+    ] {
+        let out = check(files, 0);
+        assert_eq!(out["evidence_inventory"], expected);
+    }
+    // The finding stays SIMULATED even though a verified receipt was omitted.
+    let subset = check(&["first"], 0);
+    assert_eq!(subset["device_finding"], "SIMULATED");
+    assert_ne!(subset["evidence_inventory"], expected);
+    expected["report_sha256"] = json!([digest("first")]);
+    assert_eq!(subset["evidence_inventory"], expected);
+
+    let mixed = check(&["first", "replay", "edited"], 4);
+    assert_eq!(mixed["device_finding"], "INVALID");
+    assert_eq!(mixed["provenance_verified"], false);
+    assert!(mixed.get("evidence_inventory").is_none());
+    assert_eq!(snapshot(dir), before);
+}
+
+#[test]
+fn verified_hold_does_not_emit_an_inventory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    run(dir, &["provision", "kit", "unit-a"], 0);
+    run(dir, &["pack", "kit/builder", "1", "pkg"], 0);
+    run(
+        dir,
+        &["approve", "kit/approver", "unit-a", "pkg", "request"],
+        0,
+    );
+    for name in ["builder.pub", "approver.pub"] {
+        fs::copy(
+            dir.join("kit/pins").join(name),
+            dir.join("kit/auditor").join(name),
+        )
+        .unwrap();
+    }
+    // Damage only this disposable receiver's checkpoint to obtain a signed hold.
+    fs::write(dir.join("kit/device/head"), b"torn").unwrap();
+    run(dir, &["apply", "kit/device", "request", "held"], 4);
+    run(dir, &["verify", "kit/auditor", "request", "held"], 0);
+    let raw = run(dir, &["audit-json", "kit/auditor", "request", "held"], 4);
+    let out: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(out["provenance_verified"], true);
+    assert_eq!(out["device_finding"], "HELD");
+    assert_eq!(out["retry_allowed"], false);
+    assert!(out.get("evidence_inventory").is_none());
+}

@@ -3,7 +3,18 @@
 use super::*;
 use serde_json::{Value, json};
 
-fn verify_request(dir: &Path, target: &str, pin: &[u8], raw: &[u8]) -> Result<Request> {
+struct PinHashes {
+    builder: String,
+    approver: String,
+    device: String,
+}
+
+fn verify_request(
+    dir: &Path,
+    target: &str,
+    pin: &[u8],
+    raw: &[u8],
+) -> Result<(Request, PinHashes)> {
     let builder = read(&dir.join("builder.pub"))?;
     let approver = read(&dir.join("approver.pub"))?;
     let parse = |bytes: &[u8]| {
@@ -29,7 +40,14 @@ fn verify_request(dir: &Path, target: &str, pin: &[u8], raw: &[u8]) -> Result<Re
     {
         return Err("invalid historical request".into());
     }
-    Ok(r)
+    Ok((
+        r,
+        PinHashes {
+            builder: hash(&builder),
+            approver: hash(&approver),
+            device: hash(pin),
+        },
+    ))
 }
 
 fn consistent(r: &Request, decision: &str) -> bool {
@@ -46,10 +64,13 @@ fn consistent(r: &Request, decision: &str) -> bool {
     }
 }
 
-fn verify(args: &[&str]) -> Result<Summary> {
+fn verify(args: &[&str]) -> Result<(Summary, PinHashes)> {
     let [dir, request, reports @ ..] = args else {
         return Err("missing arguments".into());
     };
+    if dir.is_empty() {
+        return Err("expected explicit trust directory".into());
+    }
     if !(1..=LIMIT).contains(&reports.len()) {
         return Err("expected a bounded set of reports".into());
     }
@@ -57,20 +78,21 @@ fn verify(args: &[&str]) -> Result<Summary> {
     let target = String::from_utf8(read(&dir.join("target"))?)?;
     let pin = read(&dir.join("device.pub"))?;
     let raw = read(Path::new(request))?;
-    let r = verify_request(dir, &target, &pin, &raw)?;
-    summarize(target, pin, raw, reports, |decision| {
+    let (r, pins) = verify_request(dir, &target, &pin, &raw)?;
+    let summary = summarize(target, pin, raw, reports, |decision| {
         consistent(&r, decision)
-    })
+    })?;
+    Ok((summary, pins))
 }
 
-fn verdict(result: Result<Summary>) -> (u8, Value) {
+fn verdict(result: Result<(Summary, PinHashes)>) -> (u8, Value) {
     // An invalid set yields no partial findings or caller-supplied fields.
     let mut out = json!({
         "provenance_verified": false, "device_finding": "INVALID",
         "freshness_asserted": false, "current_permission_asserted": false,
         "physical_outcome": "UNKNOWN", "retry_allowed": false
     });
-    let Ok(summary) = result else {
+    let Ok((summary, pins)) = result else {
         return (4, out);
     };
     let finding = summary.finding();
@@ -78,12 +100,22 @@ fn verdict(result: Result<Summary>) -> (u8, Value) {
     out["provenance_verified"] = json!(true);
     out["reports"] = json!(summary);
     out["next_step"] = json!(summary.next_step());
-    let code = if matches!(finding, "HELD" | "CONFLICT" | "MISSING") {
-        4
-    } else {
-        0
-    };
-    (code, out)
+    if matches!(finding, "HELD" | "CONFLICT" | "MISSING") {
+        return (4, out);
+    }
+    // A handoff compares the exact set observed, regardless of delivery order.
+    // Never include local paths, private material, or the reviewer's clock.
+    out["evidence_inventory"] = json!({
+        "schema":"chinwag.field-evidence.v1",
+        "target":summary.device,
+        "builder_sha256":pins.builder,
+        "approver_sha256":pins.approver,
+        "device_sha256":pins.device,
+        "request_sha256":summary.request_sha256,
+        "report_sha256":summary.report_hashes,
+        "global_completeness_proved":false,
+    });
+    (0, out)
 }
 
 pub(in crate::field) fn run(args: &[&str]) -> u8 {
