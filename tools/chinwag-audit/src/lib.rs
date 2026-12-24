@@ -76,6 +76,17 @@ impl AuditResult {
         !matches!(self.finding, Finding::Invalid | Finding::Missing)
     }
 
+    /// SHA-256 of the v1 inventory as compact, key-sorted JSON with one LF.
+    /// Matches `jq -cS .evidence_inventory` for this schema. Returns `None`
+    /// when the evidence is invalid, missing, held or conflicting.
+    /// A match identifies the same supplied set. It cannot prove completeness.
+    pub fn inventory_sha256(&self) -> Option<String> {
+        let inventory = self.value.get("evidence_inventory")?;
+        let mut bytes = serde_json::to_vec(inventory).ok()?;
+        bytes.push(b'\n');
+        Some(protocol::hash(&bytes))
+    }
+
     /// Structured evidence, including a deterministic inventory only on success.
     pub fn json(&self) -> &Value {
         &self.value
@@ -94,6 +105,7 @@ impl AuditResult {
 ///                    &[&case.join("replay.json")]);
 /// assert_eq!(review.finding(), Finding::Consumed);
 /// assert!(review.provenance_verified());
+/// assert!(review.inventory_sha256().is_some());
 /// assert_eq!(review.json()["retry_allowed"], false);
 /// ```
 pub fn audit(trust: &Path, request: &Path, reports: &[&Path]) -> AuditResult {
@@ -110,6 +122,9 @@ pub fn audit(trust: &Path, request: &Path, reports: &[&Path]) -> AuditResult {
 
 /// CLI equivalent with positional paths in trust, request, reports order.
 pub fn audit_args(args: &[&str]) -> AuditResult {
-    let (finding, value) = device::audit::evaluate(args);
+    let (finding, mut value) = device::audit::evaluate(args);
+    // Keep the wire output and handoff digest stable even if a downstream
+    // application enables serde_json's preserve_order feature.
+    value.sort_all_objects();
     AuditResult { finding, value }
 }
