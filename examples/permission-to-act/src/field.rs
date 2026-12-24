@@ -240,7 +240,14 @@ enum Output<'a> {
     Pi,
     Pico(&'a str),
 }
-fn decide(dir: &Path, identity: &Identity, b: &[u8], sink: Output<'_>) -> Result<(u8, String)> {
+fn decide(
+    dir: &Path,
+    identity: &Identity,
+    b: &[u8],
+    sink: Output<'_>,
+    mut clock: impl FnMut() -> Result<u64>,
+    #[cfg(test)] observe_simulation: impl FnOnce(&Path) -> Result<()>,
+) -> Result<(u8, String)> {
     let refuse = |s: &str| Ok((2, format!("REFUSED {s}")));
     let Ok(r) = serde_json::from_slice::<Request>(b) else {
         return refuse("FORMAT");
@@ -269,7 +276,7 @@ fn decide(dir: &Path, identity: &Identity, b: &[u8], sink: Output<'_>) -> Result
     if a.target != identity.target {
         return refuse("WRONG TARGET");
     }
-    if !valid_window(a, now()?) {
+    if !valid_window(a, clock()?) {
         return refuse("TIME WINDOW");
     }
     let action = &r.package.data.action;
@@ -280,13 +287,13 @@ fn decide(dir: &Path, identity: &Identity, b: &[u8], sink: Output<'_>) -> Result
         return refuse("PI ONLY HAS LIGHT 1");
     }
     match ledger::claim_checked(dir, &a.id, &identity.binding, || {
-        Ok(valid_window(a, now()?))
+        Ok(valid_window(a, clock()?))
     })? {
         ledger::Claim::Duplicate => return Ok((3, "REPLAY".into())),
         ledger::Claim::Expired => return refuse("TIME WINDOW"),
         ledger::Claim::Fresh => {}
     }
-    if !valid_window(a, now()?) {
+    if !valid_window(a, clock()?) {
         return refuse("EXPIRED AFTER RECORDING");
     }
     if let Output::Pico(port) = sink {
@@ -302,7 +309,7 @@ fn decide(dir: &Path, identity: &Identity, b: &[u8], sink: Output<'_>) -> Result
         });
     }
     #[cfg(test)]
-    interruption::observe_simulation(dir)?;
+    observe_simulation(dir)?;
     Ok((0, format!("SIMULATED {action}")))
 }
 
@@ -316,8 +323,16 @@ fn apply(dir: &Path, input: &Path, output: &Path, sink: Output<'_>) -> Result<u8
         .create_new(true)
         .mode(0o600)
         .open(output)?;
-    let (code, decision) =
-        decide(dir, &identity, &raw, sink).unwrap_or((4, "HELD CHECK STORAGE OR PINS".into()));
+    let (code, decision) = decide(
+        dir,
+        &identity,
+        &raw,
+        sink,
+        now,
+        #[cfg(test)]
+        interruption::observe_simulation,
+    )
+    .unwrap_or((4, "HELD CHECK STORAGE OR PINS".into()));
     let signed = sign(
         &key,
         Report {
@@ -428,6 +443,8 @@ pub fn run(args: &[String]) -> Result<u8> {
     }
     Ok(0)
 }
+#[cfg(test)]
+mod expiry;
 #[cfg(test)]
 mod interruption;
 
