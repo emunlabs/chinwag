@@ -8,6 +8,10 @@ use std::{
     process::{Command, Stdio},
 };
 
+// Standalone fixtures must not join the surrounding repository when Cargo
+// uses target/tmp inside the checkout. Only the virtual case has a parent.
+const CLI_MANIFEST: &str = "[package]\nname='chinwag-cli'\nversion='0.0.0'\nedition='2024'\n[[bin]]\nname='chinwag'\npath='src/main.rs'\n";
+
 struct Fixture {
     root: PathBuf,
     recipe: PathBuf,
@@ -34,7 +38,7 @@ impl Fixture {
         }
         fs::write(
             root.join("Cargo.toml"),
-            "[package]\nname='chinwag-cli'\nversion='0.0.0'\nedition='2024'\n[[bin]]\nname='chinwag'\npath='src/main.rs'\n",
+            format!("[workspace]\n{CLI_MANIFEST}"),
         )
         .unwrap();
         fs::write(
@@ -105,6 +109,10 @@ fn actual_failed_cargo_build_does_not_attempt_exec() {
         err.contains("stage1 release build failed; no exec attempted"),
         "{err}"
     );
+    assert!(
+        err.contains("src/main.rs"),
+        "expected a compiler diagnostic: {err}"
+    );
     assert!(!f.root.join("target/release/chinwag").exists());
 }
 
@@ -127,10 +135,9 @@ fn virtual_workspace_build_selects_only_cli_package() {
         "package-selection-",
         "fn main() { println!(\"SELECTED_CLI\"); }\n",
     );
-    let cli_manifest = fs::read_to_string(f.root.join("Cargo.toml")).unwrap();
     fs::create_dir(f.root.join("cli")).unwrap();
     fs::rename(f.root.join("src"), f.root.join("cli/src")).unwrap();
-    fs::write(f.root.join("cli/Cargo.toml"), cli_manifest).unwrap();
+    fs::write(f.root.join("cli/Cargo.toml"), CLI_MANIFEST).unwrap();
     fs::create_dir_all(f.root.join("decoy/src")).unwrap();
     fs::write(
         f.root.join("Cargo.toml"),
