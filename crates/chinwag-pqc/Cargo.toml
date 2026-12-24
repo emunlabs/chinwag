@@ -12,6 +12,11 @@ description = "Chinwag Post-Quantum Cryptography core: ML-DSA-65 (FIPS 204), gua
 default = ["std"]
 std = []
 
+[[bin]]
+name = "chinwag-pqc-ceremony"
+path = "src/bin/chinwag-pqc-ceremony.rs"
+required-features = ["std"]
+
 [dependencies]
 base64 = { version = "=0.22.1", default-features = false, features = ["alloc"] }
 blake3 = { version = "=1.8.7", default-features = false }

@@ -298,6 +298,23 @@ pub fn verify_bus_message_policy(
     policy: BusV4Policy,
     now_unix: u64,
 ) -> Result<(), BusV4Error> {
+    verify_bus_message_policy_with_legacy(msg, roster, policy, now_unix, |m| {
+        verify_original(m).is_ok()
+    })
+}
+
+/// Transition-aware bus verifier accepting a caller-supplied legacy Ed25519 verifier (production
+/// passes `verify_original`; end-to-end dual-signed H-2 QUIC tests inject a test legacy roster).
+pub fn verify_bus_message_policy_with_legacy<F>(
+    msg: &BusMessage,
+    roster: &VerifiedOfflineRoster,
+    policy: BusV4Policy,
+    now_unix: u64,
+    legacy_verify: F,
+) -> Result<(), BusV4Error>
+where
+    F: Fn(&BusMessage) -> bool,
+{
     let has_v4 = msg.sig_version.is_some()
         || msg.sender_key_id_mldsa65.is_some()
         || msg.signature_mldsa65_b64url.is_some();
@@ -317,12 +334,14 @@ pub fn verify_bus_message_policy(
                 // alongside v4, it MUST also verify cryptographically (preventing unauthenticated
                 // Ed25519 witness stuffing); if both Ed25519 fields are absent, v4 alone governs.
                 let has_ed = msg.pubkey_ed25519.is_some() || msg.signature_ed25519.is_some();
-                if has_ed {
-                    verify_original(msg).map_err(|_| BusV4Error::WitnessMismatch)?;
+                if has_ed && !legacy_verify(msg) {
+                    return Err(BusV4Error::WitnessMismatch);
                 }
                 Ok(())
+            } else if legacy_verify(msg) {
+                Ok(())
             } else {
-                verify_original(msg).map_err(|_| BusV4Error::InvalidSignature)
+                Err(BusV4Error::InvalidSignature)
             }
         }
     }

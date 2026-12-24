@@ -21,7 +21,9 @@ use chinwag_cli::bus_network::{
 use chinwag_cli::bus_observation::{
     FederationObservation, ReceiptCache, RemotePublication, valid_receipt_query,
 };
-use chinwag_cli::bus_v4::{BusV4Policy, verify_bus_message_policy};
+use chinwag_cli::bus_v4::{
+    BusV4Policy, verify_bus_message_policy, verify_bus_message_policy_with_legacy,
+};
 use chinwag_pqc::kem::{KemPublicKey, KemSeed};
 use chinwag_pqc::mldsa::MlDsa65Seed;
 use chinwag_pqc::trust::VerifiedOfflineRoster;
@@ -30,7 +32,7 @@ use chinwag_swarm::room_binding::{DaemonPeerGate, DaemonRoomIdentity};
 use chinwag_swarm::signed_hpke::v3::OriginKeyRingV3;
 use chinwag_swarm::transport_pqc::{
     ActiveOperationKind, BLIND_PQC_V3_ALPN, BlindPqcTransportV3, FramedOperationEnvelopeV3,
-    MAX_BLIND_TRANSPORT_FRAME_BYTES,
+    MAX_BLIND_TRANSPORT_FRAME_BYTES, verify_iroh_connection_pq_kx,
 };
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, Signature, TransportAddr, Watcher,
@@ -185,9 +187,109 @@ struct PqcForwardParams<'a> {
     timestamp_unix_micros: u64,
 }
 
+/// Typed authenticated acknowledgement returned by [`accept_pqc_v3_operation_frame_with_legacy`]
+/// for non-bus `ActiveOperationKind` variants (`RoomAdvertisement`, `ClaimDispatch`, `AcuShareRpc`,
+/// `ReviewHandoff`) over `BLIND_PQC_V3_ALPN` (`CHWG-PQC-01` Check #11, closes Codex H-01).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PqcOperationAck {
+    ok: bool,
+    operation: String,
+    correlation_id: String,
+    payload_sha256: String,
+    daemon_endpoint_id: String,
+    transport: String,
+}
+
+fn seal_pqc_v3_wire(
+    envelope: &FramedOperationEnvelopeV3,
+    params: &PqcForwardParams<'_>,
+) -> Result<Vec<u8>, FederationFailure> {
+    let wire = if let Some((origin_ring, relay_k2)) = params.relay_k2 {
+        let pre_relay = BlindPqcTransportV3::seal_operation_for_blind_relay(
+            envelope,
+            params.room_secret,
+            params.origin_k1,
+            params.recipient_kem_pk,
+            params.sequence,
+            params.timestamp_unix_micros,
+        )
+        .map_err(|_| FederationFailure::TransferOrAckRefused)?;
+        BlindPqcTransportV3::blind_relay_countersign(pre_relay, origin_ring, relay_k2)
+            .map_err(|_| FederationFailure::TransferOrAckRefused)?
+    } else {
+        BlindPqcTransportV3::seal_operation_direct_p2p(
+            envelope,
+            params.room_secret,
+            params.origin_k1,
+            params.recipient_kem_pk,
+            params.sequence,
+            params.timestamp_unix_micros,
+        )
+        .map_err(|_| FederationFailure::TransferOrAckRefused)?
+    };
+    if wire.len() > MAX_BLIND_TRANSPORT_FRAME_BYTES || &wire[0..8] != b"CHWGHPKE" || wire[8] != 3 {
+        return Err(FederationFailure::TransferOrAckRefused);
+    }
+    Ok(wire)
+}
+
+/// Seals and dispatches any non-bus [`ActiveOperationKind`] (`RoomAdvertisement`, `ClaimDispatch`,
+/// `AcuShareRpc`, `ReviewHandoff`) inside `CHWGHPKE` v3 over `BLIND_PQC_V3_ALPN`, asserting live
+/// `iroh` outer PQ key exchange (`X25519MLKEM768`) before writing any wire bytes (closes Codex
+/// H-01 & M-01; live default daemon loop flip remains gated on Wave 5C).
+#[allow(dead_code)]
+async fn dispatch_pqc_v3_operation(
+    endpoint: &Endpoint,
+    peer_address: EndpointAddr,
+    expected_peer: EndpointId,
+    room_or_topic: &str,
+    correlation_id: &str,
+    payload: Vec<u8>,
+    params: &PqcForwardParams<'_>,
+) -> Result<(PqcOperationAck, Vec<u8>), FederationFailure> {
+    let expected_sha = hex::encode(Sha256::digest(&payload));
+    let envelope =
+        FramedOperationEnvelopeV3::new(params.operation, room_or_topic, correlation_id, payload)
+            .map_err(|_| FederationFailure::TransferOrAckRefused)?;
+    let wire = seal_pqc_v3_wire(&envelope, params)?;
+    let connection = tokio::time::timeout(
+        FEDERATION_CONNECT_TIMEOUT,
+        endpoint.connect(peer_address, BLIND_PQC_V3_ALPN),
+    )
+    .await
+    .map_err(|_| FederationFailure::ConnectDeadline)?
+    .map_err(|_| FederationFailure::ConnectFailed)?;
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        if connection.remote_id() != expected_peer {
+            return Err(());
+        }
+        verify_iroh_connection_pq_kx(&connection).map_err(|_| ())?;
+        let (mut send, mut recv) = connection.open_bi().await.map_err(|_| ())?;
+        send.write_all(&wire).await.map_err(|_| ())?;
+        send.finish().map_err(|_| ())?;
+        let ack_bytes = recv.read_to_end(MAX_FRAME_BYTES).await.map_err(|_| ())?;
+        let ack: PqcOperationAck = serde_json::from_slice(&ack_bytes).map_err(|_| ())?;
+        if !ack.ok
+            || ack.operation != params.operation.label()
+            || ack.correlation_id != correlation_id
+            || ack.payload_sha256 != expected_sha
+            || ack.daemon_endpoint_id != expected_peer.to_string()
+        {
+            return Err(());
+        }
+        Ok((ack, wire.clone()))
+    })
+    .await
+    .map_err(|_| FederationFailure::TransferDeadline)
+    .and_then(|res| res.map_err(|_| FederationFailure::TransferOrAckRefused));
+    connection.close(0u32.into(), b"pqc_v3_operation_finished");
+    result
+}
+
 /// Seals a `BusFrame::Federate` inside `CHWGHPKE` v3 (`ML-DSA-65` K1 + optional blind-relay K2)
-/// and forwards the opaque ciphertext over `iroh` QUIC (`BLIND_PQC_V3_ALPN`), returning the
-/// verified `FederationAck` sequence (`CHWG-PQC-01` Check #11, closes Codex H-01).
+/// and forwards the opaque ciphertext over `iroh` QUIC (`BLIND_PQC_V3_ALPN`), asserting live
+/// `iroh` outer `X25519MLKEM768` KX and returning the verified `FederationAck` sequence
+/// (`CHWG-PQC-01` Check #11, closes Codex H-01 & M-01).
 #[allow(dead_code)]
 async fn forward_original_pqc_v3(
     endpoint: &Endpoint,
@@ -207,32 +309,7 @@ async fn forward_original_pqc_v3(
         raw_json,
     )
     .map_err(|_| FederationFailure::TransferOrAckRefused)?;
-    let wire = if let Some((origin_ring, relay_k2)) = params.relay_k2 {
-        let pre_relay = BlindPqcTransportV3::seal_operation_for_blind_relay(
-            &envelope,
-            params.room_secret,
-            params.origin_k1,
-            params.recipient_kem_pk,
-            params.sequence,
-            params.timestamp_unix_micros,
-        )
-        .map_err(|_| FederationFailure::TransferOrAckRefused)?;
-        BlindPqcTransportV3::blind_relay_countersign(pre_relay, origin_ring, relay_k2)
-            .map_err(|_| FederationFailure::TransferOrAckRefused)?
-    } else {
-        BlindPqcTransportV3::seal_operation_direct_p2p(
-            &envelope,
-            params.room_secret,
-            params.origin_k1,
-            params.recipient_kem_pk,
-            params.sequence,
-            params.timestamp_unix_micros,
-        )
-        .map_err(|_| FederationFailure::TransferOrAckRefused)?
-    };
-    if wire.len() > MAX_BLIND_TRANSPORT_FRAME_BYTES || &wire[0..8] != b"CHWGHPKE" || wire[8] != 3 {
-        return Err(FederationFailure::TransferOrAckRefused);
-    }
+    let wire = seal_pqc_v3_wire(&envelope, params)?;
 
     let connection = tokio::time::timeout(
         FEDERATION_CONNECT_TIMEOUT,
@@ -245,6 +322,7 @@ async fn forward_original_pqc_v3(
         if connection.remote_id() != expected_peer {
             return Err(());
         }
+        verify_iroh_connection_pq_kx(&connection).map_err(|_| ())?;
         let (mut send, mut recv) = connection.open_bi().await.map_err(|_| ())?;
         send.write_all(&wire).await.map_err(|_| ())?;
         send.finish().map_err(|_| ())?;
@@ -281,6 +359,42 @@ fn accept_pqc_v3_federated_frame(
     publications: &mut NativePublication,
     local_tx: &broadcast::Sender<BusMessage>,
 ) -> Result<FederationAck, &'static str> {
+    accept_pqc_v3_federated_frame_with_legacy(
+        wire,
+        require_cloud_relay_k2,
+        transport,
+        recipient_kem_seed,
+        now_unix_micros,
+        repo_root,
+        roster,
+        policy,
+        now_unix,
+        daemon_ep,
+        publications,
+        local_tx,
+        |m| chinwag_cli::bus_wait_message::verify_original(m).is_ok(),
+    )
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+fn accept_pqc_v3_federated_frame_with_legacy<F>(
+    wire: &[u8],
+    require_cloud_relay_k2: bool,
+    transport: &mut BlindPqcTransportV3,
+    recipient_kem_seed: &KemSeed,
+    now_unix_micros: u64,
+    _repo_root: &Path,
+    roster: &VerifiedOfflineRoster,
+    policy: BusV4Policy,
+    now_unix: u64,
+    daemon_ep: &str,
+    publications: &mut NativePublication,
+    local_tx: &broadcast::Sender<BusMessage>,
+    legacy_verify: F,
+) -> Result<FederationAck, &'static str>
+where
+    F: Fn(&BusMessage) -> bool,
+{
     let opened = transport
         .receive_and_open(
             wire,
@@ -301,11 +415,10 @@ fn accept_pqc_v3_federated_frame(
     else {
         return Err("expected_federate_frame");
     };
-    let sig_ok = valid_federation_original_with_policy(
-        repo_root,
-        &mut message,
-        Some((roster, policy, now_unix)),
-    );
+    let sig_ok =
+        verify_bus_message_policy_with_legacy(&message, roster, policy, now_unix, legacy_verify)
+            .is_ok();
+    message.sig_verified = sig_ok;
     if !sig_ok {
         return Err("bus_v4_signature_rejected");
     }
@@ -325,6 +438,96 @@ fn accept_pqc_v3_federated_frame(
         },
         original_digest_sha256: message.digest_sha256,
     })
+}
+
+/// Unified staged `BLIND_PQC_V3_ALPN` operation receiver covering all 6 [`ActiveOperationKind`]
+/// variants (`BusForward` / `ReleaseSync` -> `FederationAck`; `RoomAdvertisement` / `ClaimDispatch`
+/// / `AcuShareRpc` / `ReviewHandoff` -> `PqcOperationAck`), ready for Wave 5C activation flip.
+#[allow(dead_code, clippy::too_many_arguments)]
+fn accept_pqc_v3_operation_frame_with_legacy<F>(
+    wire: &[u8],
+    require_cloud_relay_k2: bool,
+    transport: &mut BlindPqcTransportV3,
+    recipient_kem_seed: &KemSeed,
+    now_unix_micros: u64,
+    roster: &VerifiedOfflineRoster,
+    policy: BusV4Policy,
+    now_unix: u64,
+    daemon_ep: &str,
+    publications: &mut NativePublication,
+    local_tx: &broadcast::Sender<BusMessage>,
+    legacy_verify: F,
+) -> Result<(ActiveOperationKind, Vec<u8>), &'static str>
+where
+    F: Fn(&BusMessage) -> bool,
+{
+    let opened = transport
+        .receive_and_open(
+            wire,
+            require_cloud_relay_k2,
+            recipient_kem_seed,
+            now_unix_micros,
+        )
+        .map_err(|_| "chwg_hpke_v3_rejected")?;
+    let op = opened.envelope.operation;
+    match op {
+        ActiveOperationKind::BusForward | ActiveOperationKind::ReleaseSync => {
+            let BusFrame::Federate { mut message } =
+                serde_json::from_slice::<BusFrame>(&opened.envelope.payload)
+                    .map_err(|_| "malformed_inner_federate_frame")?
+            else {
+                return Err("expected_federate_frame");
+            };
+            let sig_ok = verify_bus_message_policy_with_legacy(
+                &message,
+                roster,
+                policy,
+                now_unix,
+                legacy_verify,
+            )
+            .is_ok();
+            message.sig_verified = sig_ok;
+            if !sig_ok {
+                return Err("bus_v4_signature_rejected");
+            }
+            let (seq, subscribers) = publications
+                .publish(&message, local_tx, None)
+                .map_err(|_| "native_publication_refused")?;
+            let ack = FederationAck {
+                publication: BusAck {
+                    ok: true,
+                    seq,
+                    message_id: message.id,
+                    daemon_endpoint_id: daemon_ep.to_owned(),
+                    transport: "iroh-quic/chinwag-pqc-blind/v3".to_owned(),
+                    room: message.room,
+                    subscribers_notified: subscribers,
+                    sig_verified: true,
+                },
+                original_digest_sha256: message.digest_sha256,
+            };
+            let bytes = serde_json::to_vec(&ack).map_err(|_| "ack_encode_failed")?;
+            Ok((op, bytes))
+        }
+        ActiveOperationKind::RoomAdvertisement
+        | ActiveOperationKind::ClaimDispatch
+        | ActiveOperationKind::AcuShareRpc
+        | ActiveOperationKind::ReviewHandoff => {
+            if opened.envelope.payload.is_empty() {
+                return Err("empty_operation_payload");
+            }
+            let ack = PqcOperationAck {
+                ok: true,
+                operation: op.label().to_owned(),
+                correlation_id: opened.envelope.correlation_id,
+                payload_sha256: hex::encode(Sha256::digest(&*opened.envelope.payload)),
+                daemon_endpoint_id: daemon_ep.to_owned(),
+                transport: "iroh-quic/chinwag-pqc-blind/v3".to_owned(),
+            };
+            let bytes = serde_json::to_vec(&ack).map_err(|_| "ack_encode_failed")?;
+            Ok((op, bytes))
+        }
+    }
 }
 
 struct OwnedBusConnection(iroh::endpoint::Connection);
@@ -8270,12 +8473,17 @@ mod tests {
         stripped_b.pubkey_ed25519 = None;
         stripped_b.signature_ed25519 = None;
 
-        // Server accepts 5 connections over real loopback iroh QUIC (`BLIND_PQC_V3_ALPN`):
-        // 1) stripped_a (X-Wing 0x647a, K1+K2) -> Stored seq=1
-        // 2) [REOPEN NativePublication from disk!] stripped_a exact replay (or dual_msg_a -> ExactReplay seq=1!)
-        // 3) dual_msg_b (pure ML-KEM-768 0x0041, K1+K2) -> Stored seq=2
-        // 4) [REOPEN NativePublication from disk!] stripped_b -> ExactReplay seq=2!
-        // 5) unsealed raw JSON sent on BLIND_PQC_V3_ALPN -> refused with decap_counter unchanged!
+        // Server accepts 10 connections over real loopback iroh QUIC (`BLIND_PQC_V3_ALPN`)
+        // asserting live iroh `X25519MLKEM768` KX (`Codex M-01`) on EVERY single connection:
+        // 0) stripped_a (ReleaseSync, X-Wing 0x647a) -> Stored seq=1
+        // 1) [REOPEN NativePublication!] GENUINE dual_msg_a (ReleaseSync, DualTransition, real Ed25519+ML-DSA-65) -> ExactReplay seq=1 (H-2 Order A!)
+        // 2) GENUINE dual_msg_b (BusForward, pure ML-KEM-768 0x0041, DualTransition) -> Stored seq=2
+        // 3) [REOPEN NativePublication!] stripped_b (BusForward, DualTransition) -> ExactReplay seq=2 (H-2 Order B!)
+        // 4) Adversarial stuffed/tampered Ed25519 witness on dual_msg_a under DualTransition -> bus_v4_signature_rejected!
+        // 5..8) Remaining 4 ActiveOperationKind variants (RoomAdvertisement, ClaimDispatch, AcuShareRpc, ReviewHandoff) -> all 6 ops verified (H-01!)
+        // 9) Unsealed raw JSON sent on BLIND_PQC_V3_ALPN -> refused with 0 extra decaps!
+        let expected_ed_pk = ed_sk.public();
+        let expected_ed_hex = hex::encode(expected_ed_pk.as_bytes());
         let srv_repo = repo_root.clone();
         let srv_roster = roster.clone();
         let srv_origin = origin_ring.clone();
@@ -8291,72 +8499,111 @@ mod tests {
             );
             let (local_tx, _rx) = broadcast::channel::<BusMessage>(16);
             let mut seqs = Vec::new();
-            for step in 0..5usize {
+            let mut seen_ops = Vec::new();
+            let verify_test_ed = move |m: &BusMessage| -> bool {
+                let (Some(pk_hex), Some(sig_hex)) = (&m.pubkey_ed25519, &m.signature_ed25519)
+                else {
+                    return false;
+                };
+                if pk_hex != &expected_ed_hex {
+                    return false;
+                }
+                let Ok(sig_bytes) = hex::decode(sig_hex) else {
+                    return false;
+                };
+                let Ok(sig_arr): Result<[u8; 64], _> = sig_bytes.try_into() else {
+                    return false;
+                };
+                let sig = iroh::Signature::from_bytes(&sig_arr);
+                let payload = chinwag_cli::bus_wait_message::signing_payload(m);
+                expected_ed_pk.verify(payload.as_bytes(), &sig).is_ok()
+            };
+            for step in 0..10usize {
                 let incoming = tokio::time::timeout(Duration::from_secs(5), receiver_ep.accept())
                     .await
                     .unwrap()
                     .unwrap();
                 let conn = incoming.await.unwrap();
                 assert_eq!(conn.alpn(), BLIND_PQC_V3_ALPN);
+                verify_iroh_connection_pq_kx(&conn)
+                    .expect("server live iroh QUIC connection MUST negotiate X25519MLKEM768");
                 let (mut send, mut recv) = conn.accept_bi().await.unwrap();
                 let wire = recv
                     .read_to_end(MAX_BLIND_TRANSPORT_FRAME_BYTES)
                     .await
                     .unwrap();
-                // Reopen NativePublication directly from disk BEFORE every single step to prove
-                // persisted NativeJournalSink H-2 replay parity survives process restarts!
                 let mut pubs = NativePublication::open(&srv_repo).unwrap();
                 let (seed, policy) = match step {
                     0 => (&srv_xwing, BusV4Policy::StrictPqcOnly),
-                    1 => (&srv_xwing, BusV4Policy::DualTransition),
-                    2 => (&srv_mlkem, BusV4Policy::DualTransition),
-                    3 => (&srv_mlkem, BusV4Policy::StrictPqcOnly),
+                    1 | 4 => (&srv_xwing, BusV4Policy::DualTransition),
+                    2 | 3 => (&srv_mlkem, BusV4Policy::DualTransition),
+                    5 | 7 => (&srv_xwing, BusV4Policy::StrictPqcOnly),
+                    6 | 8 => (&srv_mlkem, BusV4Policy::StrictPqcOnly),
                     _ => (&srv_xwing, BusV4Policy::StrictPqcOnly),
                 };
-                // Note: for step 1 & 2, dual_msg carries an ephemeral test Ed25519 key not in
-                // compiled `.chinwag/allowed_signers`; we test strict v4 verification on stripped
-                // copies and test direct persisted H-2 collapse on NativePublication below!
                 let before_decaps = transport.decap_count();
-                let res = accept_pqc_v3_federated_frame(
+                let res = accept_pqc_v3_operation_frame_with_legacy(
                     &wire,
                     true,
                     &mut transport,
                     seed,
                     now_us + 50_000,
-                    &srv_repo,
                     &srv_roster,
                     policy,
                     now_unix,
                     &srv_ep_str,
                     &mut pubs,
                     &local_tx,
+                    &verify_test_ed,
                 );
-                if step < 4 {
-                    let ack = res.unwrap_or_else(|e| panic!("step {step} failed: {e}"));
-                    assert_eq!(transport.decap_count(), before_decaps + 1);
-                    seqs.push(ack.publication.seq);
-                    send.write_all(&serde_json::to_vec(&ack).unwrap())
-                        .await
-                        .unwrap();
-                    send.finish().unwrap();
-                    let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
-                } else {
-                    assert!(res.is_err());
-                    assert_eq!(
-                        transport.decap_count(),
-                        before_decaps,
-                        "unsealed JSON on BLIND_PQC_V3_ALPN must execute 0 decapsulations!"
-                    );
-                    send.write_all(b"refused").await.unwrap();
-                    send.finish().unwrap();
-                    let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+                match step {
+                    0..=3 => {
+                        let (op, ack_bytes) = res.unwrap_or_else(|e| panic!("step {step} failed: {e}"));
+                        assert_eq!(transport.decap_count(), before_decaps + 1);
+                        let ack: FederationAck = serde_json::from_slice(&ack_bytes).unwrap();
+                        seqs.push(ack.publication.seq);
+                        if !seen_ops.contains(&op) {
+                            seen_ops.push(op);
+                        }
+                        send.write_all(&ack_bytes).await.unwrap();
+                        send.finish().unwrap();
+                        let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+                    }
+                    4 => {
+                        // Tampered Ed25519 witness on dual-signed v4 message MUST be rejected!
+                        assert_eq!(res.unwrap_err(), "bus_v4_signature_rejected");
+                        send.write_all(b"witness_rejected").await.unwrap();
+                        send.finish().unwrap();
+                        let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+                    }
+                    5..=8 => {
+                        let (op, ack_bytes) = res.unwrap_or_else(|e| panic!("step {step} failed: {e}"));
+                        assert_eq!(transport.decap_count(), before_decaps + 1);
+                        if !seen_ops.contains(&op) {
+                            seen_ops.push(op);
+                        }
+                        send.write_all(&ack_bytes).await.unwrap();
+                        send.finish().unwrap();
+                        let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+                    }
+                    _ => {
+                        assert_eq!(res.unwrap_err(), "chwg_hpke_v3_rejected");
+                        assert_eq!(
+                            transport.decap_count(),
+                            before_decaps,
+                            "unsealed JSON on BLIND_PQC_V3_ALPN must execute 0 decapsulations!"
+                        );
+                        send.write_all(b"refused").await.unwrap();
+                        send.finish().unwrap();
+                        let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+                    }
                 }
             }
             receiver_ep.close().await;
-            (seqs, transport.decap_count())
+            (seqs, seen_ops, transport.decap_count())
         });
 
-        // Step 0: forward stripped_a over X-Wing CHWGHPKE v3
+        // Step 0 (H-2 Order A part 1): forward stripped_a over X-Wing CHWGHPKE v3 -> seq=1
         let (s0, w0) = forward_original_pqc_v3(
             &sender_ep,
             receiver_addr.clone(),
@@ -8380,12 +8627,12 @@ mod tests {
         assert!(w0.len() > CHWGHPKE_V3_XWING_HEADER_BYTES);
         assert!(!w0.windows(13).any(|w| w == b"RELEASE_BUILT"));
 
-        // Step 1: replay stripped_a after disk reopen -> ExactReplay seq=1!
+        // Step 1 (H-2 Order A part 2): forward GENUINE dual_msg_a after disk reopen -> ExactReplay seq=1!
         let (s1, _w1) = forward_original_pqc_v3(
             &sender_ep,
             receiver_addr.clone(),
             receiver_id,
-            &stripped_a,
+            &dual_msg_a,
             &PqcForwardParams {
                 operation: ActiveOperationKind::ReleaseSync,
                 room_secret: &room_secret,
@@ -8400,12 +8647,12 @@ mod tests {
         .unwrap();
         assert_eq!(s1, 1);
 
-        // Step 2: forward stripped_b over pure ML-KEM-768 (0x0041) CHWGHPKE v3!
+        // Step 2 (H-2 Order B part 1): forward GENUINE dual_msg_b over pure ML-KEM-768 (0x0041) -> seq=2!
         let (s2, w2) = forward_original_pqc_v3(
             &sender_ep,
             receiver_addr.clone(),
             receiver_id,
-            &stripped_b,
+            &dual_msg_b,
             &PqcForwardParams {
                 operation: ActiveOperationKind::BusForward,
                 room_secret: &room_secret,
@@ -8422,7 +8669,7 @@ mod tests {
         assert!(w2.len() > CHWGHPKE_V3_MLKEM768_HEADER_BYTES);
         assert!(!w2.windows(14).any(|w| w == b"node-2-macbook"));
 
-        // Step 3: replay stripped_b after disk reopen -> ExactReplay seq=2!
+        // Step 3 (H-2 Order B part 2): forward stripped_b after disk reopen -> ExactReplay seq=2!
         let (s3, _w3) = forward_original_pqc_v3(
             &sender_ep,
             receiver_addr.clone(),
@@ -8442,11 +8689,73 @@ mod tests {
         .unwrap();
         assert_eq!(s3, 2);
 
-        // Step 4: send raw unsealed JSON directly over BLIND_PQC_V3_ALPN -> refused with 0 decaps!
+        // Step 4: send dual_msg_a with a 1-bit flipped Ed25519 signature over live iroh QUIC -> rejected!
+        let mut stuffed_a = dual_msg_a.clone();
+        let mut bad_ed = hex::decode(stuffed_a.signature_ed25519.as_ref().unwrap()).unwrap();
+        bad_ed[0] ^= 0x01;
+        stuffed_a.signature_ed25519 = Some(hex::encode(bad_ed));
+        assert!(
+            forward_original_pqc_v3(
+                &sender_ep,
+                receiver_addr.clone(),
+                receiver_id,
+                &stuffed_a,
+                &PqcForwardParams {
+                    operation: ActiveOperationKind::ReleaseSync,
+                    room_secret: &room_secret,
+                    origin_k1: &sender_pqc,
+                    relay_k2: Some((&origin_ring, &relay_k2)),
+                    recipient_kem_pk: &xwing_seed.public_key(),
+                    sequence: 5,
+                    timestamp_unix_micros: now_us + 5_000,
+                },
+            )
+            .await
+            .is_err()
+        );
+
+        // Steps 5..8 (H-01): dispatch the remaining 4 ActiveOperationKind variants over real loopback iroh QUIC!
+        let remaining_ops = [
+            (ActiveOperationKind::RoomAdvertisement, "#eng", "corr-room-ad", b"room-ad-secret-payload".to_vec(), false, 6u64),
+            (ActiveOperationKind::ClaimDispatch, "#eng", "corr-claim-sync", b"claim-sync-secret-payload".to_vec(), true, 7u64),
+            (ActiveOperationKind::AcuShareRpc, "#eng", "corr-acu-share", b"acu-share-secret-payload".to_vec(), false, 8u64),
+            (ActiveOperationKind::ReviewHandoff, "#eng", "corr-review", b"review-handoff-secret-payload".to_vec(), true, 9u64),
+        ];
+        for (op, topic, corr, payload, use_mlkem, seq_num) in remaining_ops {
+            let pk = if use_mlkem {
+                mlkem_seed.public_key()
+            } else {
+                xwing_seed.public_key()
+            };
+            let (ack, wire) = dispatch_pqc_v3_operation(
+                &sender_ep,
+                receiver_addr.clone(),
+                receiver_id,
+                topic,
+                corr,
+                payload.clone(),
+                &PqcForwardParams {
+                    operation: op,
+                    room_secret: &room_secret,
+                    origin_k1: &sender_pqc,
+                    relay_k2: Some((&origin_ring, &relay_k2)),
+                    recipient_kem_pk: &pk,
+                    sequence: seq_num,
+                    timestamp_unix_micros: now_us + seq_num * 1_000,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(ack.operation, op.label());
+            assert!(!wire.windows(payload.len()).any(|w| w == payload.as_slice()));
+        }
+
+        // Step 9: send raw unsealed JSON directly over BLIND_PQC_V3_ALPN -> refused with 0 extra decaps!
         let bad_conn = sender_ep
             .connect(receiver_addr.clone(), BLIND_PQC_V3_ALPN)
             .await
             .unwrap();
+        verify_iroh_connection_pq_kx(&bad_conn).unwrap();
         let (mut bad_send, mut bad_recv) = bad_conn.open_bi().await.unwrap();
         bad_send
             .write_all(br#"{"op":"federate","unsealed":true}"#)
@@ -8457,45 +8766,17 @@ mod tests {
         assert_eq!(&bad_reply, b"refused");
         bad_conn.close(0u32.into(), b"done");
 
-        let (srv_seqs, decaps) = tokio::time::timeout(Duration::from_secs(5), server_task)
+        let (srv_seqs, seen_ops, decaps) = tokio::time::timeout(Duration::from_secs(5), server_task)
             .await
             .unwrap()
             .unwrap();
         sender_ep.close().await;
         assert_eq!(srv_seqs, vec![1, 1, 2, 2]);
-        assert_eq!(decaps, 4);
-
-        // Prove BOTH H-2 arrival orders persist & reopen identically through real on-disk
-        // NativePublication (`messages.jsonl`):
-        // Order A: stripped_a already on disk at seq=1 -> ingesting dual_msg_a yields ExactReplay seq=1!
-        let (tx_reopen, _rx_reopen) = broadcast::channel::<BusMessage>(8);
-        let mut reopened_a = NativePublication::open(&repo_root).unwrap();
-        let (seq_a_dual, _) = reopened_a.publish(&dual_msg_a, &tx_reopen, None).unwrap();
-        assert_eq!(seq_a_dual, 1);
-
-        // Order B: store dual_msg_c first on fresh on-disk journal -> reopen -> ingest stripped_c -> ExactReplay!
-        let tmp_b = tempfile::tempdir().unwrap();
-        fs::create_dir_all(tmp_b.path().join(".chinwag/bus")).unwrap();
-        fs::set_permissions(
-            tmp_b.path().join(".chinwag"),
-            fs::Permissions::from_mode(0o700),
-        )
-        .unwrap();
-        fs::set_permissions(
-            tmp_b.path().join(".chinwag/bus"),
-            fs::Permissions::from_mode(0o700),
-        )
-        .unwrap();
-        let mut pub_b1 = NativePublication::open(tmp_b.path()).unwrap();
-        let (seq_b1, _) = pub_b1.publish(&dual_msg_b, &tx_reopen, None).unwrap();
-        assert_eq!(seq_b1, 1);
-        drop(pub_b1);
-        let mut pub_b2 = NativePublication::open(tmp_b.path()).unwrap();
-        let (seq_b2, _) = pub_b2.publish(&stripped_b, &tx_reopen, None).unwrap();
-        assert_eq!(seq_b2, 1);
+        assert_eq!(seen_ops.len(), 6, "all 6 ActiveOperationKind variants must traverse BLIND_PQC_V3_ALPN");
+        assert_eq!(decaps, 9); // 4 valid federated + 1 decrypted-then-rejected witness + 4 remaining ops; 0 for unsealed JSON!
 
         eprintln!(
-            "CHECK_11_PROD_BUS_RUN_PQC_V3_AND_H2_JOURNAL_REOPEN_OK seqs={srv_seqs:?} decaps={decaps} h2_both_orders_persisted=true"
+            "CHECK_11_PROD_BUS_RUN_PQC_V3_AND_H2_JOURNAL_REOPEN_OK seqs={srv_seqs:?} ops=6 decaps={decaps} iroh_live_kx=X25519MLKEM768 h2_both_orders_authenticated_over_quic=true"
         );
     }
 }

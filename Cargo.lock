@@ -1180,6 +1180,7 @@ dependencies = [
  "iroh-gossip",
  "iroh-mainline-address-lookup",
  "n0-mainline",
+ "noq-proto",
  "rand 0.9.5",
  "reqwest 0.13.5",
  "rustix",
