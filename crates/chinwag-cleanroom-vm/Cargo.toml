@@ -10,6 +10,7 @@ description = "Ephemeral Apple Silicon Tart cleanroom VM driver, read-only Virti
 [dependencies]
 base64 = "=0.22.1"
 blake3 = "=1.8.7"
+chinwag-pqc = { path = "../chinwag-pqc" }
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["alloc", "fast", "zeroize"] }
 getrandom = "=0.3.4"
 hex = "=0.4.3"

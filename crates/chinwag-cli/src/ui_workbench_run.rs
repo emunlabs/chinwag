@@ -11968,7 +11968,10 @@ mod tests {
             "session=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature",
             "Remember: Authorization: Bearer abcdefghijklmnopqrstuvwxyzABCDEF",
             concat!("-----BEGIN ", "PGP PRIVATE KEY BLOCK-----"),
-            concat!("AGE-SECRET-", "KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ"),
+            concat!(
+                "AGE-SECRET-",
+                "KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ"
+            ),
             "ASIAIOSFODNN7EXAMPLE",
         ] {
             assert!(

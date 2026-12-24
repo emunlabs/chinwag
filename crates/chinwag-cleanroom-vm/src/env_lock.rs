@@ -25,7 +25,9 @@ use zeroize::Zeroizing;
 
 pub const FLAKE_LOCK_SCHEMA_VERSION: u8 = 7;
 pub const ENV_LOCK_RECEIPT_SCHEMA: &str = "chinwag.env.lock.receipt.v1";
+pub const ENV_LOCK_RECEIPT_SCHEMA_V2: &str = "chinwag.env.lock.receipt.v2";
 const RECEIPT_SIGNING_DOMAIN: &[u8] = b"chinwag-env-lock-receipt/v1\0";
+const RECEIPT_SIGNING_DOMAIN_V2: &[u8] = b"chinwag-env-lock-receipt/v2/mldsa65\0";
 const SSH_ED25519_WIRE_PREFIX: &[u8; 19] = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20";
 pub const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_NAR_TOTAL_BYTES: usize = 64 * 1024 * 1024;
@@ -147,6 +149,102 @@ pub struct EnvLockReceiptV1 {
     pub manifests: Vec<ManifestDigestRecord>,
     pub signer_public_key_hex: String,
     pub signature_hex: String,
+}
+
+/// Detached Post-Quantum (`ML-DSA-65`) env-lock receipt (`chinwag.env.lock.receipt.v2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvLockReceiptV2 {
+    pub schema: String,
+    pub zero_nix_syntax: bool,
+    pub flake_lock_sha256: String,
+    pub closure_sha256: String,
+    pub node_nar_hashes: BTreeMap<String, String>,
+    pub manifests: Vec<ManifestDigestRecord>,
+    pub signer_key_id_hex: String,
+    pub signature_mldsa65_b64url: String,
+}
+
+impl EnvLockReceiptV2 {
+    fn preimage(&self) -> Result<Vec<u8>, EnvLockError> {
+        let mut h = Sha256::new();
+        h.update(RECEIPT_SIGNING_DOMAIN_V2);
+        h.update(self.schema.as_bytes());
+        h.update(b"\0");
+        h.update([u8::from(self.zero_nix_syntax)]);
+        h.update(self.flake_lock_sha256.as_bytes());
+        h.update(b"\0");
+        h.update(self.closure_sha256.as_bytes());
+        h.update(b"\0");
+        for (k, v) in &self.node_nar_hashes {
+            h.update(k.as_bytes());
+            h.update(b"=");
+            h.update(v.as_bytes());
+            h.update(b"\n");
+        }
+        for m in &self.manifests {
+            h.update(m.relative_path.as_bytes());
+            h.update(b":");
+            h.update(m.sha256_hex.as_bytes());
+            h.update(b":");
+            h.update(m.size_bytes.to_be_bytes());
+        }
+        h.update(self.signer_key_id_hex.as_bytes());
+        let mut out = RECEIPT_SIGNING_DOMAIN_V2.to_vec();
+        out.extend_from_slice(&h.finalize());
+        Ok(out)
+    }
+
+    pub fn sign_compiled(
+        compiled: &CompiledEnvLock,
+        seed: &chinwag_pqc::mldsa::MlDsa65Seed,
+    ) -> Result<Self, EnvLockError> {
+        let mut receipt = Self {
+            schema: ENV_LOCK_RECEIPT_SCHEMA_V2.to_owned(),
+            zero_nix_syntax: true,
+            flake_lock_sha256: compiled.flake_lock_sha256_hex.clone(),
+            closure_sha256: compiled.closure_sha256_hex.clone(),
+            node_nar_hashes: compiled.node_nar_hashes.clone(),
+            manifests: compiled.manifests.clone(),
+            signer_key_id_hex: hex::encode(seed.verifying_key().key_id()),
+            signature_mldsa65_b64url: String::new(),
+        };
+        let sig = seed
+            .sign_raw(&receipt.preimage()?)
+            .map_err(|_| EnvLockError::ReceiptVerification("ML-DSA-65 env-lock sign failed"))?;
+        receipt.signature_mldsa65_b64url = sig.to_b64url();
+        Ok(receipt)
+    }
+
+    pub fn verify(
+        &self,
+        expected_signer: &chinwag_pqc::mldsa::MlDsa65PublicKey,
+    ) -> Result<(), EnvLockError> {
+        if self.schema != ENV_LOCK_RECEIPT_SCHEMA_V2 || !self.zero_nix_syntax {
+            return Err(EnvLockError::ReceiptVerification(
+                "invalid env-lock v2 schema",
+            ));
+        }
+        let expected_kid = hex::encode(expected_signer.key_id());
+        if !bool::from(
+            self.signer_key_id_hex
+                .as_bytes()
+                .ct_eq(expected_kid.as_bytes()),
+        ) {
+            return Err(EnvLockError::ReceiptVerification(
+                "signer ML-DSA-65 key_id mismatch",
+            ));
+        }
+        let sig = chinwag_pqc::mldsa::MlDsa65Signature::from_b64url(&self.signature_mldsa65_b64url)
+            .map_err(|_| {
+                EnvLockError::ReceiptVerification("malformed ML-DSA-65 env-lock signature")
+            })?;
+        expected_signer
+            .verify_raw(&self.preimage()?, &sig)
+            .map_err(|_| {
+                EnvLockError::ReceiptVerification("ML-DSA-65 env-lock signature verify failed")
+            })
+    }
 }
 
 /// Recursively walks the full repository tree (skipping only non-symlink `.git` VCS metadata)
