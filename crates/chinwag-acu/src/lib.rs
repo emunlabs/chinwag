@@ -58,6 +58,7 @@ pub mod archive;
 pub mod framing;
 pub mod keys;
 pub mod lsss;
+pub mod pqc_track_a;
 pub mod protocol;
 pub mod share;
 

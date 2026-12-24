@@ -11,9 +11,12 @@ description = "Chinwag Access Control Unit (ACU) pairing-based encryption with d
 blake3 = "=1.8.7"
 bls12_381 = { version = "=0.8.0", features = ["zeroize"] }
 chacha20poly1305.workspace = true
+chinwag-pqc = { path = "../chinwag-pqc" }
+chinwag-swarm = { path = "../chinwag-swarm" }
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["alloc", "fast", "zeroize"] }
 ff = "=0.13.1"
 group = "=0.13.0"
+hex = "=0.4.3"
 hkdf = "=0.12.4"
 hmac = "=0.12.1"
 hpke = { version = "=0.15.1", default-features = false, features = ["alloc", "x25519", "mlkem", "chacha", "hkdfsha2"] }

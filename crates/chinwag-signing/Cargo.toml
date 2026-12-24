@@ -9,7 +9,11 @@ publish = false
 description = "Ed25519 OpenSSH keys and repository-scoped Git signing config."
 
 [dependencies]
+chinwag-pqc = { path = "../chinwag-pqc" }
 getrandom = "=0.3.4"
+hex = "=0.4.3"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
 sha2.workspace = true
 ssh-key = { version = "=0.6.7", default-features = false, features = ["std", "ed25519"] }
 zeroize.workspace = true
