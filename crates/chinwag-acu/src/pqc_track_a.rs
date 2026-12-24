@@ -124,11 +124,13 @@ impl AcuTrackAProfile {
 
 /// Persisted profile guard that blocks any evolution-dropping or downgrading profile change
 /// BEFORE mutating state (`CHWG-PQC-01` Decision 5 & Check #19).
+/// Fields are private (Codex M-04) so every state mutation MUST pass [`Self::transition_to`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AcuProfileTransitionGuard {
-    pub active_profile: AcuTrackAProfile,
-    pub min_policy_epoch_floor: u64,
-    pub transitions_applied: u64,
+    active_profile: AcuTrackAProfile,
+    min_policy_epoch_floor: u64,
+    transitions_applied: u64,
 }
 
 impl AcuProfileTransitionGuard {
@@ -147,6 +149,18 @@ impl AcuProfileTransitionGuard {
             min_policy_epoch_floor,
             transitions_applied: 0,
         })
+    }
+
+    pub const fn active_profile(&self) -> AcuTrackAProfile {
+        self.active_profile
+    }
+
+    pub const fn min_policy_epoch_floor(&self) -> u64 {
+        self.min_policy_epoch_floor
+    }
+
+    pub const fn transitions_applied(&self) -> u64 {
+        self.transitions_applied
     }
 
     /// Validates `target` and `new_epoch_floor` strictly BEFORE mutating any field.
@@ -173,6 +187,10 @@ impl AcuProfileTransitionGuard {
         self.min_policy_epoch_floor = new_epoch_floor;
         self.transitions_applied += 1;
         Ok(())
+    }
+
+    pub(crate) fn raise_epoch_floor(&mut self, epoch: u64) {
+        self.min_policy_epoch_floor = self.min_policy_epoch_floor.max(epoch);
     }
 }
 
@@ -413,11 +431,13 @@ pub enum PolicyEvolutionKind {
 }
 
 /// Hash-chained `ML-DSA-65` receipt authenticating every dynamic policy evolution step
+/// (including `params_digest_hex` for durable idempotency reconciliation per Codex H-04)
 /// while proving `immutable_aead_blake3` (`C_1`) never mutates across Epochs 1..N!
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyEvolutionReceiptV2 {
     pub op_id: String,
+    pub params_digest_hex: String,
     pub kind: PolicyEvolutionKind,
     pub committed_version: u64,
     pub from_epoch: u64,
@@ -435,6 +455,7 @@ impl PolicyEvolutionReceiptV2 {
     #[allow(clippy::too_many_arguments)]
     pub fn sign(
         op_id: impl Into<String>,
+        params_digest_hex: impl Into<String>,
         kind: PolicyEvolutionKind,
         committed_version: u64,
         from_epoch: u64,
@@ -444,6 +465,7 @@ impl PolicyEvolutionReceiptV2 {
         operator_seed: &MlDsa65Seed,
     ) -> Result<Self, AcuTrackAError> {
         let op_id = op_id.into();
+        let params_digest_hex = params_digest_hex.into();
         let operator_seat_id = operator_seat_id.into();
         let operator_key_id_hex = hex::encode(operator_seed.verifying_key().key_id());
         let to_epoch = payload_after.acu_ciphertext.policy_epoch;
@@ -455,6 +477,7 @@ impl PolicyEvolutionReceiptV2 {
 
         let preimage = Self::preimage(
             &op_id,
+            &params_digest_hex,
             kind,
             committed_version,
             from_epoch,
@@ -471,6 +494,7 @@ impl PolicyEvolutionReceiptV2 {
             .map_err(|_| AcuTrackAError::MlDsa65SignatureInvalid("policy_evolution_receipt_v2"))?;
         Ok(Self {
             op_id,
+            params_digest_hex,
             kind,
             committed_version,
             from_epoch,
@@ -488,6 +512,7 @@ impl PolicyEvolutionReceiptV2 {
     pub fn receipt_blake3(&self) -> [u8; 32] {
         let mut pre = Self::preimage(
             &self.op_id,
+            &self.params_digest_hex,
             self.kind,
             self.committed_version,
             self.from_epoch,
@@ -524,6 +549,7 @@ impl PolicyEvolutionReceiptV2 {
             .map_err(|_| AcuTrackAError::MlDsa65SignatureInvalid("policy_evolution_receipt_v2"))?;
         let preimage = Self::preimage(
             &self.op_id,
+            &self.params_digest_hex,
             self.kind,
             self.committed_version,
             self.from_epoch,
@@ -543,6 +569,7 @@ impl PolicyEvolutionReceiptV2 {
     #[allow(clippy::too_many_arguments)]
     fn preimage(
         op_id: &str,
+        params_digest_hex: &str,
         kind: PolicyEvolutionKind,
         committed_version: u64,
         from_epoch: u64,
@@ -565,6 +592,7 @@ impl PolicyEvolutionReceiptV2 {
         let mut out = Vec::with_capacity(512);
         out.extend_from_slice(TRACK_A_EVOLUTION_RECEIPT_DOMAIN);
         lp64_str(&mut out, op_id);
+        lp64_str(&mut out, params_digest_hex);
         out.push(kind_tag);
         out.extend_from_slice(&committed_version.to_be_bytes());
         out.extend_from_slice(&from_epoch.to_be_bytes());
@@ -1118,6 +1146,7 @@ impl AcuObjectLifecycleStore {
             AcuPolicySignatureV2::sign(operator_seat_id, &payload, operator_mldsa_seed)?;
         let initial_receipt = PolicyEvolutionReceiptV2::sign(
             "op-adopt-preexisting-epoch-1",
+            "adopt:preexisting",
             PolicyEvolutionKind::InitialTrackABinding,
             1,
             payload.acu_ciphertext.policy_epoch,
@@ -1162,17 +1191,17 @@ impl AcuObjectLifecycleStore {
         let payload_wire =
             hex::decode(&snap.payload_wire_hex).map_err(|_| AcuTrackAError::Malformed)?;
         let payload = EncryptedCiPayload::from_bytes(&payload_wire)?;
-        if snap.guard.min_policy_epoch_floor < min_expected_epoch_floor
-            || payload.acu_ciphertext.policy_epoch < snap.guard.min_policy_epoch_floor
+        if snap.guard.min_policy_epoch_floor() < min_expected_epoch_floor
+            || payload.acu_ciphertext.policy_epoch < snap.guard.min_policy_epoch_floor()
         {
             return Err(AcuTrackAError::EpochFloorViolation {
                 attempted: payload.acu_ciphertext.policy_epoch,
-                floor: min_expected_epoch_floor.max(snap.guard.min_policy_epoch_floor),
+                floor: min_expected_epoch_floor.max(snap.guard.min_policy_epoch_floor()),
             });
         }
         if !snap
             .guard
-            .active_profile
+            .active_profile()
             .preserves_dynamic_policy_evolution()
         {
             return Err(AcuTrackAError::DynamicPolicyEvolutionDropRefused);
@@ -1192,13 +1221,55 @@ impl AcuObjectLifecycleStore {
         }
         snap.policy_signature.verify(&payload, registry)?;
         let immutable_aead_blake3 = payload.immutable_aead_blake3();
+        let expected_obj_hex = hex::encode(payload.acu_ciphertext.object_digest);
+        let current_acu_hash_hex =
+            hex::encode(blake3::hash(&payload.acu_ciphertext.to_bytes()).as_bytes());
+        // Codex H-04: strictly reconcile committed_version, applied_ops, and current payload header
+        // against the cryptographically verified ML-DSA-65 PolicyEvolutionReceiptV2 chain!
+        if snap.receipts.is_empty() {
+            return Err(AcuTrackAError::EvolutionChainBroken);
+        }
         let mut prev_hash = [0u8; 32];
+        let mut expected_ver = 0u64;
+        let mut reconstructed_ops: BTreeMap<String, (u64, String)> = BTreeMap::new();
         for r in &snap.receipts {
+            expected_ver += 1;
+            if r.committed_version != expected_ver || r.object_digest_hex != expected_obj_hex {
+                return Err(AcuTrackAError::EvolutionChainBroken);
+            }
             r.verify(prev_hash, immutable_aead_blake3, registry)?;
+            if expected_ver > 1
+                && reconstructed_ops
+                    .insert(
+                        r.op_id.clone(),
+                        (r.committed_version, r.params_digest_hex.clone()),
+                    )
+                    .is_some()
+            {
+                return Err(AcuTrackAError::EvolutionChainBroken);
+            }
             prev_hash = r.receipt_blake3();
+        }
+        let last_receipt = snap
+            .receipts
+            .last()
+            .ok_or(AcuTrackAError::EvolutionChainBroken)?;
+        if snap.committed_version != expected_ver
+            || snap.applied_ops != reconstructed_ops
+            || last_receipt.to_epoch != payload.acu_ciphertext.policy_epoch
+            || last_receipt.post_acu_header_blake3_hex != current_acu_hash_hex
+        {
+            return Err(AcuTrackAError::EvolutionChainBroken);
         }
         if let Some(ref sc) = snap.sidecar {
             sc.validate()?;
+            if sc.object_digest_hex != expected_obj_hex
+                || sc.policy_epoch != payload.acu_ciphertext.policy_epoch
+                || sc.immutable_aead_blake3_hex != hex::encode(immutable_aead_blake3)
+                || sc.acu_seat_id != payload.acu_ciphertext.acu_seat_id
+            {
+                return Err(AcuTrackAError::PureMlKem768SidecarFailed);
+            }
             if sc.capsules.iter().any(|c| revoked.contains(&c.seat_id)) {
                 return Err(AcuTrackAError::SeatPermanentlyRevoked(
                     "restored sidecar attempted to revive revoked seat".into(),
@@ -1209,12 +1280,12 @@ impl AcuObjectLifecycleStore {
             payload_wire,
             sidecar: snap.sidecar,
             guard: snap.guard,
-            committed_version: snap.committed_version,
+            committed_version: expected_ver,
             active_lease: None,
             next_lease_token: 1,
             policy_signature: snap.policy_signature,
             receipts: snap.receipts,
-            applied_ops: snap.applied_ops,
+            applied_ops: reconstructed_ops,
             immutable_aead_blake3,
         })
     }
@@ -1248,8 +1319,13 @@ impl AcuObjectLifecycleStore {
         Ok(())
     }
 
-    pub fn guard_mut(&mut self) -> &mut AcuProfileTransitionGuard {
-        &mut self.guard
+    /// Validated profile transition (Codex M-04: no raw `guard_mut()` escape hatch).
+    pub fn transition_profile(
+        &mut self,
+        target: AcuTrackAProfile,
+        new_epoch_floor: u64,
+    ) -> Result<(), AcuTrackAError> {
+        self.guard.transition_to(target, new_epoch_floor)
     }
 
     pub fn guard(&self) -> &AcuProfileTransitionGuard {
@@ -1269,6 +1345,14 @@ impl AcuObjectLifecycleStore {
         sidecar: PureMlKem768NonAcuSidecar,
     ) -> Result<(), AcuTrackAError> {
         sidecar.validate()?;
+        let payload = self.payload()?;
+        if sidecar.object_digest_hex != hex::encode(payload.acu_ciphertext.object_digest)
+            || sidecar.policy_epoch != payload.acu_ciphertext.policy_epoch
+            || sidecar.immutable_aead_blake3_hex != hex::encode(self.immutable_aead_blake3)
+            || sidecar.acu_seat_id != payload.acu_ciphertext.acu_seat_id
+        {
+            return Err(AcuTrackAError::PureMlKem768SidecarFailed);
+        }
         self.sidecar = Some(sidecar);
         Ok(())
     }
@@ -1342,6 +1426,7 @@ impl AcuObjectLifecycleStore {
             .unwrap_or([0u8; 32]);
         let receipt = PolicyEvolutionReceiptV2::sign(
             op_id,
+            params_digest_hex,
             kind,
             next_version,
             from_epoch,
@@ -1357,10 +1442,8 @@ impl AcuObjectLifecycleStore {
         self.payload_wire = new_wire;
         self.sidecar = working_sidecar;
         self.committed_version = next_version;
-        self.guard.min_policy_epoch_floor = self
-            .guard
-            .min_policy_epoch_floor
-            .max(working.acu_ciphertext.policy_epoch);
+        self.guard
+            .raise_epoch_floor(working.acu_ciphertext.policy_epoch);
         self.policy_signature = new_sig;
         self.receipts.push(receipt);
         self.applied_ops.insert(
@@ -1479,19 +1562,43 @@ pub fn evolve_emergency_lock(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lsss::AccessTree;
     use crate::protocol::DEFAULT_CISO_ACU_ID;
+    use bls12_381::Scalar;
     use rand_core::OsRng;
+    use sha2::{Digest, Sha256};
 
-    const SAMPLE_SECRET_DOC: &[u8] =
-        br#"{"ticket":"CHWG-PQC-01","check":18,"secret":"preexisting-epoch1-acu-continuity-payload"}"#;
+    // Genuine pre-upgrade Epoch 1 `CHWGAEA2`/`CHWGACU3` fixture generated directly by an untouched
+    // clean baseline build (`3020a812bfac1a8dbd1b076b0d4cf620a5172033`), closing Codex M-03!
+    const BASELINE_3020A812_EP1_WIRE: &[u8] =
+        include_bytes!("../tests/fixtures/baseline-3020a812-ep1.bin");
+    const BASELINE_3020A812_EP1_SHA256: &str =
+        "289bcba759ef028f8fb9b5965a7fa0840f265544556d60bf5ed9a1f7674688d4";
+    const BASELINE_3020A812_EP1_IMMUTABLE_BLAKE3: &str =
+        "baed2bb50c08aa6a1784e7e050fb3847b85572cd4dc0913ee849ed3e4043cf3a";
+    const SAMPLE_SECRET_DOC: &[u8] = br#"{"ticket":"CHWG-PQC-01","check":18,"producer":"3020a812bfac1a8dbd1b076b0d4cf620a5172033","secret":"baseline-3020a812-epoch1-continuity-fixture"}"#;
 
     #[test]
     fn check_18_acu_track_a_preexisting_object_epochs_1_to_5_upgrade_continuity() {
         let mut rng = OsRng;
-        let (sk_acu, pk_acu) = SeatSecretKey::generate(DEFAULT_CISO_ACU_ID, &mut rng).unwrap();
-        let (sk_a, pk_a) = SeatSecretKey::generate("branch:alpha", &mut rng).unwrap();
-        let (sk_b, pk_b) = SeatSecretKey::generate("branch:beta", &mut rng).unwrap();
+        // Exact deterministic non-secret synthetic test seat keys matching baseline `3020a812` producer
+        let (sk_acu, pk_acu) = SeatSecretKey::from_scalar_and_pq_seed(
+            DEFAULT_CISO_ACU_ID,
+            Scalar::from(0x1001u64),
+            [0xA0; 32],
+        )
+        .unwrap();
+        let (sk_a, pk_a) = SeatSecretKey::from_scalar_and_pq_seed(
+            "branch:alpha",
+            Scalar::from(0x1002u64),
+            [0xA1; 32],
+        )
+        .unwrap();
+        let (sk_b, pk_b) = SeatSecretKey::from_scalar_and_pq_seed(
+            "branch:beta",
+            Scalar::from(0x1003u64),
+            [0xA2; 32],
+        )
+        .unwrap();
         let (sk_c, pk_c) = SeatSecretKey::generate("branch:gamma", &mut rng).unwrap();
         let (sk_d, pk_d) = SeatSecretKey::generate("branch:delta", &mut rng).unwrap();
 
@@ -1553,15 +1660,12 @@ mod tests {
 
         let all_seat_keys = registry.active_acu_keys();
 
-        // 0. PRE-EXISTING EPOCH 1 OBJECT CREATED BEFORE TRACK A UPGRADE!
+        // 0. GENUINE PRE-EXISTING EPOCH 1 OBJECT PRODUCED BY UNTOUCHED BASELINE `3020a812`!
         // Policy: `(branch:alpha OR branch:beta) AND acu:98939834`
-        let tree_ep1 = AccessTree::And(vec![
-            AccessTree::Or(vec![
-                AccessTree::Leaf("branch:alpha".into()),
-                AccessTree::Leaf("branch:beta".into()),
-            ]),
-            AccessTree::Leaf(DEFAULT_CISO_ACU_ID.into()),
-        ]);
+        assert_eq!(
+            hex::encode(Sha256::digest(BASELINE_3020A812_EP1_WIRE)),
+            BASELINE_3020A812_EP1_SHA256
+        );
         let author_sig_v2 = SeatAuthorSignV2::sign(
             "branch:alpha",
             "msg-preexisting-01",
@@ -1572,20 +1676,16 @@ mod tests {
         .unwrap();
         author_sig_v2.verify(SAMPLE_SECRET_DOC, &registry).unwrap();
 
-        let preexisting_ep1 = EncryptedCiPayload::encrypt(
-            SAMPLE_SECRET_DOC,
-            &tree_ep1,
-            &all_seat_keys,
-            &pk_acu,
-            "emunlabs/chinwag",
-            "CHWG-PQC-01-CHECK-18-PREEXISTING",
-            &mut rng,
-        )
-        .unwrap();
+        let preexisting_ep1 = EncryptedCiPayload::from_bytes(BASELINE_3020A812_EP1_WIRE).unwrap();
         let ep1_immutable_hash = preexisting_ep1.immutable_aead_blake3();
-        let preexisting_wire = preexisting_ep1.to_bytes();
+        assert_eq!(
+            hex::encode(ep1_immutable_hash),
+            BASELINE_3020A812_EP1_IMMUTABLE_BLAKE3
+        );
+        let preexisting_wire = BASELINE_3020A812_EP1_WIRE.to_vec();
 
-        // 1. PROFILE-DROP GUARD: attempting to drop dynamic policy evolution MUST fail BEFORE state mutation!
+        // 1. PROFILE-DROP GUARD (Codex M-04 encapsulated): attempting to drop dynamic policy evolution
+        // MUST fail BEFORE state mutation!
         let mut guard =
             AcuProfileTransitionGuard::new(AcuTrackAProfile::TrackADualVerify, 1).unwrap();
         let guard_before = guard.clone();
@@ -1613,6 +1713,15 @@ mod tests {
             &mldsa_acu,
         )
         .unwrap();
+        // Store-level encapsulated transition guard also refuses evolution-dropping profile pre-mutation!
+        assert_eq!(
+            store.transition_profile(AcuTrackAProfile::StaticNoEvolutionRejected, 1),
+            Err(AcuTrackAError::DynamicPolicyEvolutionDropRefused)
+        );
+        assert_eq!(
+            store.guard().active_profile(),
+            AcuTrackAProfile::TrackAStrictPqc
+        );
 
         // Attach pure ML-KEM-768 (0x0041) non-ACU sidecar for Epoch 1 seats (0 ACU rows!).
         let sidecar_secret = [0x99u8; 32];
@@ -1778,6 +1887,29 @@ mod tests {
 
         // Simulate restart/upgrade after Epoch 2!
         let snap2 = store.snapshot();
+        // Codex H-04: tampered committed_version, tampered applied_ops, or mismatched sidecar
+        // metadata in persisted snapshot MUST fail closed against authenticated receipts!
+        let mut tampered_ver = snap2.clone();
+        tampered_ver.committed_version = 99;
+        assert_eq!(
+            AcuObjectLifecycleStore::restore_from_snapshot(tampered_ver, &registry, 2).err(),
+            Some(AcuTrackAError::EvolutionChainBroken)
+        );
+        let mut tampered_ops = snap2.clone();
+        tampered_ops.applied_ops.insert(
+            "op-ep1-to-ep2-insert-gamma".into(),
+            (2, "tampered-params".into()),
+        );
+        assert_eq!(
+            AcuObjectLifecycleStore::restore_from_snapshot(tampered_ops, &registry, 2).err(),
+            Some(AcuTrackAError::EvolutionChainBroken)
+        );
+        let mut tampered_sc = snap2.clone();
+        tampered_sc.sidecar.as_mut().unwrap().policy_epoch = 99;
+        assert_eq!(
+            AcuObjectLifecycleStore::restore_from_snapshot(tampered_sc, &registry, 2).err(),
+            Some(AcuTrackAError::PureMlKem768SidecarFailed)
+        );
         store = AcuObjectLifecycleStore::restore_from_snapshot(snap2, &registry, 2).unwrap();
         let p_ep2 = store.payload().unwrap();
         assert_eq!(p_ep2.acu_ciphertext.policy_epoch, 2);
