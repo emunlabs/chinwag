@@ -39,7 +39,7 @@ Substitute your account, pinned hostname and two local SSH paths. The Linux host
 
 OpenSSH protects the Mac-to-Pi hop with hybrid ML-KEM-768/X25519 key establishment and ChaCha20-Poly1305. The tested bench authenticated the host with a pinned **Ed25519** key, which is classical. The script fixes the key exchange and cipher. Host authentication depends on your SSH host pin. A separate SSH identity authenticates the account.
 
-The application signs the package, grant and receipt with ML-DSA-65. The Pi generates its own signing key. The Mac sends the builder and approver public keys and receives the Pi's public key over that same SSH connection. This enrollment trusts the SSH host pin. A compromised host could substitute keys or alter the journal. Files at rest and downstream links are outside the encrypted hop.
+The application signs the package, grant and receipt with ML-DSA-65. The Pi generates its own signing key. The Mac sends the builder and approver public keys and receives the Pi's public key over separate SSH connections to the same pinned host. This enrollment trusts the SSH host pin. A compromised host could substitute keys or alter the journal. Files at rest and downstream links are outside the encrypted hop.
 
 For a later offline review, preserve the enrolled device name and public key separately from the reports. A reviewer needs a trusted copy of that enrollment or an independently verified fingerprint. A checksum bundled with a new key and reports cannot establish who supplied the key. The script uses disposable directories and does not archive an enrollment or evidence bundle.
 
