@@ -544,8 +544,21 @@ mod tests {
         assert_eq!(verified_digest, beat_digest);
         assert_eq!(decoded.signed_beat.beat.schema_version, SCHEMA_VERSION_V2);
 
-        // Exact 32,768 B cap vs +1 B (32,769 B) refusal!
-        let oversized = vec![b' '; MAX_SLACK_BEAT_BYTES + 1];
+        // Exact 32,768 B acceptance boundary vs +1 B (32,769 B) refusal (closes Codex L-02)!
+        let mut exact_max_bytes = bytes.clone();
+        exact_max_bytes.resize(MAX_SLACK_BEAT_BYTES, b' ');
+        assert_eq!(exact_max_bytes.len(), MAX_SLACK_BEAT_BYTES);
+        let (decoded_exact, exact_digest) =
+            decode_and_verify_dispatch_envelope_v2_bytes(&exact_max_bytes, &policy).unwrap();
+        assert_eq!(exact_digest, beat_digest);
+        assert_eq!(
+            decoded_exact.signed_beat.beat.schema_version,
+            SCHEMA_VERSION_V2
+        );
+
+        let mut oversized = exact_max_bytes;
+        oversized.push(b' ');
+        assert_eq!(oversized.len(), MAX_SLACK_BEAT_BYTES + 1);
         assert_eq!(
             decode_and_verify_dispatch_envelope_v2_bytes(&oversized, &policy),
             Err(ContractError::PayloadTooLarge(MAX_SLACK_BEAT_BYTES + 1))
