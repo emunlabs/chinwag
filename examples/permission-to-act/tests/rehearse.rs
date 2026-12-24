@@ -20,6 +20,8 @@ fn three_independent_receiver_invocations() {
 fn usage_lists_all_field_commands_without_running_them() {
     let commands = [
         "provision",
+        "prepare",
+        "enroll",
         "pack",
         "approve",
         "approve-pi",
@@ -28,6 +30,8 @@ fn usage_lists_all_field_commands_without_running_them() {
         "apply-pi",
         "apply-pico",
         "verify",
+        "inspect",
+        "inspect-json",
     ];
     let dir = tempfile::tempdir().unwrap();
     for (arg, code) in [("unknown", 64), ("approve-pico", 4)] {

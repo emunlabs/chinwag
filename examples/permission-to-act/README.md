@@ -8,6 +8,8 @@ The [Pico 2 W build](../pico2w-indicator/) reproduces the USB indicator used in 
 
 [▶ Watch Permission to Act on YouTube (5:36)](https://www.youtube.com/watch?v=k8XfSqu32J4)
 
+**After the first run**, try the [missing receipt drill](INCIDENT.md) or the [encrypted Mac-to-Pi round trip](PI.md). Both use simulated outputs.
+
 ## Try it
 
 On macOS or Linux, install Rust 1.97.1 or newer. From the repository root run the following commands.
@@ -27,7 +29,7 @@ The example creates an ephemeral test signer and starts three receiver processes
 | Deliver the original bytes | Record the ID, then select light 1 | 1 |
 | Deliver the same original to a fresh process | Duplicate refused | 0 |
 
-A new presentation creates a fresh fixture. ML-DSA-65 authenticates the bytes. The separate ML-KEM-768 self-test compares two derived secrets locally. The lamp command is plaintext.
+A new presentation creates a fresh fixture. ML-DSA-65 authenticates the bytes. The separate ML-KEM-768 self-test compares two derived secrets locally. The local presentation uses a plaintext command. The optional SSH bench below adds transport encryption.
 
 The remaining local commands start in `examples/permission-to-act`. They assume Cargo’s default target directory. If you set `CARGO_TARGET_DIR`, use your actual build path for the binary.
 
@@ -109,7 +111,7 @@ cargo build --locked
 
 ### Optional Raspberry Pi 5 bench
 
-Build the same example on 64-bit Raspberry Pi OS. First run the simulation. For a split bench, provision once and securely transfer only the device directory, with its correct pins, to the intended Pi. Keep the builder, approver and auditor directories on the trusted host. Deliver only request.json after approval. The receiver requires a trustworthy clock. Keep the provisioned device state across restarts.
+Start with the [encrypted split bench](PI.md) on 64-bit Linux. The Mac uses `prepare` to create the builder, approver and public pins. The Pi uses `enroll` with those pins to create its own key and journal. Pin its returned public key on the Mac over the authenticated connection. The scripted simulation uses disposable state. Use separate persistent state for any physical bench. Keep the builder, approver and auditor directories on the trusted host. Deliver only request.json after approval. The receiver requires a trustworthy clock. Keep the provisioned device state across restarts.
 
 On a dedicated test board with a writable Linux [activity LED](https://docs.kernel.org/leds/leds-class.html) at `/sys/class/leds/ACT`, use `approve-pi` and `apply-pi` instead of `approve` and `apply` on a **fresh** authorization for LIGHT 1. This mode checks the Pi 5 Model B identifier. It briefly takes over the activity trigger, requests one pulse and tries to restore the previous settings. It never selects a GPIO pin or runs a command supplied in the request. Use only a bench system where that indicator may be interrupted. No elevated privileges are requested by the application.
 

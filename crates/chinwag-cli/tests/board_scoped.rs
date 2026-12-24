@@ -269,7 +269,7 @@ fn missing_after_write_rechecks_pages_once_without_repeating_mutations() {
         issue(),
         item.clone(),
         absent.clone(),
-        page(&[item.clone()], false),
+        page(std::slice::from_ref(&item), false),
     );
     assert_eq!(count, 13, "{out:?}");
     assert!(out.status.success(), "{out:?}");
