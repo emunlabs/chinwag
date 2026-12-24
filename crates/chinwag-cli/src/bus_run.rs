@@ -1911,6 +1911,33 @@ fn build_canonical_daemon_reexec_args(
     out
 }
 
+enum RoomPhase {
+    Startup,
+    Reconnect,
+    Renewal,
+}
+
+impl RoomPhase {
+    // The coordinator may refuse several different operations with the same
+    // status. A transport refusal has no authority over an original message.
+    fn diagnostic(self, error: &chinwag_swarm::room::Error) -> String {
+        use chinwag_swarm::room::Error;
+        let operation = match error {
+            Error::Upgrade(409) => "websocket_upgrade",
+            Error::Refused(409) => "coordinator_post",
+            _ => return error.to_string(),
+        };
+        let phase = match self {
+            Self::Startup => "startup",
+            Self::Reconnect => "reconnect",
+            Self::Renewal => "presence_renewal",
+        };
+        format!(
+            "{error} [phase={phase}, operation={operation}, cause=unknown, delivery_inference=none, original_message_replay=false]"
+        )
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum ReconnectLoopOutcome<S> {
     Reconnected { session: S, next_attempt: u32 },
@@ -1962,7 +1989,9 @@ where
                     reconnect_attempt = reconnect_attempt.saturating_add(1);
                     reason = error.to_string();
                 } else {
-                    return ReconnectLoopOutcome::FatalRefusal(error.to_string());
+                    return ReconnectLoopOutcome::FatalRefusal(
+                        RoomPhase::Reconnect.diagnostic(&error),
+                    );
                 }
             }
         }
@@ -2007,7 +2036,7 @@ async fn drive_daemon_room(
                                 disconnect_reason = Some("transport presence expired across sleep".to_owned());
                             }
                             Err(error) => {
-                                return RoomOwnerFailure::RenewalUnknown(error.to_string());
+                                return RoomOwnerFailure::RenewalUnknown(RoomPhase::Renewal.diagnostic(&error));
                             }
                         }
                     }
@@ -2296,7 +2325,8 @@ async fn run_daemon_loop_reexecable(
                 endpoint.close().await;
                 let _ = writeln!(
                     stdout,
-                    "chinwag bus network HELD: compatible coordinator unavailable ({error})"
+                    "chinwag bus network HELD: compatible coordinator unavailable ({})",
+                    RoomPhase::Startup.diagnostic(&error)
                 );
                 return DaemonOutcome::Exit(1);
             }
@@ -6852,6 +6882,66 @@ mod tests {
             !log_text.contains("\"native_daemon_reexec_refused\""),
             "transient error must not trigger terminal refusal: {log_text}"
         );
+    }
+
+    #[test]
+    fn room_conflict_is_only_transport_evidence() {
+        use chinwag_swarm::room::Error;
+        assert_eq!(
+            RoomPhase::Startup.diagnostic(&Error::Upgrade(409)),
+            "the room WebSocket upgrade returned HTTP 409 [phase=startup, operation=websocket_upgrade, cause=unknown, delivery_inference=none, original_message_replay=false]"
+        );
+        assert_eq!(
+            RoomPhase::Renewal.diagnostic(&Error::Refused(409)),
+            "the room refused this operation with HTTP 409 [phase=presence_renewal, operation=coordinator_post, cause=unknown, delivery_inference=none, original_message_replay=false]"
+        );
+        for error in [
+            Error::Refused(401),
+            Error::Upgrade(403),
+            Error::Timeout,
+            Error::Replay,
+        ] {
+            assert_eq!(RoomPhase::Startup.diagnostic(&error), error.to_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn room_conflict_stops_reconnect_on_first_http_409() {
+        use chinwag_swarm::room::Error;
+        for (upgrade, operation) in [(true, "websocket_upgrade"), (false, "coordinator_post")] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let mut calls = 0;
+            let result = attempt_room_reconnect_with_cap::<(), _, _, _, _, _>(
+                0,
+                "connection_reset".to_owned(),
+                &tx,
+                |_| Duration::ZERO,
+                |_| std::future::ready(()),
+                |_| {
+                    calls += 1;
+                    std::future::ready(Err(if upgrade {
+                        Error::Upgrade(409)
+                    } else {
+                        Error::Refused(409)
+                    }))
+                },
+            )
+            .await;
+            assert_eq!(calls, 1);
+            assert_eq!(
+                rx.try_recv().unwrap()["event"],
+                "native_room_reconnect_scheduled"
+            );
+            assert!(rx.try_recv().is_err());
+            let ReconnectLoopOutcome::FatalRefusal(message) = result else {
+                panic!("HTTP 409 must be terminal");
+            };
+            assert!(message.contains("HTTP 409"));
+            assert!(message.contains("phase=reconnect"), "{message}");
+            assert!(message.contains(&format!("operation={operation}")));
+            assert!(message.contains("cause=unknown"));
+            assert!(message.contains("original_message_replay=false"));
+        }
     }
 
     #[test]

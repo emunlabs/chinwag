@@ -905,7 +905,20 @@ impl RoomClient {
             let (socket, response) = timeout(REQUEST_TIMEOUT, builder.connect())
                 .await
                 .map_err(|_| Error::PhaseTimeout("websocket_upgrade"))?
-                .map_err(websocket_error)?;
+                .map_err(websocket_error)
+                .inspect_err(|error| {
+                    // tokio-websockets exposes only a status for a rejected
+                    // upgrade. Record the local phase, never the auth headers.
+                    if matches!(error, Error::Upgrade(409)) {
+                        tracing::warn!(
+                            room_phase = "websocket_upgrade",
+                            status = 409_u16,
+                            reconnect = preserve_gate_on_transient_failure,
+                            attach_challenge_validated = true,
+                            cause = "unknown",
+                        );
+                    }
+                })?;
             let websocket_ray = ray(response.headers())?;
             tracing::info!(room_phase = "websocket_open");
             Ok::<_, Error>((attach, attach_ray, socket, websocket_ray))
@@ -1268,6 +1281,38 @@ mod tests {
             ),
             Error::PhaseTimeout("attach_challenge")
         ));
+    }
+
+    #[tokio::test]
+    async fn room_conflict_upgrade_keeps_only_status_and_is_terminal() {
+        use tokio::io::{AsyncWriteExt, duplex};
+        // Exercise the actual WebSocket handshake decoder without a socket.
+        let (stream, mut peer) = duplex(4096);
+        peer.write_all(
+            b"HTTP/1.1 409 PRIVATE_REASON\r\nX-Detail: PRIVATE_HEADER\r\n\r\nPRIVATE_BODY",
+        )
+        .await
+        .unwrap();
+        peer.shutdown().await.unwrap();
+        let result = ClientBuilder::new()
+            .uri("ws://room.invalid/PRIVATE_URL")
+            .unwrap()
+            .connect_on(stream)
+            .await;
+        let Err(raw) = result else {
+            panic!("upgrade must fail");
+        };
+        let error = websocket_error(raw);
+        assert!(matches!(error, Error::Upgrade(409)));
+        assert_eq!(
+            error.to_string(),
+            "the room WebSocket upgrade returned HTTP 409"
+        );
+        for conflict in [error, Error::Refused(409)] {
+            assert!(!format!("{conflict:?}").contains("PRIVATE"));
+            assert!(!is_retryable_attach_challenge_error(&conflict));
+            assert!(!is_reconnectable_room_error(&conflict));
+        }
     }
 
     #[test]
