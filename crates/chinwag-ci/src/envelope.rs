@@ -1010,6 +1010,24 @@ pub(crate) fn seal(
     plaintext: &[u8],
 ) -> Result<SealedEnvelope, EnvelopeError> {
     let suite = pins.suite()?;
+    // CHWG-PQC-01 Check C2: New sealing under classical X25519Legacy (0x0020) is
+    // permanently disabled (fail closed). Historical archived X25519Legacy envelopes
+    // remain open-only via `authenticate`, `AcuGateKey::unwrap_for_authorized_release`,
+    // `GateSecret::wrap_response`, `ResponseKey::open_gate_from_verified_grant`, and
+    // `DestinationKey::open`.
+    if suite == KemSuite::X25519Legacy {
+        return Err(EnvelopeError::Rejected);
+    }
+    seal_with_suite(signer, claims, pins, plaintext, suite)
+}
+
+fn seal_with_suite(
+    signer: &iroh::SecretKey,
+    claims: ClaimedProvenance,
+    pins: KeyPins,
+    plaintext: &[u8],
+    suite: KemSuite,
+) -> Result<SealedEnvelope, EnvelopeError> {
     let mut nonce = [0; 12];
     getrandom::fill(&mut nonce).map_err(|_| EnvelopeError::Entropy)?;
     let pre = PreHeader {
@@ -2099,6 +2117,111 @@ mod tests {
             let mut pins = f.pins.clone();
             pins.archive_response_base = bad_pin;
             assert!(seal(&f.signer, f.claims.clone(), pins, b"failure").is_err());
+        }
+    }
+
+    #[test]
+    fn c2_legacy_x25519_new_seal_fails_closed_while_historical_open_and_response_wrap_succeed() {
+        // Construct a full legacy X25519 (0x0020) role keyset matching archived pre-C2 envelopes.
+        let acu = AcuGateKey::generate_legacy_x25519().unwrap();
+        let recipient = DestinationKey::generate_legacy_x25519(Destination::Recipient).unwrap();
+        let archive = DestinationKey::generate_legacy_x25519(Destination::Archive).unwrap();
+        let recipient_response =
+            ResponseKey::generate_legacy_x25519(Destination::Recipient).unwrap();
+        let archive_response = ResponseKey::generate_legacy_x25519(Destination::Archive).unwrap();
+        let signing = || {
+            let seed = secret().unwrap();
+            iroh::SecretKey::from_bytes(&seed)
+        };
+        let signer = signing();
+        let legacy_pins = KeyPins {
+            acu_gate_base: acu.public(),
+            recipient_psk: recipient.public(),
+            archive_psk: archive.public(),
+            recipient_response_base: recipient_response.public(),
+            archive_response_base: archive_response.public(),
+            acu_signer: *signing().public().as_bytes(),
+            recipient_receipt_signer: *signing().public().as_bytes(),
+            archive_receipt_signer: *signing().public().as_bytes(),
+        };
+        assert_eq!(legacy_pins.suite().unwrap(), KemSuite::X25519Legacy);
+        let claims = Fixture::new().claims;
+
+        // 1. Any new seal attempt under X25519Legacy MUST fail closed!
+        assert!(matches!(
+            seal(
+                &signer,
+                claims.clone(),
+                legacy_pins.clone(),
+                b"must not seal legacy"
+            ),
+            Err(EnvelopeError::Rejected)
+        ));
+
+        // 2. Synthesize an archived pre-C2 X25519Legacy CHWGCE01 envelope via internal helper
+        //    and verify the FULL historical recovery path INCLUDING response wrapping for BOTH roles.
+        let historical_plaintext = b"archived pre-C2 classical X25519Legacy CI failure artifact";
+        let archived = seal_with_suite(
+            &signer,
+            claims.clone(),
+            legacy_pins.clone(),
+            historical_plaintext,
+            KemSuite::X25519Legacy,
+        )
+        .unwrap();
+
+        let env = authenticate(
+            &archived.manifest,
+            &archived.ciphertext,
+            &claims,
+            &legacy_pins,
+            signer.public().as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(env.suite().unwrap(), KemSuite::X25519Legacy);
+
+        let gate = acu.unwrap_for_authorized_release(&env).unwrap();
+        for (role, response_key, destination_key, request_digest) in [
+            (
+                Destination::Recipient,
+                &recipient_response,
+                &recipient,
+                [0x21; 32],
+            ),
+            (
+                Destination::Archive,
+                &archive_response,
+                &archive,
+                [0x22; 32],
+            ),
+        ] {
+            // Historical recovery response wrapping under the archived envelope's legacy pin:
+            let wrapped_response = gate.wrap_response(&env, role, request_digest).unwrap();
+            assert_eq!(wrapped_response.enc.suite(), KemSuite::X25519Legacy);
+            assert_eq!(wrapped_response.enc.as_bytes().len(), X25519_KEY_BYTES);
+
+            // Negative checks on historical response unwrap: wrong digest / wrong role fail closed.
+            assert!(
+                response_key
+                    .open_gate_from_verified_grant(&env, [0x99; 32], &wrapped_response)
+                    .is_err()
+            );
+            let other_response_key = match role {
+                Destination::Recipient => &archive_response,
+                Destination::Archive => &recipient_response,
+            };
+            assert!(
+                other_response_key
+                    .open_gate_from_verified_grant(&env, request_digest, &wrapped_response)
+                    .is_err()
+            );
+
+            // Authorized recipient/archive unwraps the response-wrapped gate and opens historical plaintext.
+            let delivered_gate = response_key
+                .open_gate_from_verified_grant(&env, request_digest, &wrapped_response)
+                .unwrap();
+            let recovered = destination_key.open(&env, &delivered_gate).unwrap();
+            assert_eq!(&*recovered, historical_plaintext);
         }
     }
 }
