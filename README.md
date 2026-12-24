@@ -36,6 +36,8 @@ cargo run --locked --manifest-path examples/permission-to-act/Cargo.toml -- --pr
 
 Watch for **one flash**. The receiver rejects a changed command, accepts the original and then refuses the same signed bytes after a process restart. It records the request ID on disk before acting. If it crashes between those steps, the action can be lost. That is the trade-off for refusing a second attempt.
 
+**Investigating a missing receipt?** [Audit a field request offline](examples/permission-to-act/AUDIT.md). Verify who signed the package, who approved it and what the device reported. Compare the evidence with another reviewer without sharing a private key.
+
 On the hardware bench, the Raspberry Pi 5 makes the decision. The [Pico 2 W](examples/pico2w-indicator/) displays the result over USB. You can also [save a receipt fingerprint and check it against Cloudflare Artifacts](examples/field-receipts/).
 
 ## Post-quantum support

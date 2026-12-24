@@ -47,13 +47,22 @@ fn hash(b: &[u8]) -> String {
     hex::encode(Sha256::digest(b))
 }
 fn read(path: &Path) -> Result<Vec<u8>> {
-    let meta = path.symlink_metadata()?;
+    use rustix::fs::{Mode, OFlags, open};
+    // Trust the parent directory. Check the opened leaf, with no symlink
+    // traversal or blocking FIFO open between metadata and the bounded read.
+    if !path.symlink_metadata()?.is_file() {
+        return Err("expected regular input".into());
+    }
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
+    let file = fs::File::from(open(path, flags, Mode::empty())?);
+    let meta = file.metadata()?;
     if !meta.is_file() || meta.len() > 65536 {
         return Err("expected small regular input".into());
     }
     use std::io::Read;
     let mut out = Vec::new();
-    fs::File::open(path)?.take(65537).read_to_end(&mut out)?;
+    file.take(65537).read_to_end(&mut out)?;
     if out.len() > 65536 {
         return Err("input grew beyond limit".into());
     }
@@ -350,7 +359,11 @@ fn apply(dir: &Path, input: &Path, output: &Path, sink: Output<'_>) -> Result<u8
 
 mod inspect;
 
-pub const COMMANDS: &str = "provision, prepare, enroll, pack, approve, approve-pi, approve-pico, apply, apply-pi, apply-pico, verify, inspect, inspect-json";
+pub fn invalid_audit() -> u8 {
+    inspect::audit::run(&[])
+}
+
+pub const COMMANDS: &str = "provision, prepare, enroll, pack, approve, approve-pi, approve-pico, apply, apply-pi, apply-pico, verify, inspect, inspect-json, audit-json";
 
 pub fn run(args: &[String]) -> Result<u8> {
     let v: Vec<_> = args.iter().map(String::as_str).collect();
@@ -415,6 +428,7 @@ pub fn run(args: &[String]) -> Result<u8> {
                 *mode == "inspect-json",
             );
         }
+        ["audit-json", args @ ..] => return Ok(inspect::audit::run(args)),
         ["verify", dir, input, receipt] => {
             let dir = Path::new(dir);
             let raw = read(Path::new(receipt))?;
