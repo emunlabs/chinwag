@@ -50,6 +50,7 @@ pub enum AttemptError {
     Io,
     Refusal,
     Verify,
+    Oversized,
 }
 
 impl std::fmt::Display for AttemptError {
@@ -69,6 +70,7 @@ impl std::fmt::Display for AttemptError {
             AttemptError::Io => "attempt journal io failed",
             AttemptError::Refusal => "attempt refusal rejected",
             AttemptError::Verify => "attempt reply rejected",
+            AttemptError::Oversized => "attempt record exceeds 64 KiB cap",
         })
     }
 }
@@ -829,9 +831,14 @@ fn valid_ray(ray: &str) -> bool {
 fn valid_refusal(status: u16, code: &str) -> bool {
     matches!(
         (status, code),
-        (400, "claim_malformed" | "claim_overflow")
-            | (401, "claim_signature" | "claim_actor")
-            | (403, "claim_policy")
+        (
+            400,
+            "claim_malformed" | "claim_overflow" | "malformed" | "oversized"
+        ) | (
+            401,
+            "claim_signature" | "claim_actor" | "bad_signature" | "actor_mismatch"
+        ) | (403, "claim_policy" | "unauthorized")
+            | (413, "oversized" | "claim_overflow")
             | (
                 409,
                 "claim_state_changed"
@@ -841,6 +848,9 @@ fn valid_refusal(status: u16, code: &str) -> bool {
                     | "claim_retired"
                     | "claim_revision"
                     | "claim_nonce_conflict"
+                    | "replay"
+                    | "expired"
+                    | "duplicate_actor"
             )
     )
 }

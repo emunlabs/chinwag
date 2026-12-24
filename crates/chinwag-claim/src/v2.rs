@@ -177,6 +177,8 @@ pub struct ClaimReceiptUnsignedV2 {
     pub request_sha256: String,
     /// Lowercase 64-char hex `chinwag_pqc::key_id_v1("ml-dsa-65", coordinator_pubkey)`.
     pub coordinator_key_id: String,
+    /// Authenticated disposition bound under the coordinator's ML-DSA-65 signature (closes ALISTAIR M-7).
+    pub disposition: ReportedDispositionV2,
 }
 
 impl ClaimReceiptUnsignedV2 {
@@ -215,6 +217,7 @@ impl ClaimReceiptUnsignedV2 {
         field(&mut out, "expiry", &self.expiry.to_string());
         field(&mut out, "request_sha256", &self.request_sha256);
         field(&mut out, "coordinator_key_id", &self.coordinator_key_id);
+        field(&mut out, "disposition", self.disposition.label());
         Ok(out)
     }
 
@@ -397,6 +400,15 @@ pub enum ReportedDispositionV2 {
     OutcomeResolution,
 }
 
+impl ReportedDispositionV2 {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FreshlyStored => "freshly_stored",
+            Self::OutcomeResolution => "outcome_resolution",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReplyEnvelopeV2 {
@@ -525,6 +537,10 @@ pub fn parse_claim_reply_v2(
     let receipt_json = String::from_utf8(receipt_bytes).map_err(|_| ClaimError::Malformed)?;
     let receipt = parse_signed_receipt_v2(receipt_json.as_bytes())?;
     receipt.verify_binding(expected, actor, coordinator)?;
+    // ALISTAIR M-7: envelope disposition MUST equal the coordinator-signed receipt disposition!
+    if envelope.disposition != receipt.receipt.disposition {
+        return Err(ClaimError::Signature);
+    }
     let inner = AuthenticatedReplyV2 {
         receipt_json_sha256: sha256(receipt_json.as_bytes()),
         receipt,
@@ -579,6 +595,7 @@ fn require_key_id(
 pub fn issue_receipt_v2(
     request: &SignedClaimRequestV2,
     coordinator_seed: &MlDsa65Seed,
+    disposition: ReportedDispositionV2,
 ) -> Result<SignedClaimReceiptV2, ClaimError> {
     let coord_pk = coordinator_seed.verifying_key();
     ClaimReceiptUnsignedV2 {
@@ -592,6 +609,7 @@ pub fn issue_receipt_v2(
         expiry: request.request.expiry,
         request_sha256: request.request_sha256_hex()?,
         coordinator_key_id: encode_hex(&coord_pk.key_id()),
+        disposition,
     }
     .sign(coordinator_seed)
 }
@@ -645,7 +663,8 @@ mod tests {
         assert!(prepared.request_json().len() <= MAX_JSON_BYTES_V2);
         assert!(prepared.request_b64url().len() <= MAX_ENCODED_CLAIM_B64URL_BYTES);
 
-        let receipt = issue_receipt_v2(&signed, &coord_seed).unwrap();
+        let receipt =
+            issue_receipt_v2(&signed, &coord_seed, ReportedDispositionV2::FreshlyStored).unwrap();
         let receipt_json = serde_json::to_vec(&receipt).unwrap();
         assert!(receipt_json.len() <= MAX_JSON_BYTES_V2);
 
@@ -654,6 +673,21 @@ mod tests {
         assert!(reply_wire.len() <= MAX_REPLY_BODY_BYTES_V2);
         let reply_b64 = URL_SAFE_NO_PAD.encode(&reply_wire);
         assert!(reply_b64.len() <= MAX_ENCODED_REPLY_B64URL_BYTES);
+
+        // ALISTAIR M-7: on-path promotion of Historical -> FreshlyStored MUST fail closed!
+        let hist_receipt = issue_receipt_v2(
+            &signed,
+            &coord_seed,
+            ReportedDispositionV2::OutcomeResolution,
+        )
+        .unwrap();
+        let hist_json = serde_json::to_vec(&hist_receipt).unwrap();
+        let forged_promotion =
+            encode_claim_reply_v2(ReportedDispositionV2::FreshlyStored, &hist_json).unwrap();
+        assert_eq!(
+            parse_claim_reply_v2(&forged_promotion, &signed, &actor_pk, &coord_pk),
+            Err(ClaimError::Signature)
+        );
 
         let parsed = parse_claim_reply_v2(&reply_wire, &signed, &actor_pk, &coord_pk).unwrap();
         let ParsedClaimReplyV2::FreshlyStored(fresh) = parsed else {

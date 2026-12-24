@@ -12,7 +12,7 @@
 
 use std::cell::Cell;
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -195,9 +195,36 @@ impl AttemptJournalV2 {
         let Some(file) = self.open_record()? else {
             return Ok(None);
         };
-        let bytes = read_capped(file)?;
+        let bytes = read_capped_v2(file)?;
         let validated = validate_record_v2(&bytes, &self.binding)?;
         Ok(Some(validated.into_attempt(sha256(&bytes), &self.binding)))
+    }
+
+    /// Returns the exact persisted outer reply wire bytes (`<= 24 KiB`) for a verified attempt
+    /// so cross-crate consumers can verify byte-for-byte recovery after journal reopen (Codex M-01).
+    pub fn stored_reply_wire_bytes(
+        &self,
+        attempt: &ArmedAttemptV2,
+    ) -> Result<Option<Vec<u8>>, AttemptError> {
+        self.ensure_open()?;
+        self.require_same_binding(attempt)?;
+        let file = self.open_record()?.ok_or(AttemptError::Stale)?;
+        let bytes = read_capped_v2(file)?;
+        if sha256(&bytes) != attempt.fingerprint {
+            return Err(AttemptError::Stale);
+        }
+        let current = validate_record_v2(&bytes, &self.binding)?;
+        if current.phase != AttemptPhase::Verified {
+            return Ok(None);
+        }
+        let reply_b64 = current
+            .disk
+            .reply_body_b64url
+            .as_deref()
+            .ok_or(AttemptError::Corrupt)?;
+        decode_b64url_canonical(reply_b64)
+            .map(Some)
+            .map_err(|_| AttemptError::Corrupt)
     }
 
     pub fn stored_outcome(
@@ -207,7 +234,7 @@ impl AttemptJournalV2 {
         self.ensure_open()?;
         self.require_same_binding(attempt)?;
         let file = self.open_record()?.ok_or(AttemptError::Stale)?;
-        let bytes = read_capped(file)?;
+        let bytes = read_capped_v2(file)?;
         if sha256(&bytes) != attempt.fingerprint {
             return Err(AttemptError::Stale);
         }
@@ -683,6 +710,29 @@ fn to_record_bytes_v2(record: &DiskRecordV2) -> Result<Vec<u8>, AttemptError> {
     Ok(bytes)
 }
 
+fn read_capped_v2(mut file: File) -> Result<Vec<u8>, AttemptError> {
+    let stat = fstat(&file).map_err(|_| AttemptError::Io)?;
+    inspect_file(&file, true)?;
+    if stat.st_size <= 0 {
+        return Err(AttemptError::Corrupt);
+    }
+    if stat.st_size as u64 > MAX_RECORD_BYTES {
+        return Err(AttemptError::Oversized);
+    }
+    let mut bytes = Vec::with_capacity(stat.st_size as usize);
+    Read::by_ref(&mut file)
+        .take(MAX_RECORD_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| AttemptError::Io)?;
+    if bytes.len() as u64 > MAX_RECORD_BYTES {
+        return Err(AttemptError::Oversized);
+    }
+    if bytes.len() != stat.st_size as usize {
+        return Err(AttemptError::Corrupt);
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -743,10 +793,36 @@ mod tests {
         .unwrap();
         let prepared = PreparedClaimV2::from_signed(signed.clone(), &actor_pk).unwrap();
 
-        let receipt = issue_receipt_v2(&signed, &coord_seed).unwrap();
+        let receipt =
+            issue_receipt_v2(&signed, &coord_seed, ReportedDispositionV2::FreshlyStored).unwrap();
         let receipt_json = serde_json::to_vec(&receipt).unwrap();
         let reply_wire =
             encode_claim_reply_v2(ReportedDispositionV2::FreshlyStored, &receipt_json).unwrap();
+
+        // H-3 / M-01 cross-crate golden-vector verification against swarm-coordinator-do output!
+        if let Ok(golden_path) = std::env::var("CHINWAG_CHECK08_GOLDEN_IN") {
+            let golden_raw = std::fs::read_to_string(&golden_path).unwrap();
+            let golden: serde_json::Value = serde_json::from_str(&golden_raw).unwrap();
+            let do_req_bytes =
+                decode_b64url_canonical(golden["request_json_b64url"].as_str().unwrap()).unwrap();
+            let do_fresh_reply =
+                decode_b64url_canonical(golden["fresh_reply_b64url"].as_str().unwrap()).unwrap();
+            let do_replay_reply =
+                decode_b64url_canonical(golden["replay_reply_b64url"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                encode_hex(&sha256(&do_req_bytes)),
+                golden["request_json_sha256"].as_str().unwrap()
+            );
+            assert_eq!(do_req_bytes, prepared.request_json().as_bytes());
+            assert_eq!(do_fresh_reply, reply_wire);
+            let parsed_fresh =
+                parse_claim_reply_v2(&do_fresh_reply, &signed, &actor_pk, &coord_pk).unwrap();
+            assert!(matches!(parsed_fresh, ParsedClaimReplyV2::FreshlyStored(_)));
+            let parsed_replay =
+                parse_claim_reply_v2(&do_replay_reply, &signed, &actor_pk, &coord_pk).unwrap();
+            assert!(matches!(parsed_replay, ParsedClaimReplyV2::Historical(_)));
+            eprintln!("CHECK_08_CROSS_CRATE_GOLDEN_BYTE_MATCH_OK");
+        }
 
         {
             let mut journal = AttemptJournalV2::open(dir.path(), binding.clone()).unwrap();
@@ -775,6 +851,13 @@ mod tests {
         assert_eq!(
             loaded.prepared().request_sha256(),
             prepared.request_sha256()
+        );
+        assert_eq!(
+            reopened
+                .stored_reply_wire_bytes(&loaded)
+                .unwrap()
+                .as_deref(),
+            Some(reply_wire.as_slice())
         );
         let outcome = reopened.stored_outcome(&loaded).unwrap().unwrap();
         match outcome {
@@ -822,7 +905,7 @@ mod tests {
             Err(AttemptError::Binding)
         );
 
-        // Oversized record (+1 byte beyond 64 KiB) rejected on load
+        // Oversized record (+1 byte beyond 64 KiB) rejected with distinct Oversized error (M-8)!
         std::fs::write(
             dir.path().join(RECORD_NAME),
             vec![b' '; (MAX_RECORD_BYTES + 1) as usize],
@@ -833,7 +916,30 @@ mod tests {
             std::fs::Permissions::from_mode(0o600),
         )
         .unwrap();
-        let journal = AttemptJournalV2::open(dir.path(), binding).unwrap();
-        assert_eq!(journal.load().unwrap_err(), AttemptError::Corrupt);
+        let journal = AttemptJournalV2::open(dir.path(), binding.clone()).unwrap();
+        assert_eq!(journal.load().unwrap_err(), AttemptError::Oversized);
+
+        // M-8: DO refusal codes (`replay`, `oversized`, `actor_mismatch`) map cleanly to Refused!
+        let ref_dir = private_dir();
+        let signed = ClaimRequestUnsignedV2 {
+            claim_id: encode_hex(&[0xab; 32]),
+            actor_key_id: encode_hex(&actor_seed.verifying_key().key_id()),
+            session: encode_hex(&[0xbc; 32]),
+            nonce: encode_hex(&[0xcd; 32]),
+            pr: Pr::Pr01,
+            files: vec!["crates/chinwag-claim/src/v2.rs".into()],
+            expected_revision: 0,
+            issued: 1_798_000_000,
+            expiry: 1_798_000_120,
+        }
+        .sign(&actor_seed)
+        .unwrap();
+        let prepared = PreparedClaimV2::from_signed(signed, &actor_seed.verifying_key()).unwrap();
+        let mut rj = AttemptJournalV2::open(ref_dir.path(), binding).unwrap();
+        let mut armed = rj.arm(&prepared).unwrap();
+        rj.note_unknown(&mut armed).unwrap();
+        rj.note_refused(&mut armed, 409, "replay", "ray-do-409")
+            .unwrap();
+        assert_eq!(armed.phase(), AttemptPhase::Refused);
     }
 }
