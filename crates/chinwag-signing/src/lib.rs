@@ -63,6 +63,11 @@ impl std::error::Error for Error {}
 mod proof;
 pub use proof::GitNamespaceProof;
 
+pub mod mldsa65_attestation;
+pub use mldsa65_attestation::{
+    GIT_ATTESTATION_ROLE, GIT_ATTESTATION_SCHEMA_V2, GitAttestationError, GitCommitAttestationV2,
+};
+
 /// Validate the existing supported SSH signing principal grammar without key generation.
 #[cfg(unix)]
 pub fn validate_principal(value: &str) -> Result<(), Error> {
