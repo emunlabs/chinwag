@@ -103,13 +103,18 @@ fn actual_history_dispatch_is_bounded_approved_immutable_and_isolated() {
             .status
             .success()
     );
-    let linked = temp.path().join("linked.jsonl");
-    std::os::unix::fs::symlink(&source, &linked).unwrap();
+    // A rejection must be attributable to the symlink, not the invalid event.
+    fs::write(&source, format!("{event}\n")).unwrap();
     assert!(
-        !run(&["history", "inspect", linked.to_str().unwrap()])
+        run(&["history", "inspect", source.to_str().unwrap()])
             .status
             .success()
     );
+    let linked = temp.path().join("linked.jsonl");
+    std::os::unix::fs::symlink(&source, &linked).unwrap();
+    let refused = run(&["history", "inspect", linked.to_str().unwrap()]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("namespace leaf"));
     fs::write(&source, format!("{event}\n{event}\n")).unwrap();
     assert!(
         !run(&["history", "inspect", source.to_str().unwrap()])
