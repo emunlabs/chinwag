@@ -98,7 +98,9 @@ mod tests {
     use super::*;
     #[test]
     fn rejects_symlink_ancestors_and_fifo_without_blocking() {
-        let base = PathBuf::from(std::env::var("TMPDIR").expect("owned TMPDIR required"));
+        let base = PathBuf::from(std::env::var("TMPDIR").expect("owned TMPDIR required"))
+            .canonicalize()
+            .expect("physical test directory");
         let dir = base.join(format!("namespace-test-{}", std::process::id()));
         mkdir_private(&dir).unwrap();
         let real = dir.join("physical");

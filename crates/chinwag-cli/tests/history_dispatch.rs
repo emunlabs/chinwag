@@ -9,7 +9,10 @@ fn run(args: &[&str]) -> std::process::Output {
 }
 #[test]
 fn actual_history_dispatch_is_bounded_approved_immutable_and_isolated() {
-    let temp = tempfile::tempdir().unwrap();
+    // macOS may expose TMPDIR through /var -> /private/var. Use the real
+    // parent for the positive fixture and test explicit aliases below.
+    let parent = std::env::temp_dir().canonicalize().unwrap();
+    let temp = tempfile::tempdir_in(parent).unwrap();
     let root = temp.path().join("dataset");
     fs::create_dir(&root).unwrap();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
@@ -100,13 +103,18 @@ fn actual_history_dispatch_is_bounded_approved_immutable_and_isolated() {
             .status
             .success()
     );
-    let linked = temp.path().join("linked.jsonl");
-    std::os::unix::fs::symlink(&source, &linked).unwrap();
+    // A rejection must be attributable to the symlink, not the invalid event.
+    fs::write(&source, format!("{event}\n")).unwrap();
     assert!(
-        !run(&["history", "inspect", linked.to_str().unwrap()])
+        run(&["history", "inspect", source.to_str().unwrap()])
             .status
             .success()
     );
+    let linked = temp.path().join("linked.jsonl");
+    std::os::unix::fs::symlink(&source, &linked).unwrap();
+    let refused = run(&["history", "inspect", linked.to_str().unwrap()]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("namespace leaf"));
     fs::write(&source, format!("{event}\n{event}\n")).unwrap();
     assert!(
         !run(&["history", "inspect", source.to_str().unwrap()])
