@@ -45,6 +45,8 @@ pub mod bus_state;
 #[cfg(target_os = "macos")]
 pub mod bus_store;
 #[cfg(target_os = "macos")]
+pub mod bus_v4;
+#[cfg(target_os = "macos")]
 pub mod bus_wait_cli;
 #[cfg(target_os = "macos")]
 pub mod bus_wait_core;

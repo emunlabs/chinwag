@@ -3048,6 +3048,9 @@ fn sign_structured_bus_message(
         digest_sha256: digest_hex,
         pubkey_ed25519: Some(pubkey_hex),
         signature_ed25519: None,
+        sig_version: None,
+        sender_key_id_mldsa65: None,
+        signature_mldsa65_b64url: None,
         sig_verified: false,
     };
     let payload = canonical_bus_signing_payload(&msg);

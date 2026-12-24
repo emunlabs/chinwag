@@ -248,6 +248,9 @@ mod tests {
             digest_sha256: String::new(),
             pubkey_ed25519: Some(public.clone()),
             signature_ed25519: None,
+            sig_version: None,
+            sender_key_id_mldsa65: None,
+            signature_mldsa65_b64url: None,
             sig_verified: true,
         };
         message.digest_sha256 = message_digest(&message);

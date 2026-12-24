@@ -12,8 +12,10 @@ name = "chinwag"
 path = "src/main.rs"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+base64 = "=0.22.1"
 chinwag-cleanroom-vm = { path = "../chinwag-cleanroom-vm" }
 chinwag-host-process = { path = "../chinwag-host-process" }
+chinwag-pqc = { path = "../chinwag-pqc" }
 hex = "=0.4.3"
 chinwag-swarm = { path = "../chinwag-swarm", version = "=0.0.1" }
 iroh = { version = "=1.4.1", default-features = false, features = ["tls-aws-lc-rs"] }
