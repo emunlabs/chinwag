@@ -85,6 +85,17 @@ impl AuditResult {
 /// Read the enrollment, exact request and up to 64 signed reports.
 /// Use independently trusted keys and a stable directory. Non-UTF-8 paths
 /// produce the same redacted error as invalid evidence.
+///
+/// ```
+/// use chinwag_audit::{audit, Finding};
+/// use std::path::Path;
+/// let case = Path::new("tests/case");
+/// let review = audit(&case.join("trust"), &case.join("request.json"),
+///                    &[&case.join("replay.json")]);
+/// assert_eq!(review.finding(), Finding::Consumed);
+/// assert!(review.provenance_verified());
+/// assert_eq!(review.json()["retry_allowed"], false);
+/// ```
 pub fn audit(trust: &Path, request: &Path, reports: &[&Path]) -> AuditResult {
     if reports.len() > device::LIMIT {
         return audit_args(&[]);
