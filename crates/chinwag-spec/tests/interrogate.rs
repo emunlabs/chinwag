@@ -576,12 +576,15 @@ fn report_json_shape_is_stable_for_the_workbench() {
     assert_eq!(json["blueprint"]["roles"][0]["slot"], "co_architect");
     assert_eq!(json["blueprint"]["roles"][2]["tool"], "Codex CLI");
     assert_eq!(json["blueprint"]["roles"].as_array().unwrap().len(), 4);
-    let keys: Vec<&str> = json
+    let mut keys: Vec<&str> = json
         .as_object()
         .unwrap()
         .keys()
         .map(String::as_str)
         .collect();
+    // Feature unification may enable serde_json/preserve_order. Check the
+    // complete field set independently of the object's iteration order.
+    keys.sort_unstable();
     assert_eq!(
         keys,
         [
