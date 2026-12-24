@@ -51,7 +51,13 @@ fn read(path: &Path) -> Result<Vec<u8>> {
     if !meta.is_file() || meta.len() > 65536 {
         return Err("expected small regular input".into());
     }
-    Ok(fs::read(path)?)
+    use std::io::Read;
+    let mut out = Vec::new();
+    fs::File::open(path)?.take(65537).read_to_end(&mut out)?;
+    if out.len() > 65536 {
+        return Err("input grew beyond limit".into());
+    }
+    Ok(out)
 }
 fn wire<T: Serialize>(x: &T) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(x)?)
@@ -74,6 +80,11 @@ fn check<T: Serialize>(signed: &Signed<T>, pin: &Path) -> Result<bool> {
 }
 fn check_bytes<T: Serialize>(signed: &Signed<T>, pin: &[u8]) -> Result<bool> {
     let pk = VerifyingKey::<MlDsa65>::from_public_key_der(pin).map_err(|_| "invalid pin")?;
+    // A report has one wire spelling. Alternate hex case must not make a
+    // second distinct observation out of a copy of a genuine receipt.
+    if signed.signature.bytes().any(|ch| ch.is_ascii_uppercase()) {
+        return Ok(false);
+    }
     let Ok(raw) = hex::decode(&signed.signature) else {
         return Ok(false);
     };
@@ -118,33 +129,70 @@ fn identity(dir: &Path, key: &SigningKey<MlDsa65>) -> Result<Identity> {
         binding,
     })
 }
-fn provision(root: &Path, target: &str) -> Result<()> {
+fn prepare(root: &Path, target: &str) -> Result<()> {
     name(target)?;
     let mkdir = |path: &Path| fs::DirBuilder::new().mode(0o700).create(path);
     mkdir(root)?;
-    for role in ["builder", "approver", "device", "auditor"] {
+    for role in ["builder", "approver", "pins", "auditor"] {
         mkdir(&root.join(role))?;
     }
-    for (role, recipients) in [
-        ("builder", &["approver", "device"][..]),
-        ("approver", &["device"][..]),
-        ("device", &["auditor"][..]),
-    ] {
+    for role in ["builder", "approver"] {
         let sk = SigningKey::<MlDsa65>::generate();
         ledger::new_file(&root.join(role).join("secret.key"), sk.as_seed().as_slice())?;
         let der = sk
             .verifying_key()
             .to_public_key_der()
             .map_err(|_| "public key")?;
-        for to in recipients {
-            ledger::new_file(&root.join(to).join(format!("{role}.pub")), der.as_bytes())?;
+        ledger::new_file(
+            &root.join("pins").join(format!("{role}.pub")),
+            der.as_bytes(),
+        )?;
+        if role == "builder" {
+            ledger::new_file(&root.join("approver/builder.pub"), der.as_bytes())?;
         }
     }
-    for role in ["device", "auditor"] {
-        ledger::new_file(&root.join(role).join("target"), target.as_bytes())?
+    for role in ["pins", "auditor"] {
+        ledger::new_file(&root.join(role).join("target"), target.as_bytes())?;
     }
-    let d = root.join("device");
-    ledger::init_bound(&d, &identity(&d, &key(&d)?)?.binding)?;
+    Ok(())
+}
+
+// Supply the pins over a previously authenticated channel. Never import a secret.
+fn enroll(dir: &Path, pins: &Path, public: &Path) -> Result<()> {
+    let target = String::from_utf8(read(&pins.join("target"))?)?;
+    name(&target)?;
+    let builder = read(&pins.join("builder.pub"))?;
+    let approver = read(&pins.join("approver.pub"))?;
+    let parse = |bytes: &[u8]| {
+        VerifyingKey::<MlDsa65>::from_public_key_der(bytes).map_err(|_| "invalid role pin")
+    };
+    if parse(&builder)? == parse(&approver)? {
+        return Err("expected separate role pins".into());
+    }
+    fs::DirBuilder::new().mode(0o700).create(dir)?;
+    ledger::new_file(&dir.join("target"), target.as_bytes())?;
+    ledger::new_file(&dir.join("builder.pub"), &builder)?;
+    ledger::new_file(&dir.join("approver.pub"), &approver)?;
+    let key = SigningKey::<MlDsa65>::generate();
+    let der = key
+        .verifying_key()
+        .to_public_key_der()
+        .map_err(|_| "device key")?;
+    // Publishing may fail if an auditor pin already exists. Leave no private
+    // signing key or usable journal in that case. Never reuse a partial kit.
+    ledger::new_file(public, der.as_bytes())?;
+    ledger::new_file(&dir.join("secret.key"), key.as_seed().as_slice())?;
+    ledger::init_bound(dir, &identity(dir, &key)?.binding)?;
+    Ok(())
+}
+
+fn provision(root: &Path, target: &str) -> Result<()> {
+    prepare(root, target)?;
+    enroll(
+        &root.join("device"),
+        &root.join("pins"),
+        &root.join("auditor/device.pub"),
+    )?;
     println!("Test roles created for {target}. Keep the three secret keys private.");
     Ok(())
 }
@@ -170,17 +218,16 @@ fn approve(output: &str, dir: &Path, target: &str, package: &Path, out: &Path) -
             package_sha256: hash(&wire(&package)?),
         },
     )?;
+    let request = Request {
+        package,
+        authorization,
+    };
+    ledger::new_file(out, &wire(&request)?)?;
     println!(
         "Test {output} for {} on {target} · 10 minutes",
-        package.data.action
+        request.package.data.action
     );
-    ledger::new_file(
-        out,
-        &wire(&Request {
-            package,
-            authorization,
-        })?,
-    )
+    Ok(())
 }
 
 fn valid_window(a: &Authorization, t: u64) -> bool {
@@ -254,6 +301,8 @@ fn decide(dir: &Path, identity: &Identity, b: &[u8], sink: Output<'_>) -> Result
             Err(_) => (4, "HELD LED OUTCOME UNKNOWN".into()),
         });
     }
+    #[cfg(test)]
+    interruption::observe_simulation(dir)?;
     Ok((0, format!("SIMULATED {action}")))
 }
 
@@ -284,13 +333,18 @@ fn apply(dir: &Path, input: &Path, output: &Path, sink: Output<'_>) -> Result<u8
     Ok(code)
 }
 
-pub const COMMANDS: &str =
-    "provision, pack, approve, approve-pi, approve-pico, apply, apply-pi, apply-pico, verify";
+mod inspect;
+
+pub const COMMANDS: &str = "provision, prepare, enroll, pack, approve, approve-pi, approve-pico, apply, apply-pi, apply-pico, verify, inspect, inspect-json";
 
 pub fn run(args: &[String]) -> Result<u8> {
     let v: Vec<_> = args.iter().map(String::as_str).collect();
     match v.as_slice() {
         ["provision", dir, target] => provision(Path::new(dir), target)?,
+        ["prepare", dir, target] => prepare(Path::new(dir), target)?,
+        ["enroll", dir, pins, public] => {
+            enroll(Path::new(dir), Path::new(pins), Path::new(public))?
+        }
         ["pack", dir, l @ ("1" | "2"), out] => {
             let package = sign(
                 &key(Path::new(dir))?,
@@ -333,6 +387,19 @@ pub fn run(args: &[String]) -> Result<u8> {
                 Output::Pico(port),
             );
         }
+        [
+            mode @ ("inspect" | "inspect-json"),
+            dir,
+            input,
+            receipts @ ..,
+        ] => {
+            return inspect::run(
+                Path::new(dir),
+                Path::new(input),
+                receipts,
+                *mode == "inspect-json",
+            );
+        }
         ["verify", dir, input, receipt] => {
             let dir = Path::new(dir);
             let raw = read(Path::new(receipt))?;
@@ -344,6 +411,8 @@ pub fn run(args: &[String]) -> Result<u8> {
             {
                 return Err("receipt verification failed".into());
             }
+            name(&r.data.device)?;
+            inspect::known_decision(&r.data.decision)?;
             println!(
                 "VERIFIED {} · {} · SHA256 {}",
                 r.data.device,
@@ -359,6 +428,9 @@ pub fn run(args: &[String]) -> Result<u8> {
     }
     Ok(0)
 }
+#[cfg(test)]
+mod interruption;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -199,6 +199,8 @@ fn main() -> ExitCode {
             if matches!(
                 mode.as_str(),
                 "provision"
+                    | "prepare"
+                    | "enroll"
                     | "pack"
                     | "approve"
                     | "approve-pi"
@@ -207,6 +209,8 @@ fn main() -> ExitCode {
                     | "apply-pi"
                     | "apply-pico"
                     | "verify"
+                    | "inspect"
+                    | "inspect-json"
             ) =>
         {
             match field::run(&args) {
