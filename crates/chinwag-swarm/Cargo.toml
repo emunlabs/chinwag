@@ -8,8 +8,10 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+base64 = "=0.22.1"
 blake3 = "=1.8.7"
 chinwag-claim = { path = "../chinwag-claim" }
+chinwag-pqc = { path = "../chinwag-pqc" }
 crc = "=3.4.0"
 getrandom = "=0.3.4"
 hex = "=0.4.3"
