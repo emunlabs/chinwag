@@ -1105,6 +1105,7 @@ fn p0_adversarial_writer_recorded_before_ack_replays_original_without_effects() 
     let journal_directory = fixture.root.path.join("journal");
     let journal_path = journal_directory.join(AUTHORITATIVE_JOURNAL_FILE_NAME);
     let recorded_bytes = std::fs::read(&journal_path).unwrap();
+    let recorded_count = journal.records().count();
     drop(journal);
 
     let mut reopened = fixture.journal();
@@ -1135,11 +1136,38 @@ fn p0_adversarial_writer_recorded_before_ack_replays_original_without_effects() 
         proof.committed_postimage_sha256(),
         &Sha256Digest::of(&successor).0
     );
+    // Replay finishes the pending acknowledgment, preserving the original
+    // proof and the byte-for-byte journal prefix. No new write or projection.
+    let mut acknowledged = recorded.clone();
+    acknowledged.state = WriteOperationState::Acknowledged;
+    assert_eq!(reopened.records().count(), recorded_count + 1);
     assert_eq!(
         reopened.latest(workspace, source, operation),
-        Some(&recorded)
+        Some(&acknowledged)
     );
-    assert_eq!(std::fs::read(&journal_path).unwrap(), recorded_bytes);
+    let ack_bytes = std::fs::read(&journal_path).unwrap();
+    assert!(ack_bytes.starts_with(&recorded_bytes));
+    assert!(ack_bytes.len() > recorded_bytes.len());
+    drop(reopened);
+
+    // Once acknowledged, reopening the journal must leave all bytes alone.
+    let mut again = fixture.journal();
+    assert_eq!(
+        again.latest(workspace, source, operation),
+        Some(&acknowledged)
+    );
+    let duplicate = commit_task_write(
+        &context,
+        &mut again,
+        &fixture.request,
+        &[],
+        || panic!("acknowledged replay must not refresh authority"),
+        |_, _, _| panic!("acknowledged replay must not stage or replace again"),
+        |_| panic!("acknowledged replay must not project again"),
+    )
+    .unwrap();
+    assert_eq!(duplicate, WriterWriteOutcome::DuplicateRecorded(proof));
+    assert_eq!(std::fs::read(&journal_path).unwrap(), ack_bytes);
     assert_eq!(fixture.bytes(), successor);
     let replay_metadata = std::fs::metadata(&canonical).unwrap();
     assert_eq!(replay_metadata.dev(), successor_metadata.dev());

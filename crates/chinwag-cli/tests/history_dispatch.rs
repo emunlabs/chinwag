@@ -9,7 +9,10 @@ fn run(args: &[&str]) -> std::process::Output {
 }
 #[test]
 fn actual_history_dispatch_is_bounded_approved_immutable_and_isolated() {
-    let temp = tempfile::tempdir().unwrap();
+    // macOS may expose TMPDIR through /var -> /private/var. Use the real
+    // parent for the positive fixture and test explicit aliases below.
+    let parent = std::env::temp_dir().canonicalize().unwrap();
+    let temp = tempfile::tempdir_in(parent).unwrap();
     let root = temp.path().join("dataset");
     fs::create_dir(&root).unwrap();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
