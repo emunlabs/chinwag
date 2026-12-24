@@ -209,7 +209,19 @@ fn main() -> ExitCode {
         [mode, ..]
             if matches!(
                 mode.as_str(),
-                "provision"
+                "v2-provision"
+                    | "v2-prepare"
+                    | "v2-enroll"
+                    | "v2-pin"
+                    | "v2-disconnect"
+                    | "v2-queue"
+                    | "v2-approve"
+                    | "v2-begin"
+                    | "v2-issue"
+                    | "v2-revoke"
+                    | "v2-sync"
+                    | "v2-drain"
+                    | "provision"
                     | "prepare"
                     | "enroll"
                     | "pack"
