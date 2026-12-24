@@ -111,7 +111,7 @@ impl Summary {
                 self.claimed_output.unwrap_or("UNKNOWN")
             ),
             "Claimed target".into(),
-            self.claimed_target.as_deref().unwrap_or("UNKNOWN").into(),
+            self.claimed_target.as_deref().unwrap_or("[unknown]").into(),
             "Claimed expiry (Unix seconds)".into(),
             self.claimed_expiry_unix
                 .map_or_else(|| "UNKNOWN".into(), |t| t.to_string()),
@@ -316,6 +316,17 @@ mod tests {
             assert_eq!(s.finding(), "MISSING");
             assert!(s.text().lines().all(|l| l.len() <= 32));
         }
+        // Brackets cannot occur in a valid target, while UNKNOWN is a legal name.
+        assert!(
+            inspect("approve", "UNKNOWN")?
+                .text()
+                .contains("Claimed target\nUNKNOWN\n")
+        );
+        assert!(
+            inspect("approve", "")?
+                .text()
+                .contains("Claimed target\n[unknown]\n")
+        );
         for bad in [
             "unit-a\nRETRY",
             "\x1b[31m",
