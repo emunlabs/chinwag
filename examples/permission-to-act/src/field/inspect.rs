@@ -3,6 +3,8 @@
 use super::*;
 use std::collections::BTreeSet;
 
+pub(super) mod audit;
+
 const LIMIT: usize = 64;
 #[derive(Default, Debug, Serialize)]
 struct Summary {
@@ -143,14 +145,29 @@ pub(super) fn known_decision(decision: &str) -> Result<()> {
 }
 
 fn collect(dir: &Path, request: &Path, reports: &[&str]) -> Result<Summary> {
+    summarize(
+        String::from_utf8(read(&dir.join("target"))?)?,
+        read(&dir.join("device.pub"))?,
+        read(request)?,
+        reports,
+        |_| true,
+    )
+}
+
+// Both readers verify exactly the bytes they summarize. The historical audit
+// also checks the request and its correspondence to output-specific reports.
+fn summarize(
+    target: String,
+    pin: Vec<u8>,
+    raw: Vec<u8>,
+    reports: &[&str],
+    consistent: impl Fn(&str) -> bool,
+) -> Result<Summary> {
     if reports.len() > LIMIT {
         return Err("too many reports".into());
     }
-    let target = String::from_utf8(read(&dir.join("target"))?)?;
     name(&target)?;
-    let pin = read(&dir.join("device.pub"))?;
     VerifyingKey::<MlDsa65>::from_public_key_der(&pin).map_err(|_| "invalid device pin")?;
-    let raw = read(request)?;
     // Never echo arbitrary request strings. Hash the exact bytes, even for a refusal.
     let mut s = Summary {
         device: target,
@@ -185,6 +202,7 @@ fn collect(dir: &Path, request: &Path, reports: &[&str]) -> Result<Summary> {
             || !check_bytes(&r, &pin)?
             || r.data.device != s.device
             || r.data.request_sha256 != s.request_sha256
+            || !consistent(&r.data.decision)
         {
             return Err("invalid report binding".into());
         }

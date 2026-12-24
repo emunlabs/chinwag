@@ -211,6 +211,7 @@ fn main() -> ExitCode {
                     | "verify"
                     | "inspect"
                     | "inspect-json"
+                    | "audit-json"
             ) =>
         {
             match field::run(&args) {
