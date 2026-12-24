@@ -8,6 +8,7 @@
 
 pub mod jcs;
 pub mod mrkdwn;
+pub mod pqc_v2;
 pub mod signing;
 pub mod types;
 
