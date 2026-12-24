@@ -591,6 +591,63 @@ impl ReleaseTransitionGate {
     }
 }
 
+/// Emits a dual-signed `RELEASE_BUILT` bus message carrying BOTH legacy `Ed25519`
+/// (`chinwag-bus-sig-v2`) AND `ML-DSA-65` (`chinwag-bus-sig-v4`) signatures so legacy
+/// Node 2 `tracker.sh` readers AND upgraded PQC v4 readers can both verify the build
+/// announcement during the Node 1 -> Node 2 transition window without deadlock (`CHWG-PQC-01` #10).
+#[allow(clippy::too_many_arguments)]
+pub fn emit_dual_signed_release_built(
+    seq: u64,
+    ts_unix: u64,
+    ts_iso: impl Into<String>,
+    sender_actor: impl Into<String>,
+    host: &str,
+    release_sha: &str,
+    ed25519_secret: &iroh::SecretKey,
+    mldsa65_seed: &MlDsa65Seed,
+) -> Result<BusMessage, BusV4Error> {
+    if release_sha.len() != 40
+        || !release_sha
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        || host.trim().is_empty()
+        || host.chars().any(char::is_control)
+    {
+        return Err(BusV4Error::Malformed);
+    }
+    let sender = sender_actor.into();
+    let parsed_actor = ActorAddress::parse(&sender).map_err(|_| BusV4Error::InvalidActor)?;
+    let sender_cast = parsed_actor.seat().to_owned();
+    let ed_pub_hex = hex::encode(ed25519_secret.public().as_bytes());
+    let mut msg = BusMessage {
+        id: String::new(),
+        seq,
+        ts_unix,
+        ts_iso: ts_iso.into(),
+        room: "#all".into(),
+        sender,
+        sender_cast,
+        sender_endpoint_id: ed_pub_hex.clone(),
+        to: Some("@ALL".into()),
+        task_id: Some("CHWG-PQC-01".into()),
+        body: format!("event=RELEASE_BUILT\nhost={host}\nrelease_sha={release_sha}"),
+        digest_sha256: String::new(),
+        pubkey_ed25519: Some(ed_pub_hex),
+        signature_ed25519: None,
+        sig_version: None,
+        sender_key_id_mldsa65: None,
+        signature_mldsa65_b64url: None,
+        sig_verified: false,
+    };
+    msg.digest_sha256 = message_digest(&msg);
+    msg.id = format!("bus-{}-{}", msg.ts_unix, &msg.digest_sha256[..8]);
+    let ed_payload = crate::bus_wait_message::signing_payload(&msg);
+    let ed_sig = ed25519_secret.sign(ed_payload.as_bytes());
+    msg.signature_ed25519 = Some(hex::encode(ed_sig.to_bytes()));
+    sign_bus_message_v4(&mut msg, mldsa65_seed)?;
+    Ok(msg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1176,5 +1233,85 @@ mod tests {
             delivered_ids.len(),
             batches_observed
         );
+    }
+
+    #[test]
+    fn check_11_h2_ed25519_strip_no_poisoning_and_dual_release_built() {
+        let ed_sk = SecretKey::from_bytes(&[0x55; 32]);
+        let pqc_seed = MlDsa65Seed::from_bytes([0x66; 32]).unwrap();
+        let pqc_pk = pqc_seed.verifying_key();
+        let roster = make_verified_roster(
+            vec![("INFRAJR", &pqc_pk, 1_798_000_000, 1_900_000_000)],
+            1_900_000_000,
+        );
+
+        let dual_msg = emit_dual_signed_release_built(
+            201,
+            TEST_NOW,
+            "2026-12-24T20:15:00Z",
+            "INFRAJR#5b7a79c5635207d8287ece79686f4ec2",
+            "node-1-studio",
+            "e683469b34b57d8889080baaa3e729002984ad35",
+            &ed_sk,
+            &pqc_seed,
+        )
+        .unwrap();
+        assert!(dual_msg.pubkey_ed25519.is_some());
+        assert!(dual_msg.signature_ed25519.is_some());
+        assert_eq!(dual_msg.sig_version.as_deref(), Some(BUS_SIG_V4_DOMAIN));
+        // Explicitly verify the legacy Ed25519 transition signature too!
+        let ed_sig_bytes: [u8; 64] = hex::decode(dual_msg.signature_ed25519.as_deref().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let ed_payload = crate::bus_wait_message::signing_payload(&dual_msg);
+        ed_sk
+            .public()
+            .verify(
+                ed_payload.as_bytes(),
+                &iroh::Signature::from_bytes(&ed_sig_bytes),
+            )
+            .unwrap();
+
+        // On-path relay strips legacy Ed25519 fields from the dual-signed v4 message:
+        let mut stripped_v4 = dual_msg.clone();
+        stripped_v4.pubkey_ed25519 = None;
+        stripped_v4.signature_ed25519 = None;
+
+        // Stripped v4 still passes StrictPqcOnly AND DualTransition!
+        verify_bus_message_policy(&stripped_v4, &roster, BusV4Policy::StrictPqcOnly, TEST_NOW)
+            .unwrap();
+        verify_bus_message_policy(&stripped_v4, &roster, BusV4Policy::DualTransition, TEST_NOW)
+            .unwrap();
+
+        // ALISTAIR H-2 strip closure: ingesting stripped_v4 first and then genuine dual_msg
+        // (or vice versa) MUST collapse cleanly to ExactReplay — ZERO ConflictingOriginal poisoning!
+        assert!(same_immutable_original(&stripped_v4, &dual_msg));
+        assert!(same_immutable_original(&dual_msg, &stripped_v4));
+
+        let mut ingress = BoundedIngress::new(IngressLimits::default());
+        let mut sink = MemSink {
+            next_seq: 0,
+            stored: BTreeMap::new(),
+        };
+        let mut effects = NoopEffects;
+        let first = ingress
+            .ingest(&stripped_v4, &mut sink, &mut effects)
+            .unwrap();
+        assert_eq!(first, IngressOutcome::Stored { local_sequence: 1 });
+        let second = ingress.ingest(&dual_msg, &mut sink, &mut effects).unwrap();
+        assert_eq!(second, IngressOutcome::ExactReplay { local_sequence: 1 });
+
+        // Forged v4 signature on the same ID MUST STILL produce ConflictingOriginal!
+        let mut forged_v4 = stripped_v4.clone();
+        let mut sig = forged_v4.signature_mldsa65_b64url.unwrap().into_bytes();
+        sig[0] = if sig[0] == b'A' { b'B' } else { b'A' };
+        forged_v4.signature_mldsa65_b64url = Some(String::from_utf8(sig).unwrap());
+        assert!(!same_immutable_original(&stripped_v4, &forged_v4));
+        assert_eq!(
+            ingress.ingest(&forged_v4, &mut sink, &mut effects),
+            Err(IngressError::ConflictingOriginal)
+        );
+        eprintln!("CHECK_11_H2_STRIP_AND_DUAL_RELEASE_BUILT_OK");
     }
 }

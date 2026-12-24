@@ -15,6 +15,7 @@ pub mod room_binding;
 pub mod room_wire;
 pub mod signed_hpke;
 pub mod transport;
+pub mod transport_pqc;
 
 use identity::Identity;
 use iroh::{
