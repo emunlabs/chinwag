@@ -11,6 +11,8 @@ targets = [
   "aarch64-unknown-linux-gnu",
   "x86_64-unknown-linux-gnu",
   "x86_64-pc-windows-msvc",
+  "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-musl",
   "wasm32-unknown-unknown",
 ]
 all-features = true
@@ -63,3 +65,12 @@ unmaintained = "workspace"
 
 [bans]
 wildcards = "deny"
+# CHWG-PQC-01 Wave 1D (Check #6): Ban classical ring TLS provider & OpenSSL-licensed aws-lc-fips-sys;
+# defeat silent iroh presets.rs:66-75 tls-ring feature unification downgrade.
+deny = [
+  { crate = "aws-lc-fips-sys", reason = "Carries AND OpenSSL SPDX license; forbidden under deny.toml" },
+  { crate = "ring", reason = "CHWG-PQC-01 bans ring TLS provider in favor of explicit aws-lc-rs =1.20.0 (X25519MLKEM768)" },
+]
+features = [
+  { crate = "iroh", deny = ["tls-ring"] },
+]

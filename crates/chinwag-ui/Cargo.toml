@@ -25,6 +25,10 @@ default = ["server"]
 server = [
   "dioxus/server",
   "dep:reqwest",
+  "dep:rustls",
+  "dep:webpki-roots",
+  "dep:aws-lc-rs",
+  "dep:aws-lc-sys",
   "dep:axum",
   "dep:getrandom",
   "dep:libc",
@@ -41,7 +45,11 @@ serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-reqwest = { version = "=0.12.28", default-features = false, features = ["json", "rustls-tls"], optional = true }
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"], optional = true }
+rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"], optional = true }
+webpki-roots = { version = "=1.0.11", optional = true }
+aws-lc-rs = { version = "=1.20.0", optional = true }
+aws-lc-sys = { version = "=0.48.0", optional = true }
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"], optional = true }
 getrandom = { version = "=0.3.4", optional = true }
 # `bundled` compiles the SQLite amalgamation so the credit ledger never depends on a system library.

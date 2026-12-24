@@ -48,7 +48,17 @@ impl Http {
         let mut authorization = reqwest::header::HeaderValue::from_str(&header)
             .map_err(|_| "invalid credential encoding")?;
         authorization.set_sensitive(true);
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| "HTTP TLS configuration unavailable")?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         let client = reqwest::blocking::Client::builder()
+            .tls_backend_preconfigured(tls)
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()

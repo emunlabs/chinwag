@@ -560,7 +560,17 @@ impl SecretBroker {
     }
 
     fn build(store: SecretStore, transport: Transport) -> Result<Self, SecretStoreError> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| SecretStoreError::RequestFailed)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         let http = reqwest::Client::builder()
+            .use_preconfigured_tls(tls)
             .redirect(reqwest::redirect::Policy::none())
             .https_only(transport == Transport::HttpsOnly)
             .timeout(Duration::from_secs(15))
