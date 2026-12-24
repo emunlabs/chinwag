@@ -3130,6 +3130,9 @@ pub fn send_bus_message_sync(
         digest_sha256: digest,
         pubkey_ed25519: None,
         signature_ed25519: None,
+        sig_version: None,
+        sender_key_id_mldsa65: None,
+        signature_mldsa65_b64url: None,
         sig_verified: false,
     };
     sign_bus_message(&mut msg, &signing_secret);
@@ -5191,6 +5194,9 @@ mod tests {
             digest_sha256: "ab".repeat(32),
             pubkey_ed25519: None,
             signature_ed25519: None,
+            sig_version: None,
+            sender_key_id_mldsa65: None,
+            signature_mldsa65_b64url: None,
             sig_verified: false,
         };
         sign_bus_message(&mut msg, &secret);
@@ -5286,6 +5292,9 @@ mod tests {
             digest_sha256: "deadbeef".repeat(8),
             pubkey_ed25519: None,
             signature_ed25519: None,
+            sig_version: None,
+            sender_key_id_mldsa65: None,
+            signature_mldsa65_b64url: None,
             sig_verified: false,
         };
         sign_bus_message(&mut msg, &secret);
@@ -5524,6 +5533,9 @@ mod tests {
             digest_sha256: String::new(),
             pubkey_ed25519: None,
             signature_ed25519: None,
+            sig_version: None,
+            sender_key_id_mldsa65: None,
+            signature_mldsa65_b64url: None,
             sig_verified: false,
         };
         message.digest_sha256 = compute_message_digest(
@@ -5666,6 +5678,9 @@ mod tests {
                 digest_sha256: "deadbeef".repeat(8),
                 pubkey_ed25519: None,
                 signature_ed25519: None,
+                sig_version: None,
+                sender_key_id_mldsa65: None,
+                signature_mldsa65_b64url: None,
                 sig_verified: false,
             };
             sign_bus_message(&mut msg, &secret);
@@ -5740,6 +5755,9 @@ mod tests {
             digest_sha256: "beefcafe".repeat(8),
             pubkey_ed25519: None,
             signature_ed25519: None,
+            sig_version: None,
+            sender_key_id_mldsa65: None,
+            signature_mldsa65_b64url: None,
             sig_verified: false,
         };
         sign_bus_message(&mut msg, &secret);

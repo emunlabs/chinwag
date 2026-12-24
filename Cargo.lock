@@ -898,6 +898,7 @@ dependencies = [
 name = "chinwag-cli"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
  "chinwag-cleanroom-vm",
  "chinwag-confirmed-initial-private",
@@ -905,6 +906,7 @@ dependencies = [
  "chinwag-history-archive",
  "chinwag-host-process",
  "chinwag-mcp-private-anchored",
+ "chinwag-pqc",
  "chinwag-signing",
  "chinwag-slack-contract",
  "chinwag-snapshot-read-owner-private",
@@ -1036,7 +1038,7 @@ dependencies = [
  "blake3",
  "getrandom 0.4.3",
  "hex",
- "hpke 0.15.1",
+ "hpke",
  "ml-dsa",
  "ml-kem",
  "rand_core 0.10.1",

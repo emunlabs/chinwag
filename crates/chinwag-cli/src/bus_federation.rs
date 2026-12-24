@@ -29,6 +29,12 @@ pub struct BusMessage {
     pub pubkey_ed25519: Option<String>,
     #[serde(default)]
     pub signature_ed25519: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sig_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_key_id_mldsa65: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_mldsa65_b64url: Option<String>,
     #[serde(default)]
     pub sig_verified: bool,
 }
@@ -50,6 +56,9 @@ pub fn same_immutable_original(left: &BusMessage, right: &BusMessage) -> bool {
 struct OriginalWitnesses<'a> {
     public_key: Option<&'a str>,
     signature: Option<&'a str>,
+    sig_version: Option<&'a str>,
+    sender_key_id_mldsa65: Option<&'a str>,
+    signature_mldsa65_b64url: Option<&'a str>,
     sender_endpoint_id: &'a str,
     digest: &'a str,
 }
@@ -58,6 +67,9 @@ impl<'a> From<&'a BusMessage> for OriginalWitnesses<'a> {
         Self {
             public_key: message.pubkey_ed25519.as_deref(),
             signature: message.signature_ed25519.as_deref(),
+            sig_version: message.sig_version.as_deref(),
+            sender_key_id_mldsa65: message.sender_key_id_mldsa65.as_deref(),
+            signature_mldsa65_b64url: message.signature_mldsa65_b64url.as_deref(),
             sender_endpoint_id: &message.sender_endpoint_id,
             digest: &message.digest_sha256,
         }
@@ -74,6 +86,12 @@ impl ConstantTimeEq for OriginalWitnesses<'_> {
     fn ct_eq(&self, other: &Self) -> Choice {
         optional_witness_eq(self.public_key, other.public_key)
             & optional_witness_eq(self.signature, other.signature)
+            & optional_witness_eq(self.sig_version, other.sig_version)
+            & optional_witness_eq(self.sender_key_id_mldsa65, other.sender_key_id_mldsa65)
+            & optional_witness_eq(
+                self.signature_mldsa65_b64url,
+                other.signature_mldsa65_b64url,
+            )
             & self
                 .sender_endpoint_id
                 .as_bytes()
@@ -207,6 +225,9 @@ struct SignedContent {
     body: String,
     public_key: Option<String>,
     signature: Option<String>,
+    sig_version: Option<String>,
+    sender_key_id_mldsa65: Option<String>,
+    signature_mldsa65_b64url: Option<String>,
     sender_endpoint_id: String,
     message_digest: String,
 }
@@ -228,6 +249,9 @@ impl SignedContent {
         OriginalWitnesses {
             public_key: self.public_key.as_deref(),
             signature: self.signature.as_deref(),
+            sig_version: self.sig_version.as_deref(),
+            sender_key_id_mldsa65: self.sender_key_id_mldsa65.as_deref(),
+            signature_mldsa65_b64url: self.signature_mldsa65_b64url.as_deref(),
             sender_endpoint_id: &self.sender_endpoint_id,
             digest: &self.message_digest,
         }
@@ -242,6 +266,9 @@ impl SignedContent {
             body: message.body.clone(),
             public_key: message.pubkey_ed25519.clone(),
             signature: message.signature_ed25519.clone(),
+            sig_version: message.sig_version.clone(),
+            sender_key_id_mldsa65: message.sender_key_id_mldsa65.clone(),
+            signature_mldsa65_b64url: message.signature_mldsa65_b64url.clone(),
             sender_endpoint_id: message.sender_endpoint_id.clone(),
             message_digest: message.digest_sha256.clone(),
         }
@@ -257,6 +284,9 @@ impl SignedContent {
             message.body.as_str(),
             message.pubkey_ed25519.as_deref().unwrap_or(""),
             message.signature_ed25519.as_deref().unwrap_or(""),
+            message.sig_version.as_deref().unwrap_or(""),
+            message.sender_key_id_mldsa65.as_deref().unwrap_or(""),
+            message.signature_mldsa65_b64url.as_deref().unwrap_or(""),
             message.sender_endpoint_id.as_str(),
             message.digest_sha256.as_str(),
         ]
@@ -283,6 +313,9 @@ impl SignedContent {
             message.digest_sha256.as_str(),
             message.pubkey_ed25519.as_deref().unwrap_or(""),
             message.signature_ed25519.as_deref().unwrap_or(""),
+            message.sig_version.as_deref().unwrap_or(""),
+            message.sender_key_id_mldsa65.as_deref().unwrap_or(""),
+            message.signature_mldsa65_b64url.as_deref().unwrap_or(""),
         ]
         .iter()
         .try_fold(
@@ -425,6 +458,9 @@ mod tests {
             digest_sha256: "unsigned digest metadata".into(),
             pubkey_ed25519: Some("opaque-key-witness".into()),
             signature_ed25519: Some("opaque-signature-witness".into()),
+            sig_version: None,
+            sender_key_id_mldsa65: None,
+            signature_mldsa65_b64url: None,
             sig_verified: false,
         }
     }

@@ -788,6 +788,9 @@ fn build_and_verify_beacon_bus_message(
         digest_sha256,
         pubkey_ed25519: None,
         signature_ed25519: None,
+        sig_version: None,
+        sender_key_id_mldsa65: None,
+        signature_mldsa65_b64url: None,
         sig_verified: false,
     };
 

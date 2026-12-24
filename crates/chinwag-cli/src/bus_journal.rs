@@ -215,6 +215,9 @@ mod tests {
             digest_sha256: "digest witness".into(),
             pubkey_ed25519: Some("opaque public key witness".into()),
             signature_ed25519: Some("opaque signature witness".into()),
+            sig_version: None,
+            sender_key_id_mldsa65: None,
+            signature_mldsa65_b64url: None,
             sig_verified: false,
         }
     }

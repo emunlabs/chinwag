@@ -190,6 +190,16 @@ impl Cursor {
     ) -> Result<bool, String> {
         self.scan_limited(rows, grant, now, 16, 250 * 1024, verified)
     }
+    #[cfg(test)]
+    pub(crate) fn scan_with_verifier(
+        &mut self,
+        rows: &[BusMessage],
+        grant: &HostGrant,
+        now: u64,
+        verified: impl FnMut(&BusMessage) -> bool,
+    ) -> Result<bool, String> {
+        self.scan_checked(rows, grant, now, verified)
+    }
     fn scan_limited(
         &mut self,
         rows: &[BusMessage],
