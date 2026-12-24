@@ -190,15 +190,20 @@ impl Cursor {
     ) -> Result<bool, String> {
         self.scan_limited(rows, grant, now, 16, 250 * 1024, verified)
     }
-    #[cfg(test)]
-    pub(crate) fn scan_with_verifier(
+    /// Production policy-aware scan path (`CHWG-PQC-01` Wave 2 Check #7):
+    /// verifies each row against a root-verified `VerifiedOfflineRoster` under
+    /// `BusV4Policy::{DualTransition, StrictPqcOnly}` without any `#[cfg(test)]` seam.
+    pub fn scan_with_v4_policy(
         &mut self,
         rows: &[BusMessage],
         grant: &HostGrant,
+        roster: &chinwag_pqc::trust::VerifiedOfflineRoster,
+        policy: crate::bus_v4::BusV4Policy,
         now: u64,
-        verified: impl FnMut(&BusMessage) -> bool,
     ) -> Result<bool, String> {
-        self.scan_checked(rows, grant, now, verified)
+        self.scan_checked(rows, grant, now, |message| {
+            crate::bus_v4::verify_bus_message_policy(message, roster, policy, now).is_ok()
+        })
     }
     fn scan_limited(
         &mut self,

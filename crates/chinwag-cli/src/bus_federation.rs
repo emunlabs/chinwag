@@ -25,9 +25,9 @@ pub struct BusMessage {
     pub task_id: Option<String>,
     pub body: String,
     pub digest_sha256: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pubkey_ed25519: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature_ed25519: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sig_version: Option<String>,

@@ -444,6 +444,8 @@ impl OfflineRosterBundleV2 {
                     generation: entry.generation,
                     pubkey: pk,
                     key_id: kid,
+                    not_before_unix: entry.not_before_unix,
+                    not_after_unix: entry.not_after_unix,
                 },
             );
         }
@@ -451,6 +453,7 @@ impl OfflineRosterBundleV2 {
         Ok(VerifiedOfflineRoster {
             roster_epoch: bundle.roster_epoch,
             min_roster_epoch: bundle.min_roster_epoch,
+            expires_at_unix: bundle.expires_at_unix,
             bound_release_artifact_sha256: bundle.bound_release_artifact_sha256,
             preauthorized_successor,
             revoked_ids,
@@ -466,6 +469,8 @@ pub struct VerifiedRoleKey {
     pub generation: u32,
     pub pubkey: MlDsa65PublicKey,
     pub key_id: [u8; 32],
+    pub not_before_unix: u64,
+    pub not_after_unix: u64,
 }
 
 /// Cold-cache-safe verified roster state. Never constructible without root verification.
@@ -473,6 +478,7 @@ pub struct VerifiedRoleKey {
 pub struct VerifiedOfflineRoster {
     pub roster_epoch: u64,
     pub min_roster_epoch: u64,
+    pub expires_at_unix: u64,
     pub bound_release_artifact_sha256: Option<String>,
     pub preauthorized_successor: Option<SlhDsa192sPublicKey>,
     pub revoked_ids: BTreeSet<[u8; 32]>,
