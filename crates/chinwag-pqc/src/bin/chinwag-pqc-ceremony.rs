@@ -60,6 +60,12 @@ fn is_valid_ident_segment(s: &str) -> bool {
 /// longest existing ancestor (catching symlinks, `//`, and `..` traversal), and rebuilding clean
 /// lexical components.
 fn normalize_path_for_guard(path: &Path) -> Result<PathBuf, String> {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "REFUSED: parent-directory traversal ('..') is forbidden in ceremony paths: {}",
+            path.display()
+        ));
+    }
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -67,10 +73,16 @@ fn normalize_path_for_guard(path: &Path) -> Result<PathBuf, String> {
             .map_err(|e| format!("failed to resolve current_dir: {e}"))?
             .join(path)
     };
+    if abs.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "REFUSED: parent-directory traversal ('..') is forbidden in ceremony paths: {}",
+            abs.display()
+        ));
+    }
 
     let mut existing = abs.clone();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() && fs::symlink_metadata(&existing).is_err() {
+    while fs::symlink_metadata(&existing).is_err() {
         let Some(name) = existing.file_name() else {
             break;
         };
@@ -79,7 +91,14 @@ fn normalize_path_for_guard(path: &Path) -> Result<PathBuf, String> {
             break;
         }
     }
-    let base = fs::canonicalize(&existing).unwrap_or(existing);
+    // Fail closed if canonicalization of the longest existing ancestor fails (closes ALISTAIR R1).
+    let base = fs::canonicalize(&existing).map_err(|e| {
+        format!(
+            "REFUSED: failed to canonicalize ancestor {} for {}: {e}",
+            existing.display(),
+            path.display()
+        )
+    })?;
     let mut joined = base;
     for seg in tail.into_iter().rev() {
         joined.push(seg);
@@ -90,7 +109,7 @@ fn normalize_path_for_guard(path: &Path) -> Result<PathBuf, String> {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
-                clean.pop();
+                return Err("REFUSED: unexpected parent-directory component after canonicalization".to_owned());
             }
             other => clean.push(other.as_os_str()),
         }
@@ -180,7 +199,7 @@ fn read_0600_root_sk_nofollow(path: &Path) -> Result<Zeroizing<Vec<u8>>, String>
     if !meta.is_file()
         || meta.uid() != euid
         || meta.nlink() != 1
-        || (meta.mode() & 0o077) != 0
+        || (meta.mode() & 0o777) != 0o600
         || meta.len() != SLH_DSA_192S_SK_BYTES as u64
     {
         return Err(format!(
@@ -271,6 +290,7 @@ fn cmd_init_root(args: &[String]) -> Result<String, String> {
         seats.push(("WORKHORSE".to_owned(), "bus_signing".to_owned()));
     }
     let mut unique_seats: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut unique_seed_filenames: BTreeSet<String> = BTreeSet::new();
     for (seat, role) in &seats {
         if !is_valid_ident_segment(seat) || !is_valid_ident_segment(role) {
             return Err(format!(
@@ -280,8 +300,32 @@ fn cmd_init_root(args: &[String]) -> Result<String, String> {
         if !unique_seats.insert((seat.clone(), role.clone())) {
             return Err(format!("ERR: duplicate --seat '{seat}:{role}'"));
         }
+        let seed_filename = format!("{}_{}.seed", seat.to_ascii_lowercase(), role.to_ascii_lowercase());
+        if !unique_seed_filenames.insert(seed_filename.clone()) {
+            return Err(format!(
+                "ERR: colliding seed filename '{seed_filename}' across --seat flags"
+            ));
+        }
     }
     refuse_live_signing_dir(&out_dir, allow_live)?;
+    if let Ok(meta) = fs::symlink_metadata(&out_dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "REFUSED: --out-dir must not be a symlink: {}",
+            out_dir.display()
+        ));
+    }
+    let seeds_dir = out_dir.join("seat-seeds");
+    refuse_live_signing_dir(&seeds_dir, allow_live)?;
+    if let Ok(meta) = fs::symlink_metadata(&seeds_dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "REFUSED: derived seat-seeds directory must not be a symlink: {}",
+            seeds_dir.display()
+        ));
+    }
 
     // Generate all keys, pin, and signed roster in memory and self-verify BEFORE writing any file!
     let root_a = SlhDsa192sSigningKey::generate()
@@ -308,7 +352,7 @@ fn cmd_init_root(args: &[String]) -> Result<String, String> {
     for (seat, role) in &seats {
         let seed =
             MlDsa65Seed::generate().map_err(|e| format!("ML-DSA-65 seed generation failed: {e}"))?;
-        let seed_filename = format!("{}_{}.seed", seat.to_ascii_lowercase(), role);
+        let seed_filename = format!("{}_{}.seed", seat.to_ascii_lowercase(), role.to_ascii_lowercase());
         entries.push(
             RosterEntryV2::new(seat, role, 1, &seed.verifying_key(), issued, expires)
                 .map_err(|e| format!("build roster entry failed: {e}"))?,
@@ -350,7 +394,6 @@ fn cmd_init_root(args: &[String]) -> Result<String, String> {
     fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("chmod 0700 {}: {e}", out_dir.display()))?;
 
-    let seeds_dir = out_dir.join("seat-seeds");
     fs::create_dir_all(&seeds_dir)
         .map_err(|e| format!("create seat-seeds dir {}: {e}", seeds_dir.display()))?;
     #[cfg(unix)]
@@ -829,11 +872,45 @@ mod tests {
 
         assert!(refuse_live_signing_dir(&fake_live.join("out"), false).is_err());
         assert!(refuse_live_signing_dir(&symlink_to_live.join("out"), false).is_err());
+        assert!(refuse_live_signing_dir(&symlink_to_live.join("missing").join("..").join("x"), false).is_err());
         assert!(refuse_live_signing_dir(Path::new("/tmp//.chinwag//signing/x"), false).is_err());
         assert!(refuse_live_signing_dir(Path::new("/tmp/owner_ed25519"), false).is_err());
         assert!(refuse_live_signing_dir(&fake_live.join("out"), true).is_ok());
 
-        // Dangling symlink output refused by atomic O_CREAT|O_EXCL|O_NOFOLLOW
+        // Pre-existing symlinked seat-seeds directory & colliding seat filenames MUST fail before writing!
+        let sym_out = tmp.path().join("sym-seeds-parent");
+        fs::create_dir_all(&sym_out).unwrap();
+        symlink(&fake_live, sym_out.join("seat-seeds")).unwrap();
+        assert!(
+            dispatch(&s(&[
+                "init-root",
+                "--out-dir",
+                sym_out.to_str().unwrap(),
+                "--release-sha256",
+                TEST_SHA,
+            ]))
+            .is_err()
+        );
+        assert!(!sym_out.join("root-a.sk").exists());
+
+        let collide_out = tmp.path().join("collide");
+        assert!(
+            dispatch(&s(&[
+                "init-root",
+                "--out-dir",
+                collide_out.to_str().unwrap(),
+                "--release-sha256",
+                TEST_SHA,
+                "--seat",
+                "A_B:C",
+                "--seat",
+                "A:B_C",
+            ]))
+            .is_err()
+        );
+        assert!(!collide_out.exists());
+
+        // Exact 0600 mode check rejects 0700 & 0644 on root-sk!
         let dir = tmp.path().join("custody");
         dispatch(&s(&[
             "init-root",
@@ -848,7 +925,6 @@ mod tests {
         symlink(dir.join("nonexistent-target"), &dangling).unwrap();
         assert!(write_new_file_atomic_nofollow(&dangling, b"{}", 0o644).is_err());
 
-        // Loose 0644 root-sk and symlink root-sk MUST be refused by rotate-roster!
         let sk_symlink = dir.join("root-a-link.sk");
         symlink(dir.join("root-a.sk"), &sk_symlink).unwrap();
         assert!(read_0600_root_sk_nofollow(&sk_symlink).is_err());
@@ -857,5 +933,10 @@ mod tests {
         fs::copy(dir.join("root-a.sk"), &loose_sk).unwrap();
         fs::set_permissions(&loose_sk, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(read_0600_root_sk_nofollow(&loose_sk).is_err());
+
+        let exec_sk = dir.join("exec.sk");
+        fs::copy(dir.join("root-a.sk"), &exec_sk).unwrap();
+        fs::set_permissions(&exec_sk, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(read_0600_root_sk_nofollow(&exec_sk).is_err());
     }
 }
