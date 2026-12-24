@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod v2;
+
 use std::cell::Cell;
 use std::fs::File;
 use std::io::{Read, Write};
