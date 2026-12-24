@@ -4,7 +4,7 @@ use serde_json::json;
 use std::{
     fs::{self, File, OpenOptions},
     os::unix::fs::OpenOptionsExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -15,9 +15,12 @@ struct Fixture {
 
 impl Fixture {
     fn new(label: &str, body: &str) -> Self {
+        // Stage one compares link counts on every ancestor. Sibling directory
+        // churn under the OS temp root can preempt the digest check we exercise.
+        // Use the same private test parent as stage1_exec, preserving overrides.
         let base = chinwag_test_fixtures::serialized_namespace(
             "CHINWAG_STAGE1_BUILD_FIXTURES",
-            &std::env::temp_dir(),
+            Path::new(env!("CARGO_TARGET_TMPDIR")),
         );
         let base = base.as_path();
         assert!(base.is_absolute());
