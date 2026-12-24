@@ -23,6 +23,8 @@ struct Summary {
     held: usize,
     #[serde(skip)]
     held_after_claim: usize,
+    #[serde(skip)]
+    report_hashes: BTreeSet<String>,
     simulated: usize,
     host_observations: usize,
 }
@@ -190,10 +192,9 @@ fn summarize(
         s.claimed_target = name(&a.target).is_ok().then_some(a.target);
         s.claimed_expiry_unix = Some(a.expires);
     }
-    let mut seen = BTreeSet::new();
     for file in reports {
         let bytes = read(Path::new(file))?;
-        if !seen.insert(hash(&bytes)) {
+        if !s.report_hashes.insert(hash(&bytes)) {
             s.duplicates += 1;
             continue;
         }
