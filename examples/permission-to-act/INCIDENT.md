@@ -15,6 +15,8 @@ First, pretend the original receipt is still in transit. Give the auditor only t
 
 Look for `CONSUMED` and `Physical outcome UNKNOWN` in the text, and `"retry_allowed":false` in JSON. The receiver says it already recorded the ID. A crash immediately before the effect and one immediately after it can produce the same replay decision.
 
+For independent verification of the builder and approver as well as the device, use [the offline audit](AUDIT.md). Preserve all reports and compare the evidence inventory when handing the case to another operator.
+
 Now let the delayed original arrive. Verify it against the same request, then include it twice to model a duplicate copy.
 
 ```sh

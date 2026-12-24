@@ -161,7 +161,18 @@ fn rehearse(slow: bool) -> Result<()> {
     Ok(())
 }
 fn main() -> ExitCode {
-    let args: Vec<_> = env::args().skip(1).collect();
+    let mut words = env::args_os().skip(1).peekable();
+    let audit = words.peek().is_some_and(|mode| mode == "audit-json");
+    let Ok(args) = words
+        .map(|w| w.into_string())
+        .collect::<std::result::Result<Vec<_>, _>>()
+    else {
+        if audit {
+            return ExitCode::from(field::invalid_audit());
+        }
+        eprintln!("Expected UTF-8 arguments");
+        return ExitCode::from(4);
+    };
     match args.as_slice() {
         [mode] if mode == "init" => match ledger::init(Path::new(".")) {
             Ok(()) => ExitCode::SUCCESS,
@@ -211,6 +222,7 @@ fn main() -> ExitCode {
                     | "verify"
                     | "inspect"
                     | "inspect-json"
+                    | "audit-json"
             ) =>
         {
             match field::run(&args) {

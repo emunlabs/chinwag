@@ -31,7 +31,7 @@ Substitute your account, pinned hostname and two local SSH paths. The Linux host
 
 1. A one-byte change produces a signed package-signature refusal.
 2. The original produces one signed simulated acceptance. A new process with the same ledger refuses a replay.
-3. The Mac rejects an edited receipt and a genuine receipt paired with the wrong request.
+3. The Mac rejects an edited receipt and a genuine receipt paired with the wrong request. The [offline audit](AUDIT.md) checks all three roles and rejects the changed request even though the receiver signed its refusal.
 4. Two processes compete for a second approval. Exactly one accepts. Both reports verify.
 5. Removing the disposable claim files while retaining the journal head produces a signed hold. Never perform this step on a real ledger.
 
@@ -41,6 +41,6 @@ OpenSSH protects the Mac-to-Pi hop with hybrid ML-KEM-768/X25519 key establishme
 
 The application signs the package, grant and receipt with ML-DSA-65. The Pi generates its own signing key. The Mac sends the builder and approver public keys and receives the Pi's public key over separate SSH connections to the same pinned host. This enrollment trusts the SSH host pin. A compromised host could substitute keys or alter the journal. Files at rest and downstream links are outside the encrypted hop.
 
-For a later offline review, preserve the enrolled device name and public key separately from the reports. A reviewer needs a trusted copy of that enrollment or an independently verified fingerprint. A checksum bundled with a new key and reports cannot establish who supplied the key. The script uses disposable directories and does not archive an enrollment or evidence bundle.
+For a later offline review, preserve the trusted target and device public key separately from the reports. A full audit also needs the builder and approver public keys. Authenticate the enrollment independently. The script uses disposable directories and does not archive any files.
 
 The receiver relies on the Pi's wall clock and surviving ledger. The exercise has no secure boot, hardware key custody, key rotation, live revocation or protection against complete state rollback. Read the [incident walkthrough](INCIDENT.md) for the separate containment simulations. The [mutual TLS example](../mutual-transport/) runs independently in memory. The original film predates this encrypted bench.

@@ -99,6 +99,8 @@ Stop here and check the proposed action in the JSON. It should say `LIGHT 1`. If
 
 The first report says SIMULATED LIGHT 1. The second says REPLAY. Both can carry valid device signatures. A verified refusal is still a refusal. Keep the kit outside your repository. Test keys are private local files. Use a new output filename for each invocation.
 
+If a reviewer only has the replay, can they verify who approved the original request? [Audit the complete signature chain offline](AUDIT.md) using the public enrollment files and compare evidence with a second reviewer.
+
 To try the [offline receipt queue](../field-receipts/README.md), continue in the same shell after verification. The queue accepts any nonempty regular file. Check that its output matches the digest printed for `accepted.json`. Keep the signed request and report private.
 
 ```sh

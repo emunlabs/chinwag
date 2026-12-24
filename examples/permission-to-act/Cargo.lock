@@ -395,6 +395,7 @@ dependencies = [
  "hex",
  "ml-dsa",
  "ml-kem",
+ "rustix",
  "serde",
  "serde_json",
  "serialport",

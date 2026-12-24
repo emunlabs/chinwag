@@ -134,3 +134,25 @@ fn invalid_evidence_suppresses_even_an_already_seen_conflict() {
         "INVALID EVIDENCE\nPhysical outcome UNKNOWN\nHOLD / do not retry\n"
     );
 }
+
+#[test]
+fn audit_withholds_inventory_when_signed_reports_conflict() {
+    let dir = fixture();
+    let root = dir.path();
+    for name in ["builder.pub", "approver.pub"] {
+        fs::copy(
+            root.join("kit/pins").join(name),
+            root.join("kit/auditor").join(name),
+        )
+        .unwrap();
+    }
+    for (a, b) in [("first", "second"), ("second", "first")] {
+        let raw = run(root, &["audit-json", "kit/auditor", "request", a, b], 4);
+        let out: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(out["provenance_verified"], true);
+        assert_eq!(out["device_finding"], "CONFLICT");
+        assert_eq!(out["physical_outcome"], "UNKNOWN");
+        assert_eq!(out["retry_allowed"], false);
+        assert!(out.get("evidence_inventory").is_none());
+    }
+}
