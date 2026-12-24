@@ -359,6 +359,10 @@ fn apply(dir: &Path, input: &Path, output: &Path, sink: Output<'_>) -> Result<u8
 
 mod inspect;
 
+pub fn invalid_audit() -> u8 {
+    inspect::audit::run(&[])
+}
+
 pub const COMMANDS: &str = "provision, prepare, enroll, pack, approve, approve-pi, approve-pico, apply, apply-pi, apply-pico, verify, inspect, inspect-json, audit-json";
 
 pub fn run(args: &[String]) -> Result<u8> {
