@@ -53,11 +53,7 @@ fn digest(root: &Path, binding: &[u8]) -> Result<Vec<u8>> {
     Ok(hash.finalize().to_vec())
 }
 
-pub fn canonical_id(s: &str) -> bool {
-    s.len() == 32
-        && s.bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
+pub use chinwag_audit::protocol::canonical_id;
 
 pub fn init(root: &Path) -> Result<()> {
     init_bound(root, &[])
