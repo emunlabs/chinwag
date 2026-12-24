@@ -876,32 +876,49 @@ fn wrap(
                 ciphertext,
             })
         }
-        KemPublicInner::X25519Legacy(raw_pk) => {
-            let pk = checked_x25519_public(raw_pk)?;
-            let op_mode = match mode {
-                WrapMode::Base => OpModeS::Base,
-                WrapMode::Psk { gate, id } => OpModeS::Psk(psk(gate, id)?),
-            };
-            let mut entropy = PreSampledEntropy::<32>::sample()?;
-            let (enc, mut sender) = hpke::setup_sender_with_rng::<
-                WrapAead,
-                HkdfSha256,
-                X25519HkdfSha256,
-            >(&op_mode, &pk, context, &mut entropy)
-            .map_err(|_| EnvelopeError::Rejected)?;
-            entropy.finish()?;
-            let ciphertext = sender
-                .seal(value, context)
-                .map_err(|_| EnvelopeError::Rejected)?;
-            if ciphertext.len() != 48 {
-                return Err(EnvelopeError::Rejected);
-            }
-            Ok(WrappedSecret {
-                enc: EncappedBytes(EncappedInner::X25519Legacy(enc.to_bytes().into())),
-                ciphertext,
-            })
+        KemPublicInner::X25519Legacy(_) => {
+            // CHWG-PQC-01 Check C2: ZERO non-test code paths may seal new ciphertext under
+            // classical X25519Legacy (0x0020). Historical archived X25519Legacy envelopes remain
+            // readable via `unwrap` + `GateSecret::wrap_response_pq` (X-Wing 0x647a ONLY).
+            Err(EnvelopeError::Rejected)
         }
     }
+}
+
+#[cfg(test)]
+fn wrap_legacy_x25519_fixture_only(
+    mode: WrapMode<'_>,
+    recipient: &KemPublicKey,
+    context: &[u8],
+    value: &[u8; 32],
+) -> Result<WrappedSecret, EnvelopeError> {
+    let KemPublicInner::X25519Legacy(raw_pk) = &recipient.0 else {
+        return Err(EnvelopeError::Rejected);
+    };
+    let pk = checked_x25519_public(raw_pk)?;
+    let op_mode = match mode {
+        WrapMode::Base => OpModeS::Base,
+        WrapMode::Psk { gate, id } => OpModeS::Psk(psk(gate, id)?),
+    };
+    let mut entropy = PreSampledEntropy::<32>::sample()?;
+    let (enc, mut sender) = hpke::setup_sender_with_rng::<WrapAead, HkdfSha256, X25519HkdfSha256>(
+        &op_mode,
+        &pk,
+        context,
+        &mut entropy,
+    )
+    .map_err(|_| EnvelopeError::Rejected)?;
+    entropy.finish()?;
+    let ciphertext = sender
+        .seal(value, context)
+        .map_err(|_| EnvelopeError::Rejected)?;
+    if ciphertext.len() != 48 {
+        return Err(EnvelopeError::Rejected);
+    }
+    Ok(WrappedSecret {
+        enc: EncappedBytes(EncappedInner::X25519Legacy(enc.to_bytes().into())),
+        ciphertext,
+    })
 }
 
 enum KemPrivate {
@@ -1667,9 +1684,32 @@ fn response_context(
     )
 }
 
+fn response_context_pq(
+    envelope: &AuthenticatedEnvelope,
+    role: Destination,
+    pq_response_pin: &KemPublicKey,
+    request_digest: &[u8; 32],
+) -> Vec<u8> {
+    domain(
+        b"chinwag-ci-acu-release-pq-v1\0",
+        &[
+            &envelope.digest,
+            role.label(),
+            role.response_pin(&envelope.manifest.header.pre.keys)
+                .as_bytes(),
+            pq_response_pin.as_bytes(),
+            request_digest,
+        ],
+    )
+}
+
 impl GateSecret {
     /// Ciphertext only; application must separately sign the complete release
     /// statement and bind its nonce/epoch/expiry to the authenticated request.
+    ///
+    /// Fails closed on historical `X25519Legacy` envelopes so ZERO new `X25519Legacy`
+    /// ciphertext is ever generated; historical recovery MUST use `wrap_response_pq`
+    /// with a fresh PQ `X-Wing` (`0x647a`) `ResponseKey`.
     pub fn wrap_response(
         &self,
         envelope: &AuthenticatedEnvelope,
@@ -1685,6 +1725,31 @@ impl GateSecret {
             WrapMode::Base,
             role.response_pin(&envelope.manifest.header.pre.keys),
             &response_context(envelope, role, &request_digest),
+            &self.secret,
+        )
+    }
+
+    /// Wraps a recovered `GateSecret` (including from historical archived `X25519Legacy`
+    /// envelopes) strictly to a post-quantum `X-Wing` (`0x647a`) response key, binding
+    /// both the envelope's archived response pin and the new PQ response pin into the
+    /// domain-separated HPKE context. Refuses any classical `X25519Legacy` target key.
+    pub fn wrap_response_pq(
+        &self,
+        envelope: &AuthenticatedEnvelope,
+        role: Destination,
+        request_digest: [u8; 32],
+        pq_response_pin: &KemPublicKey,
+    ) -> Result<WrappedSecret, EnvelopeError> {
+        if !bool::from(self.envelope[..].ct_eq(&envelope.digest[..]))
+            || bool::from(request_digest[..].ct_eq(&[0; 32]))
+            || pq_response_pin.suite() != KemSuite::X25519MlKem768
+        {
+            return Err(EnvelopeError::Rejected);
+        }
+        wrap(
+            WrapMode::Base,
+            pq_response_pin,
+            &response_context_pq(envelope, role, pq_response_pin, &request_digest),
             &self.secret,
         )
     }
@@ -1740,6 +1805,32 @@ impl ResponseKey {
             &self.secret,
             wrapped,
             &response_context(envelope, self.role, &request_digest),
+        )?;
+        Ok(GateSecret {
+            secret,
+            envelope: envelope.digest,
+        })
+    }
+
+    /// Opens a PQ `X-Wing` (`0x647a`) response-wrapped `GateSecret` produced by
+    /// `GateSecret::wrap_response_pq` (including during historical `X25519Legacy` recovery).
+    pub fn open_gate_from_verified_grant_pq(
+        &self,
+        envelope: &AuthenticatedEnvelope,
+        request_digest: [u8; 32],
+        wrapped: &WrappedSecret,
+    ) -> Result<GateSecret, EnvelopeError> {
+        if self.public.suite() != KemSuite::X25519MlKem768
+            || wrapped.enc.suite() != KemSuite::X25519MlKem768
+            || bool::from(request_digest[..].ct_eq(&[0; 32]))
+        {
+            return Err(EnvelopeError::Rejected);
+        }
+        let secret = unwrap(
+            WrapMode::Base,
+            &self.secret,
+            wrapped,
+            &response_context_pq(envelope, self.role, &self.public, &request_digest),
         )?;
         Ok(GateSecret {
             secret,
@@ -2158,17 +2249,88 @@ mod tests {
             Err(EnvelopeError::Rejected)
         ));
 
-        // 2. Synthesize an archived pre-C2 X25519Legacy CHWGCE01 envelope via internal helper
-        //    and verify the FULL historical recovery path INCLUDING response wrapping for BOTH roles.
+        // 2. Synthesize an archived pre-C2 X25519Legacy CHWGCE01 envelope via test-only fixture helper
+        //    (matching pre-C2 wire format; non-test wrap() rejects X25519Legacy unconditionally).
         let historical_plaintext = b"archived pre-C2 classical X25519Legacy CI failure artifact";
-        let archived = seal_with_suite(
-            &signer,
-            claims.clone(),
-            legacy_pins.clone(),
-            historical_plaintext,
-            KemSuite::X25519Legacy,
-        )
-        .unwrap();
+        let archived = {
+            let mut nonce = [0; 12];
+            getrandom::fill(&mut nonce).unwrap();
+            let pre = PreHeader {
+                version: 1,
+                suite: KemSuite::X25519Legacy.suite_ids(),
+                policy: "ACU AND (Recipient OR Archive)".into(),
+                claims: claims.clone(),
+                keys: legacy_pins.clone(),
+                runner_signer: *signer.public().as_bytes(),
+                nonce,
+                plaintext_bytes: historical_plaintext.len() as u64,
+            };
+            validate_pre(&pre).unwrap();
+            let h0 = canonical(&pre).unwrap();
+            let key = secret().unwrap();
+            let gate = secret().unwrap();
+            let id = psk_id(&h0);
+            let acu_gate_base = wrap_legacy_x25519_fixture_only(
+                WrapMode::Base,
+                &pre.keys.acu_gate_base,
+                &wrap_context(&h0, b"acu:gate-base"),
+                &gate,
+            )
+            .unwrap();
+            let recipient_psk = wrap_legacy_x25519_fixture_only(
+                WrapMode::Psk {
+                    gate: &gate[..],
+                    id: &id,
+                },
+                &pre.keys.recipient_psk,
+                &wrap_context(&h0, Destination::Recipient.label()),
+                &key,
+            )
+            .unwrap();
+            let archive_psk = wrap_legacy_x25519_fixture_only(
+                WrapMode::Psk {
+                    gate: &gate[..],
+                    id: &id,
+                },
+                &pre.keys.archive_psk,
+                &wrap_context(&h0, Destination::Archive.label()),
+                &key,
+            )
+            .unwrap();
+            let header = Header {
+                pre,
+                acu_gate_base,
+                recipient_psk,
+                archive_psk,
+            };
+            let aad = canonical(&header).unwrap();
+            let ciphertext = ChaCha20Poly1305::new_from_slice(&key[..])
+                .unwrap()
+                .encrypt(
+                    Nonce::from_slice(&nonce),
+                    Payload {
+                        msg: historical_plaintext,
+                        aad: &aad,
+                    },
+                )
+                .unwrap();
+            let ct_hash = hash(&ciphertext);
+            let ct_len = ciphertext.len() as u64;
+            let signature = signer
+                .sign(&statement(&header, &ct_hash, ct_len).unwrap())
+                .to_bytes();
+            let manifest = canonical(&Manifest {
+                header,
+                ciphertext_sha256: ct_hash,
+                ciphertext_bytes: ct_len,
+                signature_hex: hex::encode(signature),
+            })
+            .unwrap();
+            SealedEnvelope {
+                manifest,
+                ciphertext,
+            }
+        };
 
         let env = authenticate(
             &archived.manifest,
@@ -2181,44 +2343,64 @@ mod tests {
         assert_eq!(env.suite().unwrap(), KemSuite::X25519Legacy);
 
         let gate = acu.unwrap_for_authorized_release(&env).unwrap();
-        for (role, response_key, destination_key, request_digest) in [
+        let pq_recipient_response = ResponseKey::generate(Destination::Recipient).unwrap();
+        let pq_archive_response = ResponseKey::generate(Destination::Archive).unwrap();
+
+        for (role, legacy_response_key, pq_response_key, destination_key, request_digest) in [
             (
                 Destination::Recipient,
                 &recipient_response,
+                &pq_recipient_response,
                 &recipient,
                 [0x21; 32],
             ),
             (
                 Destination::Archive,
                 &archive_response,
+                &pq_archive_response,
                 &archive,
                 [0x22; 32],
             ),
         ] {
-            // Historical recovery response wrapping under the archived envelope's legacy pin:
-            let wrapped_response = gate.wrap_response(&env, role, request_digest).unwrap();
-            assert_eq!(wrapped_response.enc.suite(), KemSuite::X25519Legacy);
-            assert_eq!(wrapped_response.enc.as_bytes().len(), X25519_KEY_BYTES);
+            // 3. ZERO new X25519Legacy ciphertext permitted even on response wrapping!
+            assert!(matches!(
+                gate.wrap_response(&env, role, request_digest),
+                Err(EnvelopeError::Rejected)
+            ));
+            assert!(matches!(
+                gate.wrap_response_pq(&env, role, request_digest, &legacy_response_key.public()),
+                Err(EnvelopeError::Rejected)
+            ));
 
-            // Negative checks on historical response unwrap: wrong digest / wrong role fail closed.
+            // 4. Historical recovery wraps the recovered GateSecret strictly under PQ X-Wing (0x647a):
+            let wrapped_response = gate
+                .wrap_response_pq(&env, role, request_digest, &pq_response_key.public())
+                .unwrap();
+            assert_eq!(wrapped_response.enc.suite(), KemSuite::X25519MlKem768);
+            assert_eq!(
+                wrapped_response.enc.as_bytes().len(),
+                XWING_ENCAPPED_KEY_BYTES
+            );
+
+            // Negative checks on PQ response unwrap: wrong digest / wrong role fail closed.
             assert!(
-                response_key
-                    .open_gate_from_verified_grant(&env, [0x99; 32], &wrapped_response)
+                pq_response_key
+                    .open_gate_from_verified_grant_pq(&env, [0x99; 32], &wrapped_response)
                     .is_err()
             );
-            let other_response_key = match role {
-                Destination::Recipient => &archive_response,
-                Destination::Archive => &recipient_response,
+            let other_pq_key = match role {
+                Destination::Recipient => &pq_archive_response,
+                Destination::Archive => &pq_recipient_response,
             };
             assert!(
-                other_response_key
-                    .open_gate_from_verified_grant(&env, request_digest, &wrapped_response)
+                other_pq_key
+                    .open_gate_from_verified_grant_pq(&env, request_digest, &wrapped_response)
                     .is_err()
             );
 
-            // Authorized recipient/archive unwraps the response-wrapped gate and opens historical plaintext.
-            let delivered_gate = response_key
-                .open_gate_from_verified_grant(&env, request_digest, &wrapped_response)
+            // Authorized recipient/archive unwraps the PQ response-wrapped gate and opens historical plaintext.
+            let delivered_gate = pq_response_key
+                .open_gate_from_verified_grant_pq(&env, request_digest, &wrapped_response)
                 .unwrap();
             let recovered = destination_key.open(&env, &delivered_gate).unwrap();
             assert_eq!(&*recovered, historical_plaintext);
