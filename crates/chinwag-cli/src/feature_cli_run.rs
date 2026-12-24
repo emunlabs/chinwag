@@ -952,6 +952,115 @@ pub fn verify_cwcard_json(repo_root: &Path, raw_json: &str) -> Result<Value, Str
     Ok(v)
 }
 
+/// Canonical `chinwag-cwcard-envelope/v2` PQ signing payload (`ML-DSA-65` + `X-Wing 0x647a` / `ML-KEM-768 0x0041`).
+#[allow(dead_code)] // Wave 2 Check #9 v2 reader/writer; live CLI writer held pending Wave 5C cutover.
+pub fn canonical_cwcard_v2_payload(v: &Value) -> Option<String> {
+    let obj = v.as_object()?;
+    if obj.get("schema")?.as_str()? != "chinwag-cwcard-envelope/v2" {
+        return None;
+    }
+    let _card_id = obj.get("card_id")?.as_str()?;
+    let _edition = obj.get("edition")?.as_str()?;
+    if obj.get("studio_issuer")?.as_str()? != "Rogue Machine Media LLC (d/b/a Lag Lords)" {
+        return None;
+    }
+    if obj.get("brand_firewall_invariant")?.as_str()? != "INV-BRAND-FIREWALL-01" {
+        return None;
+    }
+    let kem = obj.get("hpke_kem")?.as_str()?;
+    if kem != "X25519-MLKEM768 (0x647a)" && kem != "ML-KEM-768 (0x0041)" {
+        return None;
+    }
+    let _hpke_aead = obj.get("hpke_aead")?.as_str()?;
+    let _ciphertext_blake3 = obj.get("ciphertext_blake3")?.as_str()?;
+    let _signer_seat = obj.get("signer_seat")?.as_str()?;
+    let _signer_key_id = obj.get("signer_key_id")?.as_str()?;
+    let jcs = jcs_sorted_object(obj, &["payload_sha256", "signature_mldsa65_b64url"])?;
+    Some(format!("chinwag-cwcard-envelope-sig-v2|{jcs}"))
+}
+
+/// Signs a `chinwag-cwcard-envelope/v2` JSON envelope using `ML-DSA-65` and a PQ/Hybrid HPKE KEM tag.
+#[allow(dead_code)] // Wave 2 Check #9 v2 reader/writer; live CLI writer held pending Wave 5C cutover.
+pub fn sign_cwcard_envelope_v2(
+    signer_seat: &str,
+    hpke_kem_label: &str,
+    seed: &chinwag_pqc::mldsa::MlDsa65Seed,
+) -> Result<Value, String> {
+    if hpke_kem_label != "X25519-MLKEM768 (0x647a)" && hpke_kem_label != "ML-KEM-768 (0x0041)" {
+        return Err("unsupported PQ hpke_kem label for cwcard v2".into());
+    }
+    let pk = seed.verifying_key();
+    let key_id_hex = hex::encode(pk.key_id());
+    let mut base = json!({
+        "schema": "chinwag-cwcard-envelope/v2",
+        "card_id": "cwcard-2026-emun-0002",
+        "edition": "Captionizm Series I · Founder's Deck (PQ v2)",
+        "studio_issuer": "Rogue Machine Media LLC (d/b/a Lag Lords)",
+        "brand_firewall_invariant": "INV-BRAND-FIREWALL-01",
+        "hpke_kem": hpke_kem_label,
+        "hpke_kdf": "HKDF-SHA256",
+        "hpke_aead": "ChaCha20Poly1305",
+        "ciphertext_blake3": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        "zero_knowledge_chip_mint": "INV-PLUGIN-CHIP-01",
+        "signer_seat": signer_seat.to_uppercase(),
+        "signer_key_id": key_id_hex
+    });
+    let canonical = canonical_cwcard_v2_payload(&base).ok_or("failed canonical cwcard v2")?;
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.as_bytes());
+    let payload_sha256 = bytes_to_hex(&hasher.finalize());
+    let sig = seed
+        .sign_raw(canonical.as_bytes())
+        .map_err(|e| format!("ML-DSA-65 sign failed: {e}"))?;
+    if let Some(obj) = base.as_object_mut() {
+        obj.insert("payload_sha256".to_string(), json!(payload_sha256));
+        obj.insert(
+            "signature_mldsa65_b64url".to_string(),
+            json!(sig.to_b64url()),
+        );
+    }
+    Ok(base)
+}
+
+/// Verifies a `chinwag-cwcard-envelope/v2` JSON envelope against a pinned `ML-DSA-65` verifying key.
+#[allow(dead_code)] // Wave 2 Check #9 v2 reader/writer; live CLI writer held pending Wave 5C cutover.
+pub fn verify_cwcard_json_v2(
+    raw_json: &str,
+    pinned_pk: &chinwag_pqc::mldsa::MlDsa65PublicKey,
+) -> Result<Value, String> {
+    let v: Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("invalid cwcard v2 json: {e}"))?;
+    let canonical = canonical_cwcard_v2_payload(&v)
+        .ok_or_else(|| "missing or invalid required cwcard v2 fields".to_string())?;
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.as_bytes());
+    let expected_sha256 = bytes_to_hex(&hasher.finalize());
+    let claimed_sha256 = v
+        .get("payload_sha256")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| "missing payload_sha256".to_string())?;
+    if claimed_sha256 != expected_sha256 {
+        return Err("payload_sha256 mismatch (cwcard v2 tampered)".to_string());
+    }
+    let claimed_kid = v
+        .get("signer_key_id")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| "missing signer_key_id".to_string())?;
+    if claimed_kid != hex::encode(pinned_pk.key_id()) {
+        return Err("signer_key_id mismatch against pinned ML-DSA-65 key".to_string());
+    }
+    let sig_b64 = v
+        .get("signature_mldsa65_b64url")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| "missing signature_mldsa65_b64url".to_string())?;
+    let sig = chinwag_pqc::mldsa::MlDsa65Signature::from_b64url(sig_b64)
+        .map_err(|_| "invalid ML-DSA-65 signature base64url".to_string())?;
+    pinned_pk
+        .verify_raw(canonical.as_bytes(), &sig)
+        .map_err(|_| "ML-DSA-65 signature verification failed".to_string())?;
+    Ok(v)
+}
+
 /// `TASK-24` (`CHWG-CWCard-CLI-01`): `chinwag cwcard inspect | verify [--json]`
 pub fn run_cwcard_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
     selected_cli(args, stdout, stderr, run_cwcard_cli_with_selection)
@@ -1158,8 +1267,8 @@ fn sign_bond_envelope(
         "agent_did": format!("did:chinwag:a509:{slug}"),
         "rating": "BBB+ (Investment Grade · Chincred Empirical Underwriting)",
         "chincred_score": chincred_score,
-        "endowment_covenant": "OP_CSV+FROST-3-of-5-Rolling-Endowment",
-        "fse_settlement": "PTLC-Adaptor-Signature-v1",
+        "endowment_covenant": "Explicit-k-of-n-ML-DSA-65-Approval-Quorum",
+        "fse_settlement": "ML-DSA-65-Receipt-Settlement-v2",
         "ietf_bcp79_carveout": "RFC-0509-Base-Royalty-Free-Carve-Out",
         "patent_anchor": "CHWG-PAT-05",
         "signer_seat": signer_seat.to_uppercase(),
@@ -1817,5 +1926,20 @@ mod tests {
         assert_eq!(value["public_signer_entries"], 1);
         assert_eq!(value["private_keys_read"], false);
         assert_eq!(value["disposition"], "UNSUPPORTED");
+    }
+
+    #[test]
+    fn check_09_cwcard_envelope_v2_mldsa65_and_no_classical_kem_or_frost() {
+        let seed = chinwag_pqc::mldsa::MlDsa65Seed::from_bytes([0x66u8; 32]).unwrap();
+        let rogue = chinwag_pqc::mldsa::MlDsa65Seed::from_bytes([0x67u8; 32]).unwrap();
+        for kem in ["X25519-MLKEM768 (0x647a)", "ML-KEM-768 (0x0041)"] {
+            let env = sign_cwcard_envelope_v2("ALISTAIR", kem, &seed).unwrap();
+            let raw = serde_json::to_string(&env).unwrap();
+            let verified = verify_cwcard_json_v2(&raw, &seed.verifying_key()).unwrap();
+            assert_eq!(verified["schema"], "chinwag-cwcard-envelope/v2");
+            assert_eq!(verified["hpke_kem"], kem);
+            assert!(verify_cwcard_json_v2(&raw, &rogue.verifying_key()).is_err());
+        }
+        assert!(sign_cwcard_envelope_v2("ALISTAIR", "X25519-HKDF-SHA256", &seed).is_err());
     }
 }
