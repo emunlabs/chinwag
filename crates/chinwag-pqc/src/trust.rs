@@ -59,23 +59,72 @@ pub enum CustodyMode {
     },
 }
 
-/// Canonical sorted-key JSON payload omitting the specified signature field.
+/// Recursively canonicalizes a `serde_json::Value` so EVERY object at every nesting depth
+/// is serialized in deterministic lexicographical key order — completely immune to workspace
+/// `serde_json/preserve_order` (`indexmap`) feature unification across native vs WASM builds.
+fn write_canonical_json_value(
+    value: &serde_json::Value,
+    out: &mut Vec<u8>,
+) -> Result<(), PqcError> {
+    match value {
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => {
+            let encoded = serde_json::to_vec(value).map_err(|_| PqcError::PolicyRejected)?;
+            out.extend_from_slice(&encoded);
+            Ok(())
+        }
+        serde_json::Value::Array(items) => {
+            out.push(b'[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_canonical_json_value(item, out)?;
+            }
+            out.push(b']');
+            Ok(())
+        }
+        serde_json::Value::Object(map) => {
+            let sorted: BTreeMap<&str, &serde_json::Value> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            out.push(b'{');
+            for (idx, (k, v)) in sorted.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                let key_encoded = serde_json::to_vec(k).map_err(|_| PqcError::PolicyRejected)?;
+                out.extend_from_slice(&key_encoded);
+                out.push(b':');
+                write_canonical_json_value(v, out)?;
+            }
+            out.push(b'}');
+            Ok(())
+        }
+    }
+}
+
+/// Recursively canonical sorted-key JSON bytes (immune to `serde_json/preserve_order`).
+pub fn canonical_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, PqcError> {
+    let json = serde_json::to_value(value).map_err(|_| PqcError::PolicyRejected)?;
+    let mut out = Vec::new();
+    write_canonical_json_value(&json, &mut out)?;
+    Ok(out)
+}
+
+/// Canonical recursively sorted-key JSON payload omitting the specified top-level signature field.
 pub fn canonical_signing_payload<T: Serialize>(
     domain: &[u8],
     value: &T,
     omit_field: &str,
 ) -> Result<Vec<u8>, PqcError> {
-    let json = serde_json::to_value(value).map_err(|_| PqcError::PolicyRejected)?;
-    let obj = json.as_object().ok_or(PqcError::PolicyRejected)?;
-    let sorted: BTreeMap<&str, &serde_json::Value> = obj
-        .iter()
-        .filter(|(k, _)| k.as_str() != omit_field)
-        .map(|(k, v)| (k.as_str(), v))
-        .collect();
-    let encoded = serde_json::to_vec(&sorted).map_err(|_| PqcError::PolicyRejected)?;
-    let mut out = Vec::with_capacity(domain.len() + encoded.len());
+    let mut json = serde_json::to_value(value).map_err(|_| PqcError::PolicyRejected)?;
+    let obj = json.as_object_mut().ok_or(PqcError::PolicyRejected)?;
+    obj.remove(omit_field);
+    let mut out = Vec::with_capacity(domain.len() + 256);
     out.extend_from_slice(domain);
-    out.extend_from_slice(&encoded);
+    write_canonical_json_value(&json, &mut out)?;
     Ok(out)
 }
 
@@ -359,8 +408,10 @@ impl OfflineRosterBundleV2 {
             revoked_ids.insert(decode_hex_32(hex_id)?);
         }
 
-        // Enforce strict sole-keypair bijection (no two distinct (seat, role) pairs share a pubkey).
+        // Enforce strict sole-keypair bijection (no two distinct (seat, role) pairs share a pubkey)
+        // AND reject duplicate (seat, role, generation) tuples with distinct keys.
         let mut seen_key_ids: BTreeMap<[u8; 32], (String, String)> = BTreeMap::new();
+        let mut seen_slots: BTreeMap<(String, String, u32), [u8; 32]> = BTreeMap::new();
         let mut by_key_id: BTreeMap<[u8; 32], VerifiedRoleKey> = BTreeMap::new();
         for entry in &bundle.entries {
             let (pk, kid) = entry.verify_and_decode()?;
@@ -370,6 +421,14 @@ impl OfflineRosterBundleV2 {
                 }
             } else {
                 seen_key_ids.insert(kid, (entry.seat.clone(), entry.role.clone()));
+            }
+            let slot = (entry.seat.clone(), entry.role.clone(), entry.generation);
+            if let Some(prev_kid) = seen_slots.get(&slot) {
+                if !bool::from(prev_kid[..].ct_eq(&kid[..])) {
+                    return Err(PqcError::PolicyRejected);
+                }
+            } else {
+                seen_slots.insert(slot, kid);
             }
             if revoked_ids.contains(&kid) {
                 continue;
@@ -515,7 +574,7 @@ impl RootSuccessionBundleV1 {
             new_min_roster_epoch,
             issued_at_unix,
         };
-        let stmt_bytes = serde_json::to_vec(&stmt).map_err(|_| PqcError::PolicyRejected)?;
+        let stmt_bytes = canonical_json_bytes(&stmt)?;
         let sig1 = approver_one
             .1
             .sign_domain(ROOT_SUCCESSION_V1_DOMAIN, &stmt_bytes)?;
@@ -556,12 +615,19 @@ impl RootSuccessionBundleV1 {
         current_roster: &VerifiedOfflineRoster,
         current_min_authority_epoch: u64,
     ) -> Result<SlhDsa192sPublicKey, PqcError> {
+        let serialized_len = serde_json::to_vec(self)
+            .map_err(|_| PqcError::PolicyRejected)?
+            .len();
+        if serialized_len > MAX_CONTROL_BUNDLE_BYTES {
+            return Err(PqcError::SizeLimitExceeded);
+        }
         if self.schema != ROOT_SUCCESSION_V1_SCHEMA
             || self.approver_one_seat == self.approver_two_seat
             || self.new_min_authority_epoch < current_min_authority_epoch
             || self.new_min_roster_epoch < current_roster.min_roster_epoch
             || self.new_min_authority_epoch > MAX_SAFE_JSON_U64
             || self.new_min_roster_epoch > MAX_SAFE_JSON_U64
+            || self.issued_at_unix > MAX_SAFE_JSON_U64
         {
             return Err(PqcError::PolicyRejected);
         }
@@ -585,7 +651,7 @@ impl RootSuccessionBundleV1 {
             new_min_roster_epoch: self.new_min_roster_epoch,
             issued_at_unix: self.issued_at_unix,
         };
-        let stmt_bytes = serde_json::to_vec(&stmt).map_err(|_| PqcError::PolicyRejected)?;
+        let stmt_bytes = canonical_json_bytes(&stmt)?;
 
         let pk1 = MlDsa65PublicKey::from_b64url(&self.approver_one_pubkey_b64url)?;
         let pk2 = MlDsa65PublicKey::from_b64url(&self.approver_two_pubkey_b64url)?;
@@ -791,13 +857,24 @@ impl HostEnrollmentV4 {
         {
             return Err(PqcError::PolicyRejected);
         }
-        if let CustodyMode::TemporarySoftwareSeed0600 {
-            ref founder_exception_id,
-            expires_at_unix,
-        } = self.custody_mode
-            && (founder_exception_id.is_empty() || now_unix > expires_at_unix)
-        {
-            return Err(PqcError::PolicyRejected);
+        match &self.custody_mode {
+            CustodyMode::SecureEnclave { key_reference_id } => {
+                if key_reference_id.is_empty() || key_reference_id.len() > 256 {
+                    return Err(PqcError::PolicyRejected);
+                }
+            }
+            CustodyMode::TemporarySoftwareSeed0600 {
+                founder_exception_id,
+                expires_at_unix,
+            } => {
+                if founder_exception_id.is_empty()
+                    || founder_exception_id.len() > 256
+                    || *expires_at_unix > MAX_SAFE_JSON_U64
+                    || now_unix > *expires_at_unix
+                {
+                    return Err(PqcError::PolicyRejected);
+                }
+            }
         }
         let device_pk = MlDsa65PublicKey::from_b64url(&self.device_pubkey_mldsa65_b64url)?;
         let device_kid_hex = hex::encode(device_pk.key_id());
@@ -862,11 +939,21 @@ impl WaitReconciliationV2 {
         local_min_authority_epoch: u64,
         expected_actor: &str,
     ) -> Result<(), PqcError> {
+        let serialized_len = serde_json::to_vec(self)
+            .map_err(|_| PqcError::PolicyRejected)?
+            .len();
+        if serialized_len > MAX_CONTROL_BUNDLE_BYTES {
+            return Err(PqcError::SizeLimitExceeded);
+        }
         authority.verify(pinned_root, local_min_authority_epoch)?;
         if self.schema != RECONCILIATION_V2_SCHEMA
             || self.actor != expected_actor
             || self.authority_epoch < authority.min_authority_epoch
+            || self.authority_epoch > MAX_SAFE_JSON_U64
+            || self.reconciled_seq > MAX_SAFE_JSON_U64
+            || self.issued_at_unix > MAX_SAFE_JSON_U64
             || self.reconciled_id.is_empty()
+            || self.reconciled_id.len() > 256
         {
             return Err(PqcError::PolicyRejected);
         }

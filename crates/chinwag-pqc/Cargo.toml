@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
 description = "Chinwag Post-Quantum Cryptography core: ML-DSA-65 (FIPS 204), guarded SLH-DSA-SHA2-192s (FIPS 205), HPKE X-Wing (0x647a) & pure ML-KEM-768 (0x0041), and offline root-signed 2 MiB roster + trust bootstrap schemas."
 
 [features]
@@ -31,6 +32,7 @@ zeroize = { version = "=1.9.1", default-features = false, features = ["alloc", "
 rustix = { version = "=1.1.5", features = ["fs", "process"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+blake3 = { version = "=1.8.7", default-features = false, features = ["pure"] }
 getrandom = { version = "=0.4.3", features = ["wasm_js"] }
 
 [dev-dependencies]
