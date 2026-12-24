@@ -15,9 +15,11 @@ iroh = { version = "=1.4.1", default-features = false, features = ["tls-ring"] }
 iroh-gossip = { version = "=0.101.0", default-features = false, features = ["net"] }
 futures-util = "0.3"
 chacha20poly1305.workspace = true
-hpke.workspace = true
+getrandom = "=0.4.3"
+hpke = { version = "=0.15.1", default-features = false, features = ["alloc", "x25519", "mlkem", "chacha", "hkdfsha2"] }
 rand.workspace = true
 sha2.workspace = true
+subtle = "=2.6.1"
 thiserror.workspace = true
 zeroize.workspace = true
 zstd.workspace = true
