@@ -26,7 +26,12 @@
 
 use crate::agent_instance::{self, ActorAddress};
 use crate::bus_federation::BusMessage;
+use crate::bus_v4::{
+    BusV4Policy, PqcTrust, ReleaseTransitionGate, dual_sign_release_manifest,
+    verify_bus_message_v4_with_roster,
+};
 use crate::canonical_seat_pubkeys::CANONICAL_SEAT_PUBKEYS;
+use chinwag_pqc::mldsa::MlDsa65Seed;
 use chinwag_swarm::identity::Identity;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::{TryRngCore, rngs::OsRng};
@@ -1238,7 +1243,7 @@ fn classify_smoke_spawn_io(context: &str, err: &std::io::Error) -> ReleaseSyncEr
 
 /// Opens `path` strictly with `O_NOFOLLOW | O_CLOEXEC`, cross-checking `lstat`
 /// and `fstat` `(dev, ino)` to eliminate symlink/TOCTOU swap races.
-fn open_regular_file_nofollow(
+pub(crate) fn open_regular_file_nofollow(
     path: &Path,
     require_single_link: bool,
     require_owner: bool,
@@ -3017,11 +3022,29 @@ fn sign_structured_bus_message(
     body: String,
     signing_key: &SigningKey,
 ) -> BusMessage {
+    sign_structured_bus_message_at(
+        sender_address,
+        room,
+        task_id,
+        body,
+        signing_key,
+        now_unix_secs(),
+        iso_now_string(),
+    )
+}
+
+fn sign_structured_bus_message_at(
+    sender_address: &ActorAddress,
+    room: &str,
+    task_id: Option<String>,
+    body: String,
+    signing_key: &SigningKey,
+    ts_unix: u64,
+    ts_iso: String,
+) -> BusMessage {
     let sender = sender_address.to_string();
     let pubkey_bytes = signing_key.verifying_key().to_bytes();
     let pubkey_hex = encode_hex(&pubkey_bytes);
-    let ts_unix = now_unix_secs();
-    let ts_iso = iso_now_string();
     let digest_bytes = compute_bus_message_digest_bytes(
         ts_unix,
         room,
@@ -3058,6 +3081,107 @@ fn sign_structured_bus_message(
     msg.signature_ed25519 = Some(encode_hex(&signature.to_bytes()));
     msg.sig_verified = true;
     msg
+}
+
+pub(crate) fn sign_release_manifest(
+    actor: &ActorAddress,
+    manifest: &ReleaseManifestV1,
+    key: &SigningKey,
+    seq: u64,
+    ts: u64,
+    iso: String,
+) -> Result<BusMessage, ReleaseSyncError> {
+    let json = serde_json::to_string(manifest)
+        .map_err(|_| ReleaseSyncError::InstallFailed("manifest_serialize".into()))?;
+    let mut msg = sign_structured_bus_message_at(
+        actor,
+        "#all",
+        Some("CHWG-0261".to_owned()),
+        format!("{RELEASE_BUILT_PREFIX}{json}"),
+        key,
+        ts,
+        iso,
+    );
+    msg.seq = seq;
+    Ok(msg)
+}
+
+fn release_policy() -> Result<Option<BusV4Policy>, ReleaseSyncError> {
+    let policy = BusV4Policy::configured("CHINWAG_RELEASE_SIG_POLICY")
+        .map_err(ReleaseSyncError::SigningIdentityUnavailable)?;
+    Ok(policy.or_else(|| {
+        std::env::var_os("CHINWAG_RELEASE_MLDSA65_SEED").map(|_| BusV4Policy::DualTransition)
+    }))
+}
+
+struct ReleaseSigner {
+    seed: MlDsa65Seed,
+    trust: PqcTrust,
+}
+
+impl ReleaseSigner {
+    // Check custody, roster membership and signed installation receipts before
+    // staging, uploading, or replacing any artifact.
+    fn configured(repo: &Path) -> Result<Option<Self>, ReleaseSyncError> {
+        let Some(policy) = release_policy()? else {
+            return Ok(None);
+        };
+        let missing = ReleaseSyncError::SigningIdentityUnavailable;
+        let path = PathBuf::from(
+            std::env::var_os("CHINWAG_RELEASE_MLDSA65_SEED")
+                .ok_or_else(|| missing("CHINWAG_RELEASE_MLDSA65_SEED"))?,
+        );
+        if !path.is_absolute() || path.canonicalize().ok().as_ref() != Some(&path) {
+            return Err(missing("CHINWAG_RELEASE_MLDSA65_SEED"));
+        }
+        let seed = MlDsa65Seed::load_from_0600_file_nofollow(&path)
+            .map_err(|_| missing("CHINWAG_RELEASE_MLDSA65_SEED"))?;
+        let now = now_unix_secs();
+        let trust = PqcTrust::load(now).map_err(missing)?;
+        let key = trust
+            .roster
+            .get_by_key_id(&seed.verifying_key().key_id())
+            .ok_or(ReleaseSyncError::UnauthorizedSigner)?;
+        if key.seat != "INFRAJR" || key.role != crate::bus_v4::BUS_SIGNING_ROLE {
+            return Err(ReleaseSyncError::UnauthorizedSigner);
+        }
+        if policy == BusV4Policy::StrictPqcOnly {
+            let cohort = std::env::var("CHINWAG_RELEASE_COHORT")
+                .map_err(|_| missing("CHINWAG_RELEASE_COHORT"))?;
+            let required_host_seats: BTreeMap<String, String> =
+                serde_json::from_str(&cohort).map_err(|_| missing("CHINWAG_RELEASE_COHORT"))?;
+            // Receipts prove the cohort already runs a PQC-capable release.
+            // The new artifact cannot have installation receipts yet.
+            let gate = ReleaseTransitionGate {
+                target_release_sha: std::env::var("CHINWAG_RELEASE_TRANSITION_SHA")
+                    .map_err(|_| missing("CHINWAG_RELEASE_TRANSITION_SHA"))?,
+                required_host_seats,
+            };
+            let journal = crate::bus_wait_journal::snapshot(repo)
+                .map_err(|_| missing("release cohort journal unavailable"))?;
+            gate.verify_strict_pqc_ready(&journal.rows, &trust.roster, now)
+                .map_err(|_| missing("strict_pqc cohort not ready"))?;
+        }
+        Ok(Some(Self { seed, trust }))
+    }
+
+    fn sign(&self, legacy: BusMessage) -> Result<BusMessage, ReleaseSyncError> {
+        let message = dual_sign_release_manifest(legacy, &self.seed)
+            .map_err(|_| ReleaseSyncError::SignatureInvalid)?;
+        verify_release_v4(&message, &self.trust, now_unix_secs())?;
+        Ok(message)
+    }
+}
+
+// Releases retain the pinned Ed25519 witness even after the cohort gate.
+// Require v4 directly, without applying the v4-only native-wait wire rule.
+fn verify_release_v4(
+    message: &BusMessage,
+    trust: &PqcTrust,
+    now: u64,
+) -> Result<(), ReleaseSyncError> {
+    verify_bus_message_v4_with_roster(message, &trust.roster, BusV4Policy::DualTransition, now)
+        .map_err(|_| ReleaseSyncError::SignatureInvalid)
 }
 
 pub fn is_release_built_candidate(msg: &BusMessage) -> bool {
@@ -3135,6 +3259,19 @@ fn verify_release_built_message_with_roots(
     verifying_key
         .verify_strict(payload.as_bytes(), &signature)
         .map_err(|_| ReleaseSyncError::SignatureInvalid)?;
+
+    let policy =
+        release_policy()?.or_else(|| PqcTrust::configured().then_some(BusV4Policy::DualTransition));
+    if let Some(policy) = policy
+        && (policy == BusV4Policy::StrictPqcOnly
+            || msg.sig_version.is_some()
+            || msg.sender_key_id_mldsa65.is_some()
+            || msg.signature_mldsa65_b64url.is_some())
+    {
+        let now = now_unix_secs();
+        let trust = PqcTrust::load(now).map_err(ReleaseSyncError::SigningIdentityUnavailable)?;
+        verify_release_v4(msg, &trust, now)?;
+    }
 
     let raw_json = msg
         .body
@@ -3735,6 +3872,8 @@ fn publish_release_inner(
         None => resolve_git_commit_and_epoch(req.repo_root)?,
     };
 
+    let pqc = ReleaseSigner::configured(req.repo_root)?;
+
     // Fast pre-flight monotonic check under the cross-process lock before staging/uploading.
     {
         let _lock = acquire_release_sync_lock(req.home_dir)?;
@@ -3839,6 +3978,18 @@ fn publish_release_inner(
             rollback: req.rollback,
         };
         manifest.validate_structural()?;
+        let legacy = sign_release_manifest(
+            &publisher_actor,
+            &manifest,
+            signing_key,
+            0,
+            now_unix_secs(),
+            iso_now_string(),
+        )?;
+        let release_built_message = match &pqc {
+            Some(signer) => signer.sign(legacy)?,
+            None => legacy,
+        };
 
         set_dir_and_entry_immutable(&op_dir_fd, req.binary, false)?;
         let (install_path, previous_backup_path) =
@@ -3847,17 +3998,6 @@ fn publish_release_inner(
         drop(op_dir_fd);
         let _ = fs::remove_dir(&op_dir);
         op_guard.disarm();
-
-        let manifest_json = serde_json::to_string(&manifest)
-            .map_err(|_| ReleaseSyncError::InstallFailed("manifest_serialize".into()))?;
-        let body = format!("{RELEASE_BUILT_PREFIX}{manifest_json}");
-        let release_built_message = sign_structured_bus_message(
-            &publisher_actor,
-            "#all",
-            Some("CHWG-0261".to_owned()),
-            body,
-            signing_key,
-        );
 
         record_installed_state(
             req.home_dir,
@@ -5050,6 +5190,235 @@ mod tests {
         assert!(
             vk1.verify_strict(b"", &Signature::from_bytes(&bad_sig))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn trust_only_receiver_rejects_invalid_v4_without_enabling_publication() {
+        use crate::bus_v4::{PolicyCases, emit_dual_signed_release_built, run_policy_cases};
+        let Some(dir) = run_policy_cases(PolicyCases::Receiver) else {
+            return;
+        };
+        assert!(PqcTrust::configured());
+        assert!(release_policy().unwrap().is_none());
+        assert!(ReleaseSigner::configured(&dir).unwrap().is_none());
+        let key = iroh::SecretKey::generate();
+        let table = [("INFRAJR", *key.public().as_bytes())];
+        let roots = ReleaseTrustRoots {
+            seat_pubkeys: &table,
+            allowed_signers: ALLOWED_RELEASE_SIGNERS,
+        };
+        let seed = MlDsa65Seed::load_from_0600_file_nofollow(&dir.join("bus.seed")).unwrap();
+        let mut msg = emit_dual_signed_release_built(
+            1,
+            now_unix_secs(),
+            "fixture",
+            "INFRAJR#fixture",
+            "studio",
+            "525acf5de04899824bf55fffcab561247ba94e1c",
+            &key,
+            &seed,
+        )
+        .unwrap();
+        verify_release_built_message_with_roots(&msg, &roots).unwrap();
+        let sig = msg.signature_mldsa65_b64url.as_mut().unwrap();
+        let replacement = if sig.starts_with('A') { "B" } else { "A" };
+        sig.replace_range(..1, replacement);
+        assert_eq!(
+            verify_release_built_message_with_roots(&msg, &roots),
+            Err(ReleaseSyncError::SignatureInvalid)
+        );
+        msg.signature_mldsa65_b64url = None;
+        assert_eq!(
+            verify_release_built_message_with_roots(&msg, &roots),
+            Err(ReleaseSyncError::SignatureInvalid)
+        );
+        msg.sender_key_id_mldsa65 = None;
+        msg.sig_version = None;
+        verify_release_built_message_with_roots(&msg, &roots).unwrap();
+    }
+
+    #[test]
+    fn real_publisher_preserves_legacy_manifest_and_enforces_release_policy() {
+        use crate::bus_v4::{BUS_SIG_V4_DOMAIN, run_policy_cases, sign_bus_message_v4};
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let Some(dir) = run_policy_cases(crate::bus_v4::PolicyCases::Publisher) else {
+            return;
+        };
+        let strict = release_policy().unwrap() == Some(BusV4Policy::StrictPqcOnly);
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert!(home.starts_with(&dir));
+        let repo = home.join("repo");
+        fs::create_dir(&repo).unwrap();
+        let source = build_macho_test_binary(&repo, "dual");
+        let key = random_signing_key();
+        let table = [("INFRAJR", key.verifying_key().to_bytes())];
+        let roots = ReleaseTrustRoots {
+            seat_pubkeys: &table,
+            allowed_signers: ALLOWED_RELEASE_SIGNERS,
+        };
+        let store = InMemoryArtifactStore::new();
+        let actor = "INFRAJR#5b7a79c5635207d8287ece79686f4ec2";
+        let commit = "e3066b482cece10f1f60e539b80c1daef743b9fc";
+        let request = || PublishReleaseRequest {
+            home_dir: &home,
+            repo_root: &repo,
+            binary: "chinwag",
+            source_binary_path: &source,
+            explicit_from: Some(actor),
+            rollback: false,
+            commit_override: Some((commit.into(), 1700000100)),
+        };
+        let held = || {
+            publish_release_inner(
+                request(),
+                &store,
+                |_| panic!("published while held"),
+                &roots,
+                Some(&key),
+            )
+            .unwrap_err()
+        };
+        assert_eq!(
+            held(),
+            ReleaseSyncError::SigningIdentityUnavailable("CHINWAG_RELEASE_MLDSA65_SEED")
+        );
+        let seed = MlDsa65Seed::load_from_0600_file_nofollow(&dir.join("bus.seed")).unwrap();
+        seed.write_new_0600_file_nofollow(&home.join("publisher.seed"))
+            .unwrap();
+        if strict {
+            let Ok(transition) = std::env::var("CHINWAG_RELEASE_TRANSITION_SHA") else {
+                assert_eq!(
+                    held(),
+                    ReleaseSyncError::SigningIdentityUnavailable("CHINWAG_RELEASE_TRANSITION_SHA")
+                );
+                assert!(store.blobs.lock().unwrap().is_empty());
+                return;
+            };
+            assert_ne!(transition, commit);
+            assert_eq!(
+                held(),
+                ReleaseSyncError::SigningIdentityUnavailable("strict_pqc cohort not ready")
+            );
+            let write_receipt = |installed: &str| {
+                let mut receipt = sign_structured_bus_message(
+                    &ActorAddress::parse(actor).unwrap(),
+                    "#all",
+                    None,
+                    format!("event=RELEASE_INSTALLED\nhost=studio\nrelease_sha={installed}"),
+                    &key,
+                );
+                receipt.seq = 1;
+                sign_bus_message_v4(&mut receipt, &seed).unwrap();
+                fs::write(
+                    repo.join(".chinwag/bus/messages.jsonl"),
+                    format!("{}\n", serde_json::to_string(&receipt).unwrap()),
+                )
+                .unwrap();
+            };
+            write_receipt(commit);
+            assert_eq!(
+                held(),
+                ReleaseSyncError::SigningIdentityUnavailable("strict_pqc cohort not ready")
+            );
+            write_receipt(&transition);
+        }
+        assert!(store.blobs.lock().unwrap().is_empty());
+        let mut wire = vec![];
+        let outcome = publish_release_inner(
+            request(),
+            &store,
+            |message| {
+                wire = serde_json::to_vec(message).unwrap();
+                Ok(17)
+            },
+            &roots,
+            Some(&key),
+        )
+        .unwrap();
+        assert_eq!(outcome.manifest.git_commit, commit);
+        assert_eq!(
+            wire,
+            serde_json::to_vec(&outcome.release_built_message).unwrap()
+        );
+
+        // Exact BusMessage schema from 3020a812. Deserialize the unmodified
+        // callback bytes, then verify the old reader's retained fields.
+        #[derive(Deserialize, Serialize)]
+        struct LegacyMessage {
+            id: String,
+            seq: u64,
+            ts_unix: u64,
+            ts_iso: String,
+            room: String,
+            sender: String,
+            sender_cast: String,
+            sender_endpoint_id: String,
+            to: Option<String>,
+            task_id: Option<String>,
+            body: String,
+            digest_sha256: String,
+            #[serde(default)]
+            pubkey_ed25519: Option<String>,
+            #[serde(default)]
+            signature_ed25519: Option<String>,
+            #[serde(default)]
+            sig_verified: bool,
+        }
+        let legacy: LegacyMessage = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(legacy.room, "#all");
+        assert_eq!(
+            legacy.body,
+            format!(
+                "RELEASE_BUILT {}",
+                serde_json::to_string(&outcome.manifest).unwrap()
+            )
+        );
+        let old: BusMessage =
+            serde_json::from_value(serde_json::to_value(&legacy).unwrap()).unwrap();
+        assert!(is_release_built_candidate(&old));
+        let ed = decode_hex_64_any_case(old.signature_ed25519.as_deref().unwrap()).unwrap();
+        key.verifying_key()
+            .verify_strict(
+                canonical_bus_signing_payload(&old).as_bytes(),
+                &Signature::from_bytes(&ed),
+            )
+            .unwrap();
+        assert_eq!(
+            verify_release_built_message_with_roots(&old, &roots).is_ok(),
+            !strict
+        );
+
+        let message: BusMessage = serde_json::from_slice(&wire).unwrap();
+        assert!(is_release_built_candidate(&message));
+        assert_eq!(message.sig_version.as_deref(), Some(BUS_SIG_V4_DOMAIN));
+        assert_eq!(
+            verify_release_built_message_with_roots(&message, &roots).unwrap(),
+            outcome.manifest
+        );
+        let mut bad = message.clone();
+        bad.body = bad.body.replacen("e3066b48", "f3066b48", 1);
+        assert_eq!(
+            verify_release_built_message_with_roots(&bad, &roots),
+            Err(ReleaseSyncError::SignatureInvalid)
+        );
+        let mut bad = message.clone();
+        let mut sig = URL_SAFE_NO_PAD
+            .decode(message.signature_mldsa65_b64url.unwrap())
+            .unwrap();
+        sig[0] ^= 1;
+        bad.signature_mldsa65_b64url = Some(URL_SAFE_NO_PAD.encode(sig));
+        assert_eq!(
+            verify_release_built_message_with_roots(&bad, &roots),
+            Err(ReleaseSyncError::SignatureInvalid)
+        );
+        let mut bad: BusMessage = serde_json::from_slice(&wire).unwrap();
+        let mut sig = ed;
+        sig[0] ^= 1;
+        bad.signature_ed25519 = Some(hex::encode(sig));
+        assert_eq!(
+            verify_release_built_message_with_roots(&bad, &roots),
+            Err(ReleaseSyncError::SignatureInvalid)
         );
     }
 

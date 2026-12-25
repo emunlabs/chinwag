@@ -64,6 +64,87 @@ pub enum BusV4Policy {
     StrictPqcOnly,
 }
 
+impl BusV4Policy {
+    pub(crate) fn configured(name: &'static str) -> Result<Option<Self>, &'static str> {
+        match std::env::var(name) {
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Ok(value) if value == "dual_transition" => Ok(Some(Self::DualTransition)),
+            Ok(value) if value == "strict_pqc" => Ok(Some(Self::StrictPqcOnly)),
+            _ => Err(name),
+        }
+    }
+}
+
+/// Operator-selected ceremony artifacts. Never derive the pin from a message,
+/// an enrollment, or the candidate repository.
+pub(crate) struct PqcTrust {
+    pub root: chinwag_pqc::slhdsa::SlhDsa192sPublicKey,
+    pub min_authority_epoch: u64,
+    pub roster: VerifiedOfflineRoster,
+}
+
+impl PqcTrust {
+    pub fn configured() -> bool {
+        std::env::var_os("CHINWAG_PQC_ROOT_PIN").is_some()
+            || std::env::var_os("CHINWAG_PQC_ROSTER").is_some()
+    }
+
+    pub fn load(now: u64) -> Result<Self, &'static str> {
+        use chinwag_pqc::trust::{
+            MAX_OFFLINE_ROSTER_BYTES, OfflineRosterBundleV2, RootTrustPinFile,
+        };
+        use std::{io::Read, os::unix::fs::MetadataExt, path::PathBuf};
+        fn read(name: &'static str, limit: usize) -> Result<Vec<u8>, &'static str> {
+            let path = PathBuf::from(std::env::var_os(name).ok_or(name)?);
+            if !path.is_absolute() || path.canonicalize().map_err(|_| name)? != path {
+                return Err(name);
+            }
+            let (file, meta) = crate::release_sync::open_regular_file_nofollow(&path, true, true)
+                .map_err(|_| name)?;
+            if meta.mode() & 0o7022 != 0 || meta.len() > limit as u64 {
+                return Err(name);
+            }
+            let mut data = Vec::new();
+            file.take(limit as u64 + 1)
+                .read_to_end(&mut data)
+                .map_err(|_| name)?;
+            if data.len() > limit {
+                return Err(name);
+            }
+            Ok(data)
+        }
+        let pin: RootTrustPinFile = serde_json::from_slice(&read("CHINWAG_PQC_ROOT_PIN", 4096)?)
+            .map_err(|_| "invalid PQC root pin")?;
+        let artifact = if pin.bound_release_artifact_sha256.is_some() {
+            let exe = std::env::current_exe().map_err(|_| "PQC executable unavailable")?;
+            Some(hex::encode(
+                crate::release_sync::local_binary_sha256(&exe).ok_or("PQC executable digest")?,
+            ))
+        } else {
+            None
+        };
+        let root = pin
+            .verify_pin(artifact.as_deref())
+            .map_err(|_| "invalid PQC root pin or artifact")?;
+        let roster = OfflineRosterBundleV2::verify_bytes(
+            &read("CHINWAG_PQC_ROSTER", MAX_OFFLINE_ROSTER_BYTES)?,
+            &root,
+            pin.min_roster_epoch,
+            artifact.as_deref(),
+            now,
+        )
+        .map_err(|_| "invalid or expired PQC roster")?;
+        if roster.bound_release_artifact_sha256 != artifact {
+            return Err("PQC roster artifact binding mismatch");
+        }
+        Ok(Self {
+            root,
+            min_authority_epoch: pin.min_authority_epoch,
+            roster,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BusV4Error {
     BinaryFrameTooLarge,
@@ -549,6 +630,11 @@ impl ReleaseTransitionGate {
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             || self.required_host_seats.is_empty()
+            || self.required_host_seats.iter().any(|(host, seat)| {
+                host.trim().is_empty()
+                    || host.chars().any(char::is_control)
+                    || seat.trim().is_empty()
+            })
         {
             return Err(BusV4Error::Malformed);
         }
@@ -610,21 +696,51 @@ impl ReleaseTransitionGate {
     }
 }
 
-/// Emits a dual-signed `RELEASE_BUILT` bus message carrying BOTH legacy `Ed25519`
-/// (`chinwag-bus-sig-v2`) AND `ML-DSA-65` (`chinwag-bus-sig-v4`) signatures so legacy
-/// Node 2 `tracker.sh` readers AND upgraded PQC v4 readers can both verify the build
-/// announcement during the Node 1 -> Node 2 transition window without deadlock (`CHWG-PQC-01` #10).
+/// Add v4 to the publisher's exact Ed25519-signed manifest. A host and commit
+/// alone cannot represent a release (the artifact digests and size are required).
+pub fn dual_sign_release_manifest(
+    mut message: BusMessage,
+    seed: &MlDsa65Seed,
+) -> Result<BusMessage, BusV4Error> {
+    use crate::release_sync::{RELEASE_BUILT_PREFIX, ReleaseManifestV1};
+    let manifest: ReleaseManifestV1 = serde_json::from_str(
+        message
+            .body
+            .strip_prefix(RELEASE_BUILT_PREFIX)
+            .ok_or(BusV4Error::Malformed)?,
+    )
+    .map_err(|_| BusV4Error::Malformed)?;
+    manifest
+        .validate_structural()
+        .map_err(|_| BusV4Error::Malformed)?;
+    if message.room != "#all"
+        || message.signature_ed25519.is_none()
+        || message.pubkey_ed25519.is_none()
+        || message.digest_sha256 != message_digest(&message)
+        || message.id != format!("bus-{}-{}", message.ts_unix, &message.digest_sha256[..8])
+    {
+        return Err(BusV4Error::WitnessMismatch);
+    }
+    sign_bus_message_v4(&mut message, seed)?;
+    Ok(message)
+}
+
+/// Compatibility probe for standalone readers and transport tests. The old
+/// call shape supplies no artifact, so use the host bytes as the fixture and
+/// refuse production seat credentials. Real releases use [`dual_sign_release_manifest`].
+#[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 pub fn emit_dual_signed_release_built(
     seq: u64,
     ts_unix: u64,
     ts_iso: impl Into<String>,
-    sender_actor: impl Into<String>,
+    sender: impl Into<String>,
     host: &str,
     release_sha: &str,
-    ed25519_secret: &iroh::SecretKey,
-    mldsa65_seed: &MlDsa65Seed,
+    ed: &iroh::SecretKey,
+    seed: &MlDsa65Seed,
 ) -> Result<BusMessage, BusV4Error> {
+    use crate::release_sync::{self, CURRENT_TARGET_TRIPLE, ReleaseManifestV1};
     if release_sha.len() != 40
         || !release_sha
             .bytes()
@@ -634,37 +750,164 @@ pub fn emit_dual_signed_release_built(
     {
         return Err(BusV4Error::Malformed);
     }
-    let sender = sender_actor.into();
-    let parsed_actor = ActorAddress::parse(&sender).map_err(|_| BusV4Error::InvalidActor)?;
-    let sender_cast = parsed_actor.seat().to_owned();
-    let ed_pub_hex = hex::encode(ed25519_secret.public().as_bytes());
-    let mut msg = BusMessage {
-        id: String::new(),
+    let sha256 = hex::encode(release_sync::compute_sha256_bytes(host.as_bytes()));
+    let manifest = ReleaseManifestV1 {
+        schema: release_sync::RELEASE_MANIFEST_SCHEMA.into(),
+        binary: "chinwag".into(),
+        target_triple: CURRENT_TARGET_TRIPLE.into(),
+        git_commit: release_sha.into(),
+        commit_epoch: ts_unix,
+        built_at_ms: ts_unix.checked_mul(1000).ok_or(BusV4Error::Malformed)?,
+        artifact_key: release_sync::expected_artifact_key(
+            "chinwag",
+            CURRENT_TARGET_TRIPLE,
+            &sha256,
+        ),
+        sha256,
+        blake3: blake3::hash(host.as_bytes()).to_hex().to_string(),
+        size_bytes: host.len() as u64,
+        rollback: false,
+    };
+    let actor = ActorAddress::parse(&sender.into()).map_err(|_| BusV4Error::InvalidActor)?;
+    if crate::canonical_seat_pubkeys::canonical_seat_pubkey(actor.seat())
+        == Some(*ed.public().as_bytes())
+    {
+        return Err(BusV4Error::WitnessMismatch);
+    }
+    let mut msg = release_sync::sign_release_manifest(
+        &actor,
+        &manifest,
+        &ed25519_dalek::SigningKey::from_bytes(&ed.to_bytes()),
         seq,
         ts_unix,
-        ts_iso: ts_iso.into(),
-        room: "#all".into(),
-        sender,
-        sender_cast,
-        sender_endpoint_id: ed_pub_hex.clone(),
-        to: Some("@ALL".into()),
-        task_id: Some("CHWG-PQC-01".into()),
-        body: format!("event=RELEASE_BUILT\nhost={host}\nrelease_sha={release_sha}"),
-        digest_sha256: String::new(),
-        pubkey_ed25519: Some(ed_pub_hex),
-        signature_ed25519: None,
-        sig_version: None,
-        sender_key_id_mldsa65: None,
-        signature_mldsa65_b64url: None,
-        sig_verified: false,
+        ts_iso.into(),
+    )
+    .map_err(|_| BusV4Error::Malformed)?;
+    msg.sig_verified = false;
+    dual_sign_release_manifest(msg, seed)
+}
+
+/// Exercise real environment selection in isolated children. Test threads
+/// never race on process-global configuration or access the operator's keys.
+#[cfg(test)]
+pub(crate) enum PolicyCases {
+    Wait,
+    Publisher,
+    Receiver,
+}
+
+#[cfg(test)]
+pub(crate) fn run_policy_cases(cases: PolicyCases) -> Option<std::path::PathBuf> {
+    use chinwag_pqc::slhdsa::SlhDsa192sSigningKey;
+    use chinwag_pqc::trust::{
+        HostAuthorityV2, OfflineRosterBundleV2, RootTrustPinFile, RosterEntryV2,
     };
-    msg.digest_sha256 = message_digest(&msg);
-    msg.id = format!("bus-{}-{}", msg.ts_unix, &msg.digest_sha256[..8]);
-    let ed_payload = crate::bus_wait_message::signing_payload(&msg);
-    let ed_sig = ed25519_secret.sign(ed_payload.as_bytes());
-    msg.signature_ed25519 = Some(hex::encode(ed_sig.to_bytes()));
-    sign_bus_message_v4(&mut msg, mldsa65_seed)?;
-    Ok(msg)
+    use std::{fs, process::Command};
+    if let Some(dir) = std::env::var_os("CHINWAG_TEST_POLICY_DIR") {
+        return Some(dir.into());
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let root = SlhDsa192sSigningKey::generate().unwrap();
+    let pin = RootTrustPinFile::new(&root.verifying_key(), None, 2, 3).unwrap();
+    fs::write(dir.join("pin"), serde_json::to_vec(&pin).unwrap()).unwrap();
+    let now = crate::release_sync::now_unix_ms() / 1000;
+    let mut entries = vec![];
+    for (seat, role, name) in [
+        ("INFRAJR", BUS_SIGNING_ROLE, "bus.seed"),
+        ("OWNER", "enrollment_authority", "owner.seed"),
+    ] {
+        let seed = MlDsa65Seed::generate().unwrap();
+        seed.write_new_0600_file_nofollow(&dir.join(name)).unwrap();
+        entries.push(
+            RosterEntryV2::new(seat, role, 1, &seed.verifying_key(), now - 1, now + 3600).unwrap(),
+        );
+    }
+    let (_, roster) = OfflineRosterBundleV2::sign_new(
+        &root,
+        2,
+        2,
+        now - 1,
+        now + 3600,
+        None,
+        None,
+        entries.clone(),
+        vec![],
+    )
+    .unwrap();
+    fs::write(dir.join("roster"), roster).unwrap();
+    if matches!(cases, PolicyCases::Wait) {
+        entries.retain(|entry| entry.role == "enrollment_authority");
+        let (_, revoked) = OfflineRosterBundleV2::sign_new(
+            &root,
+            3,
+            2,
+            now - 1,
+            now + 3600,
+            None,
+            None,
+            entries,
+            vec![],
+        )
+        .unwrap();
+        fs::write(dir.join("sender-removed"), revoked).unwrap();
+        let authority = HostAuthorityV2::sign_new(&root, 3, vec![], vec![]).unwrap();
+        fs::write(
+            dir.join("authority"),
+            serde_json::to_vec(&authority).unwrap(),
+        )
+        .unwrap();
+    }
+    let policies: &[&str] = match cases {
+        PolicyCases::Receiver => &["unset"],
+        PolicyCases::Publisher => &["dual_transition", "strict_pqc", "missing_transition"],
+        PolicyCases::Wait => &["dual_transition", "strict_pqc"],
+    };
+    for &policy in policies {
+        let home = dir.join(policy);
+        fs::create_dir(&home).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("HOME", &home)
+            .env("CHINWAG_TEST_POLICY_DIR", &dir)
+            .env("CHINWAG_PQC_ROOT_PIN", dir.join("pin"))
+            .env("CHINWAG_PQC_ROSTER", dir.join("roster"))
+            .env_remove("CHINWAG_RELEASE_MLDSA65_SEED")
+            .env_remove("CHINWAG_RELEASE_SIG_POLICY")
+            .env_remove("CHINWAG_RELEASE_TRANSITION_SHA");
+        match cases {
+            PolicyCases::Wait => {
+                let roster = home.join("roster");
+                fs::copy(dir.join("roster"), &roster).unwrap();
+                child
+                    .env("CHINWAG_PQC_ROSTER", roster)
+                    .env("CHINWAG_BUS_SIG_POLICY", policy);
+            }
+            PolicyCases::Publisher => {
+                child
+                    .env("CHINWAG_RELEASE_MLDSA65_SEED", home.join("publisher.seed"))
+                    .env("CHINWAG_RELEASE_COHORT", r#"{"studio":"INFRAJR"}"#);
+                if policy == "missing_transition" {
+                    child.env("CHINWAG_RELEASE_SIG_POLICY", "strict_pqc");
+                } else {
+                    child.env("CHINWAG_RELEASE_SIG_POLICY", policy).env(
+                        "CHINWAG_RELEASE_TRANSITION_SHA",
+                        "525acf5de04899824bf55fffcab561247ba94e1c",
+                    );
+                }
+            }
+            PolicyCases::Receiver => {}
+        }
+        let output = child.output().unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && log.contains("1 passed"),
+            "{policy}: {log} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1275,6 +1518,7 @@ mod tests {
             &pqc_seed,
         )
         .unwrap();
+        assert!(crate::release_sync::is_release_built_candidate(&dual_msg));
         assert!(dual_msg.pubkey_ed25519.is_some());
         assert!(dual_msg.signature_ed25519.is_some());
         assert_eq!(dual_msg.sig_version.as_deref(), Some(BUS_SIG_V4_DOMAIN));
