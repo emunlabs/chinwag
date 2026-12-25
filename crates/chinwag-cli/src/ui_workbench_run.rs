@@ -11394,11 +11394,9 @@ mod tests {
         let root = fs::canonicalize(temp.path()).unwrap();
         init_test_repo(&root);
         fs::create_dir(root.join(".chinwag")).unwrap();
-        fs::write(
-            root.join(".chinwag/allowed_signers"),
-            "# selected fixture\n",
-        )
-        .unwrap();
+        let trust = chinwag_cli::seat_pubkey_registry::install_test_external_allowed_signers(
+            "# selected external operator fixture\n",
+        );
         let selection = Arc::new(
             feature_cli_run::select_cli_repository(&[
                 "--repo".into(),
@@ -11420,15 +11418,21 @@ mod tests {
             );
             assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
             let value: Value = serde_json::from_str(split_http_body(&response)).unwrap();
-            assert!(
-                value[field]
-                    .as_str()
-                    .unwrap()
-                    .starts_with(selection.root().to_str().unwrap()),
-                "{route}: {value}"
-            );
             if route == "a509" {
+                assert_eq!(
+                    value[field].as_str().unwrap(),
+                    trust.path.to_str().unwrap(),
+                    "{route}: {value}"
+                );
                 assert_eq!(value["private_keys_read"], false);
+            } else {
+                assert!(
+                    value[field]
+                        .as_str()
+                        .unwrap()
+                        .starts_with(selection.root().to_str().unwrap()),
+                    "{route}: {value}"
+                );
             }
         }
     }
