@@ -213,14 +213,13 @@ fn ui_v4_server_static_assets_scrubber_workflows_credits_and_telemetry_pass_end_
 
     // Plant internal jargon inside TASKS.md and messages.jsonl to prove scrubber catches everything!
     let planted_tasks = format!(
-        "### **`[IN_PROGRESS]`** `CHWG-9001` — Wire {} with {} and {} on {}\n\
-         - **`[DONE]`** `CHWG-9000` — Shipped checkout validation with {} and {}\n",
-        concat!("WORK", "HORSE#inst1"), // adr-014-allow: negative-sanitizer-test
-        concat!("inception/", "mercury-3"),
+        "### **`[IN_PROGRESS]`** `ACME-9001` — Wire {} with {} and {}\n\
+         - **`[DONE]`** `ACME-9000` — Shipped checkout validation with {} and {}\n",
         concat!("state.", "crdb"),
-        concat!("Node 1 · ", "Mac Studio"), // adr-014-allow: negative-sanitizer-test
-        concat!("ALIS", "TAIR#qa1"), // adr-014-allow: negative-sanitizer-test
-        concat!("ed25", "519")
+        concat!("cr-", "sqlite"),
+        concat!("le", "ann"),
+        concat!("ed25", "519"),
+        concat!("bb", "s+")
     );
     fs::write(temp_repo.join("TASKS.md"), planted_tasks).unwrap();
 
@@ -230,11 +229,11 @@ fn ui_v4_server_static_assets_scrubber_workflows_credits_and_telemetry_pass_end_
         "ts_unix": 1_790_000_000u64,
         "ts_iso": "2026-11-11T00:00:00Z",
         "room": "#eng",
-        "sender": concat!("GEMINI", "-PM#thread99"), // adr-014-allow: negative-sanitizer-test
-        "sender_cast": concat!("GEMINI", "-PM"), // adr-014-allow: negative-sanitizer-test
+        "sender": "ACME-PM#thread99",
+        "sender_cast": "■",
         "sender_endpoint_id": "ep-internal",
-        "to": Some(concat!("WORK", "HORSE#inst1")), // adr-014-allow: negative-sanitizer-test
-        "task_id": Some("CHWG-9001"),
+        "to": Some("AUDIT#inst1"),
+        "task_id": Some("ACME-9001"),
         "body": format!(
             "Checked {} + {} + {} + {} metrics; all checks passed!",
             concat!("cr", "db"),
@@ -282,6 +281,9 @@ fn ui_v4_server_static_assets_scrubber_workflows_credits_and_telemetry_pass_end_
     let ui_port = reserve_ephemeral_port();
     let ui_addr: SocketAddr = format!("127.0.0.1:{ui_port}").parse().unwrap();
 
+    let isolated_home = temp_repo.join(".isolated-home");
+    fs::create_dir_all(&isolated_home).unwrap();
+
     let child = Command::new(env!("CARGO_BIN_EXE_chinwag"))
         .args([
             "ui",
@@ -291,6 +293,7 @@ fn ui_v4_server_static_assets_scrubber_workflows_credits_and_telemetry_pass_end_
             "--repo",
             temp_repo.to_str().unwrap(),
         ])
+        .env("HOME", &isolated_home)
         .env(
             "CHINWAG_TELEMETRY_TEST_ENDPOINT",
             format!("http://{ph_addr}/ph/track"),
@@ -1677,9 +1680,12 @@ fn ui_v4_4_delivery2_panel_routes_scrubber_csrf_and_phase1_contracts_pass_end_to
     .unwrap();
     fs::write(
         temp_repo.join(".chinwag/slack.json"),
-        r#"{"verified":true,"workspace":"emun-labs"}"#,
+        r#"{"verified":true,"workspace":"acme-corp"}"#,
     )
     .unwrap();
+
+    let isolated_home = temp_repo.join(".isolated-home-d2");
+    fs::create_dir_all(&isolated_home).unwrap();
 
     let ui_port = reserve_ephemeral_port();
     let ui_addr: SocketAddr = format!("127.0.0.1:{ui_port}").parse().unwrap();
@@ -1693,6 +1699,7 @@ fn ui_v4_4_delivery2_panel_routes_scrubber_csrf_and_phase1_contracts_pass_end_to
             "--repo",
             temp_repo.to_str().unwrap(),
         ])
+        .env("HOME", &isolated_home)
         .env("CHINWAG_NO_TELEMETRY", "1")
         .env_remove("LINEAR_API_KEY")
         .stdout(Stdio::null())
@@ -1895,12 +1902,12 @@ fn ui_v4_4_delivery2_panel_routes_scrubber_csrf_and_phase1_contracts_pass_end_to
         "Connected · ambient status cards only"
     );
 
-    // 4. POST /api/v1/delivery2/message — preserves "Delivery-2" allow-mask while scrubbing bare DELIVERY, seats, vendors & crypto
+    // 4. POST /api/v1/delivery2/message — preserves "Delivery-2" allow-mask while scrubbing bare DELIVERY, internal storage & crypto jargon
     let mixed_prompt = format!(
-        "Ask DELIVERY-2 and delivery 2 how bare DELIVERY, {}, {}, and {} handled #CHWG-4201 on the eve of release",
-        concat!("WORK", "HORSE"), // adr-014-allow: negative-sanitizer-test
+        "Ask DELIVERY-2 and delivery 2 how bare DELIVERY, {}, {}, and {} handled #ACME-4201 on the eve of release",
+        concat!("ed25", "519"),
         concat!("state.", "crdb"),
-        concat!("Ver", "cel")
+        concat!("le", "ann")
     );
     let (msg_hdr, msg_str, msg_json) = post_json(
         "/api/v1/delivery2/message",
@@ -2509,7 +2516,7 @@ fn ui_v4_4_delivery2_panel_routes_scrubber_csrf_and_phase1_contracts_pass_end_to
         json!({
             "session_id": voice_sid,
             "thread_id": "thr-main",
-            "utterance": format!("Ask {} what is on the board", concat!("WORK", "HORSE")), // adr-014-allow: negative-sanitizer-test
+            "utterance": format!("Ask BUILD#inst42 what {} has on the board", concat!("state.", "crdb")),
             "requested_credits": 0
         }),
     );

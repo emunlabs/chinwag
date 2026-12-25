@@ -1525,7 +1525,7 @@ fn map_internal_seat_token(token: &str) -> Option<&'static str> {
             return Some("Coding Agent");
         }
     }
-    if has_instance || (had_sigil && is_all_caps_handle) {
+    if (has_instance || had_sigil) && is_all_caps_handle {
         if upper == "PM" || upper.ends_with("-PM") || upper == "DELIVERY" {
             return Some("Chinwag PM");
         }

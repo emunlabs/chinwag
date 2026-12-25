@@ -281,7 +281,15 @@ pub fn build(
 
     let seat_upper = seat.to_ascii_uppercase();
     let allowed_signers =
-        crate::seat_pubkey_registry::configured_allowed_signers_path_for_home(home);
+        match crate::seat_pubkey_registry::validated_external_allowed_signers_path_for_home(home) {
+            Ok(path) => path,
+            Err(err) => {
+                return SeatSigning::skipped(format!(
+                    "external operator allowed_signers path refused ({}); commit signing not injected",
+                    err.code()
+                ));
+            }
+        };
     let entries: [(&str, String); ENTRY_COUNT as usize] = [
         ("user.name", format!("{seat_upper} (agent)")),
         ("user.email", email),

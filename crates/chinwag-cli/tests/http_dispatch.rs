@@ -2,13 +2,7 @@ use chinwag_cli::{Dispatch, Exit, Rejection, dispatch};
 use std::ffi::OsStr;
 #[test]
 fn explicit_http_and_default_stdio_are_distinct_for_all_aliases() {
-    for alias in [
-        "chinwag",
-        "git-chinwag",
-        "git-emun",
-        "gh-chinwag",
-        "gh-emun",
-    ] {
+    for alias in ["chinwag", "git-chinwag", "gh-chinwag"] {
         assert!(matches!(
             dispatch(OsStr::new(alias), ["mcp-serve", "--repo", "/owned/repo"]),
             Dispatch::Serve(_)

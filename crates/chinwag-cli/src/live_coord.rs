@@ -689,7 +689,16 @@ fn build_and_verify_beacon_bus_message(
     let actor_str = addr.to_string();
     let seat_upper = addr.seat().to_ascii_uppercase();
     let operator_signers =
-        crate::seat_pubkey_registry::KeyBijectionValidator::load_configured().ok();
+        match crate::seat_pubkey_registry::KeyBijectionValidator::load_configured() {
+            Ok(v) => Some(v),
+            Err(crate::seat_pubkey_registry::TrustAnchorError::Missing) => None,
+            Err(err) => {
+                return Err(format!(
+                    "operator_allowed_signers_refused: {}",
+                    err.code()
+                ));
+            }
+        };
     let seat_registered = operator_signers
         .as_ref()
         .is_some_and(|v| v.pubkey(&seat_upper).is_some());

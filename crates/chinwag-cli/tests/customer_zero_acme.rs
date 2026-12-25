@@ -296,8 +296,9 @@ fn customer_zero_acme_hostile_checkout_allowed_signers_grants_zero_trust() {
         chinwag_cli::seat_pubkey_registry::TrustAnchorError::InsideGitCheckout
     );
 
-    // And `chinwag env lock --check` MUST NOT trust `<repo>/.chinwag/allowed_signers` when external signers are absent.
-    let out = clean_cmd(env!("CARGO_BIN_EXE_chinwag"), &home)
+    // And `chinwag env lock --check` MUST NOT trust `<repo>/.chinwag/allowed_signers`
+    // either when passed explicitly OR via the default path when external operator signers are absent.
+    let out_explicit = clean_cmd(env!("CARGO_BIN_EXE_chinwag"), &home)
         .args([
             "env",
             "lock",
@@ -310,10 +311,34 @@ fn customer_zero_acme_hostile_checkout_allowed_signers_grants_zero_trust() {
         .output()
         .unwrap();
     assert!(
-        !out.status.success(),
+        !out_explicit.status.success(),
         "env lock --check must reject checkout-local --allowed-signers: stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&out_explicit.stdout),
+        String::from_utf8_lossy(&out_explicit.stderr)
+    );
+    let combined_explicit = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out_explicit.stdout),
+        String::from_utf8_lossy(&out_explicit.stderr)
+    );
+    assert!(
+        combined_explicit.contains("TRUST_ANCHOR_INSIDE_GIT_CHECKOUT"),
+        "expected TRUST_ANCHOR_INSIDE_GIT_CHECKOUT in {combined_explicit}"
+    );
+
+    let out_default = clean_cmd(env!("CARGO_BIN_EXE_chinwag"), &home)
+        .args([
+            "env",
+            "lock",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--check",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out_default.status.success(),
+        "env lock --check default path must ignore checkout-local allowed_signers"
     );
 }
 

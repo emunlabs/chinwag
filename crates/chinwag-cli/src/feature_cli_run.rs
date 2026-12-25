@@ -2027,9 +2027,6 @@ mod tests {
         let raw = serde_json::to_string_pretty(&manifest).unwrap();
 
         // Missing external operator allowed_signers -> fails closed (even if checkout plants one!)
-        chinwag_cli::seat_pubkey_registry::set_test_allowed_signers_file(Some(
-            temp.path().join("nonexistent-operator-signers"),
-        ));
         let pub_hex = manifest["signer_pubkey_ed25519"].as_str().unwrap();
         let endpoint_id: EndpointId = pub_hex.parse().unwrap();
         let ssh_pub =
@@ -2042,10 +2039,14 @@ mod tests {
             format!("audit-agent@acme.test namespaces=\"git\" {openssh_line} chinwag AUDIT\n"),
         )
         .unwrap();
-        assert!(
-            verify_plugin_manifest_json(temp.path(), &raw).is_err(),
-            "checkout-local .chinwag/allowed_signers must NEVER verify plugins"
-        );
+        {
+            let _missing =
+                chinwag_cli::seat_pubkey_registry::install_test_missing_allowed_signers();
+            assert!(
+                verify_plugin_manifest_json(temp.path(), &raw).is_err(),
+                "checkout-local .chinwag/allowed_signers must NEVER verify plugins"
+            );
+        }
 
         // Populate external operator allowed_signers with AUDIT's public key
         let _trust = chinwag_cli::seat_pubkey_registry::install_test_external_allowed_signers(
