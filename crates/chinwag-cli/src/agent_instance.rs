@@ -109,12 +109,7 @@ impl ActorAddress {
         {
             return Err(InstanceError::InvalidAddress);
         }
-        let upper = seat.to_ascii_uppercase();
-        let seat = match upper.as_str() {
-            "BRIAN" | "ACTOR-BRIAN" => "Brian".to_owned(),
-            "NIC" | "NICOLA" | "ACTOR-NIC" => "Nic".to_owned(),
-            _ => upper,
-        };
+        let seat = seat.to_ascii_uppercase();
         if seat == "ALL" && instance.is_some() {
             return Err(InstanceError::InvalidAddress);
         }
@@ -129,8 +124,9 @@ impl ActorAddress {
         self.instance.as_deref()
     }
 
+    /// See [`is_human_role`].
     pub fn is_human(&self) -> bool {
-        self.seat == "Brian" || self.seat == "Nic"
+        is_human_role(&self.seat)
     }
 
     pub fn record_author(&self) -> String {
@@ -167,6 +163,273 @@ impl fmt::Display for ActorAddress {
             write!(f, "#{instance}")?;
         }
         Ok(())
+    }
+}
+
+/// Role that marks a seat as a person rather than an agent.
+pub const ROLE_HUMAN: &str = "human";
+/// Role that lets a seat release claims held by other seats after a merge.
+pub const ROLE_AUTHORIZED_MERGER: &str = "authorized_merger";
+
+/// True only when the signed roster, or the operator's own `identity.toml` when
+/// no roster is configured, grants `human` to this seat. Names prove nothing.
+pub fn is_human_role(seat: &str) -> bool {
+    has_role(seat, ROLE_HUMAN)
+}
+
+/// As [`is_human_role`], for `authorized_merger`. `human` does not imply it.
+pub fn is_authorized_merger_role(seat: &str) -> bool {
+    has_role(seat, ROLE_AUTHORIZED_MERGER)
+}
+
+#[cfg(target_os = "macos")]
+fn has_role(seat: &str, role: &str) -> bool {
+    roles::current().grants(seat, role, roles::now_unix())
+}
+
+/// Role sources are only available on macOS, so other hosts grant nothing.
+#[cfg(not(target_os = "macos"))]
+fn has_role(_seat: &str, _role: &str) -> bool {
+    false
+}
+
+/// The seat named by the operator's `identity.toml`, if it is a proven human.
+#[cfg(target_os = "macos")]
+pub fn operator_human_seat() -> Option<String> {
+    let authority = roles::current();
+    let seat = authority.operator_seat()?;
+    authority
+        .grants(seat, ROLE_HUMAN, roles::now_unix())
+        .then(|| seat.to_owned())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) use roles::read_config_file;
+
+#[cfg(target_os = "macos")]
+pub(crate) mod roles {
+    use super::ActorAddress;
+    use crate::bus_v4::PqcTrust;
+    use chinwag_pqc::trust::VerifiedOfflineRoster;
+    use rustix::fs::{Mode, OFlags, open};
+    use std::ffi::OsString;
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+    /// Roster verification is slow, so reuse it briefly. This also bounds how
+    /// long a running process can miss a replaced roster or identity file.
+    const REFRESH: Duration = Duration::from_secs(30);
+
+    #[derive(Clone, Debug)]
+    struct Grant {
+        seat: String,
+        role: String,
+        not_before_unix: u64,
+        not_after_unix: u64,
+    }
+
+    /// Proven role grants. The default value grants nothing.
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct RoleAuthority {
+        grants: Vec<Grant>,
+        operator_seat: Option<String>,
+    }
+
+    impl RoleAuthority {
+        /// Takes a verified roster, so an unsigned one cannot become a grant.
+        pub(crate) fn from_roster(roster: &VerifiedOfflineRoster) -> Self {
+            Self {
+                grants: roster
+                    .active_keys
+                    .values()
+                    .map(|key| Grant {
+                        seat: key.seat.clone(),
+                        role: key.role.clone(),
+                        not_before_unix: key.not_before_unix,
+                        not_after_unix: key.not_after_unix.min(roster.expires_at_unix),
+                    })
+                    .collect(),
+                operator_seat: None,
+            }
+        }
+
+        /// Reads the seat and explicit `role`/`roles` from `identity.toml`.
+        /// Free-text roles such as job titles grant nothing.
+        pub(crate) fn from_identity(raw: &str) -> Self {
+            let Ok(doc) = toml::from_str::<toml::Table>(raw) else {
+                return Self::default();
+            };
+            let nested = doc.get("identity").and_then(toml::Value::as_table);
+            let get = |key: &str| doc.get(key).or_else(|| nested?.get(key));
+            let text = |key: &str| {
+                get(key)
+                    .and_then(toml::Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            };
+            let named = ["actor", "operator", "seat", "human_actor"]
+                .into_iter()
+                .find_map(text)
+                .or_else(|| text("actor_id").map(|id| id.strip_prefix("actor-").unwrap_or(id)));
+            let Some(address) = named
+                .and_then(|raw| ActorAddress::parse(raw).ok())
+                .filter(|address| address.instance().is_none() && address.seat() != "ALL")
+            else {
+                return Self::default();
+            };
+            let listed = get("roles")
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(toml::Value::as_str);
+            Self {
+                grants: text("role")
+                    .into_iter()
+                    .chain(listed)
+                    .map(|role| Grant {
+                        seat: address.seat().to_owned(),
+                        role: role.trim().to_owned(),
+                        not_before_unix: 0,
+                        not_after_unix: u64::MAX,
+                    })
+                    .collect(),
+                operator_seat: Some(address.seat().to_owned()),
+            }
+        }
+
+        /// A configured roster is authoritative: `identity.toml` then only
+        /// names the operator, and an unusable roster (`Some(None)`) grants
+        /// nothing instead of falling back to the local file.
+        pub(crate) fn combine(
+            identity: Self,
+            roster: Option<Option<&VerifiedOfflineRoster>>,
+        ) -> Self {
+            match roster {
+                None => identity,
+                Some(roster) => Self {
+                    operator_seat: identity.operator_seat,
+                    ..roster.map(Self::from_roster).unwrap_or_default()
+                },
+            }
+        }
+
+        fn load() -> Self {
+            let identity = std::env::var_os("HOME")
+                .filter(|home| !home.is_empty())
+                .map(|home| PathBuf::from(home).join(".chinwag/identity.toml"))
+                .and_then(|path| read_config_file(&path, true).ok().flatten())
+                .map(|raw| Self::from_identity(&raw))
+                .unwrap_or_default();
+            if !PqcTrust::configured() {
+                return Self::combine(identity, None);
+            }
+            let trust = PqcTrust::load(now_unix()).ok();
+            Self::combine(identity, Some(trust.as_ref().map(|trust| &trust.roster)))
+        }
+
+        pub(crate) fn grants(&self, seat: &str, role: &str, now_unix: u64) -> bool {
+            self.grants.iter().any(|grant| {
+                grant.role == role
+                    && grant.seat.eq_ignore_ascii_case(seat)
+                    && (grant.not_before_unix..=grant.not_after_unix).contains(&now_unix)
+            })
+        }
+
+        pub(crate) fn operator_seat(&self) -> Option<&str> {
+            self.operator_seat.as_deref()
+        }
+    }
+
+    /// An unreadable clock yields 0, which precedes every signed grant.
+    pub(crate) fn now_unix() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs())
+    }
+
+    /// Reads a small regular file without following a final symlink. `Ok(None)`
+    /// means it is absent. `operator_owned` also requires that only the current
+    /// user can write it.
+    pub(crate) fn read_config_file(
+        path: &Path,
+        operator_owned: bool,
+    ) -> Result<Option<String>, &'static str> {
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let file = match open(path, flags, Mode::empty()) {
+            Ok(fd) => std::fs::File::from(fd),
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => return Ok(None),
+            Err(_) => return Err("config_open_refused"),
+        };
+        let meta = file.metadata().map_err(|_| "config_stat_failed")?;
+        if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
+            return Err("config_not_a_small_regular_file");
+        }
+        if operator_owned
+            && (meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o022 != 0)
+        {
+            return Err("config_writable_by_others");
+        }
+        let mut raw = String::new();
+        file.take(MAX_CONFIG_BYTES)
+            .read_to_string(&mut raw)
+            .map_err(|_| "config_read_failed")?;
+        Ok(Some(raw))
+    }
+
+    type SourceKey = [Option<OsString>; 3];
+
+    struct Cached {
+        key: SourceKey,
+        loaded: Instant,
+        authority: Arc<RoleAuthority>,
+    }
+
+    static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
+
+    pub(crate) fn current() -> Arc<RoleAuthority> {
+        #[cfg(test)]
+        if let Some(authority) = TEST_AUTHORITY.with(|slot| slot.borrow().clone()) {
+            return authority;
+        }
+        let key = ["HOME", "CHINWAG_PQC_ROOT_PIN", "CHINWAG_PQC_ROSTER"].map(std::env::var_os);
+        let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = cache.as_ref()
+            && cached.key == key
+            && cached.loaded.elapsed() < REFRESH
+        {
+            return Arc::clone(&cached.authority);
+        }
+        let authority = Arc::new(RoleAuthority::load());
+        *cache = Some(Cached {
+            key,
+            loaded: Instant::now(),
+            authority: Arc::clone(&authority),
+        });
+        authority
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static TEST_AUTHORITY: std::cell::RefCell<Option<Arc<RoleAuthority>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Runs `body` with a fixed authority on this thread.
+    #[cfg(test)]
+    pub(crate) fn with_authority<T>(authority: RoleAuthority, body: impl FnOnce() -> T) -> T {
+        struct Restore(Option<Arc<RoleAuthority>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TEST_AUTHORITY.with(|slot| *slot.borrow_mut() = self.0.take());
+            }
+        }
+        let _restore =
+            Restore(TEST_AUTHORITY.with(|slot| slot.borrow_mut().replace(Arc::new(authority))));
+        body()
     }
 }
 
@@ -333,7 +596,6 @@ mod tests {
             resolve_actor("WORKHORSE", None, None),
             Err(InstanceError::MissingInstance)
         );
-        assert!(resolve_actor("Brian", None, None).is_ok());
     }
 
     #[test]
@@ -400,5 +662,143 @@ mod tests {
         let b = ActorAddress::parse("WORKHORSE#mixedcase").unwrap();
         assert_eq!(a.record_author(), "workhorse#MixedCase@chinwag.sh");
         assert_ne!(a.record_author(), b.record_author());
+    }
+
+    #[cfg(target_os = "macos")]
+    mod role_tests {
+        use super::super::roles::{RoleAuthority, now_unix, with_authority};
+        use super::*;
+        use chinwag_pqc::{
+            mldsa::MlDsa65Seed,
+            slhdsa::SlhDsa192sSigningKey,
+            trust::{OfflineRosterBundleV2, RosterEntryV2, VerifiedOfflineRoster},
+        };
+
+        fn human(name: &str) -> bool {
+            ActorAddress::parse(name).unwrap().is_human()
+        }
+
+        fn signed_roster(now: u64) -> VerifiedOfflineRoster {
+            let root = SlhDsa192sSigningKey::generate().unwrap();
+            let mut revoked = Vec::new();
+            let entries = [
+                ("ALICE", ROLE_HUMAN),
+                ("PRIYA", ROLE_AUTHORIZED_MERGER),
+                ("BRIAN", "bus_signing"),
+                ("MALLORY", ROLE_HUMAN),
+            ]
+            .map(|(seat, role)| {
+                let seed = MlDsa65Seed::generate().unwrap();
+                let entry =
+                    RosterEntryV2::new(seat, role, 1, &seed.verifying_key(), now - 10, now + 600)
+                        .unwrap();
+                if seat == "MALLORY" {
+                    revoked.push(entry.key_id_sha256_hex.clone());
+                }
+                entry
+            })
+            .to_vec();
+            let (_, raw) = OfflineRosterBundleV2::sign_new(
+                &root,
+                1,
+                1,
+                now - 10,
+                now + 300,
+                None,
+                None,
+                entries,
+                revoked,
+            )
+            .unwrap();
+            OfflineRosterBundleV2::verify_bytes(&raw, &root.verifying_key(), 1, None, now).unwrap()
+        }
+
+        #[test]
+        fn signed_roles_decide_human_and_merger_and_names_never_do() {
+            let now = now_unix();
+            let roster = signed_roster(now);
+            let authority = RoleAuthority::from_roster(&roster);
+
+            // Rights end with the roster (now + 300), before the key (now + 600).
+            assert!(authority.grants("ALICE", ROLE_HUMAN, now + 300));
+            assert!(!authority.grants("ALICE", ROLE_HUMAN, now + 301));
+
+            with_authority(authority, || {
+                for name in ["BRIAN", "Brian", "Nic", "NICOLA"] {
+                    assert!(!human(name), "{name}");
+                    assert!(!is_authorized_merger_role(name), "{name}");
+                }
+                assert!(human("Alice") && human("alice#ui-1"));
+                assert!(!is_authorized_merger_role("Alice"));
+                assert!(is_authorized_merger_role("Priya"));
+                assert!(!human("Priya"));
+                assert!(!human("MALLORY"), "revoked key must not grant a role");
+                assert!(resolve_actor("Alice", None, None).is_ok());
+                assert_eq!(
+                    resolve_actor("BRIAN", None, None),
+                    Err(InstanceError::MissingInstance)
+                );
+            });
+
+            // A roster overrides the local file, and a broken one grants nothing.
+            let local = "seat = \"Brian\"\nroles = [\"human\", \"authorized_merger\"]";
+            for source in [Some(&roster), None] {
+                let combined =
+                    RoleAuthority::combine(RoleAuthority::from_identity(local), Some(source));
+                with_authority(combined, || {
+                    assert!(!human("BRIAN"));
+                    assert!(!is_authorized_merger_role("BRIAN"));
+                    assert_eq!(operator_human_seat(), None);
+                });
+            }
+        }
+
+        #[test]
+        fn identity_file_grants_only_explicit_roles_to_its_own_seat() {
+            for raw in [
+                "seat = \"Alice\"\nroles = [\"human\", \"authorized_merger\"]",
+                "actor_id = \"actor-alice\"\nroles = [\"human\", \"authorized_merger\"]",
+                "[identity]\nactor = \"alice\"\nrole = \"human\"\nroles = [\"authorized_merger\"]",
+            ] {
+                with_authority(RoleAuthority::from_identity(raw), || {
+                    assert!(human("Alice"), "{raw}");
+                    assert!(is_authorized_merger_role("ALICE"), "{raw}");
+                    assert_eq!(operator_human_seat().as_deref(), Some("ALICE"));
+                    assert!(!human("BRIAN"));
+                });
+            }
+            for raw in [
+                "",
+                "not toml",
+                "seat = \"Brian\"",
+                "seat = \"Brian\"\nrole = \"Owner and human resources\"",
+                "seat = \"ALL\"\nrole = \"human\"",
+                "role = \"human\"",
+            ] {
+                with_authority(RoleAuthority::from_identity(raw), || {
+                    assert!(!human("BRIAN") && !human("ALL"), "{raw}");
+                    assert_eq!(operator_human_seat(), None, "{raw}");
+                });
+            }
+        }
+
+        #[test]
+        fn identity_file_must_be_a_private_regular_file() {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("identity.toml");
+            assert_eq!(read_config_file(&path, true), Ok(None));
+            std::fs::write(&path, "seat = \"Alice\"").unwrap();
+            let chmod = |mode| {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            chmod(0o644);
+            assert!(read_config_file(&path, true).unwrap().is_some());
+            let link = dir.path().join("link.toml");
+            symlink(&path, &link).unwrap();
+            assert!(read_config_file(&link, true).is_err());
+            chmod(0o666);
+            assert!(read_config_file(&path, true).is_err());
+        }
     }
 }
