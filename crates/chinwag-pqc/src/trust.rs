@@ -5,15 +5,15 @@
 //! Offline Root Trust Bootstrap (`CHWG-PQC-01` Checks #3 & #4).
 //!
 //! Implements:
-//! - `RootTrustPin` (`48 B` `SLH-DSA-SHA2-192s` pin, bound to an exact release artifact SHA-256 at
-//!   Wave 5C without rebuilding the binary);
+//! - `RootTrustPin` (`48 B` `SLH-DSA-SHA2-192s` pin, bound to an exact release artifact SHA-256
+//!   at ceremony time without rebuilding the binary);
 //! - `OfflineRosterBundleV2` (`<= 2 MiB` hard cap supporting `127 seats × 2 roles × 2 generations`
 //!   overlapping ML-DSA-65 keys + `21,632 B` SLH-DSA-SHA2-192s root signature, offline rotation
 //!   without rebuild, and fail-closed cold-cache hold);
 //! - `RootSuccessionBundleV1` (two-person approved pre-authorized successor root rotation);
 //! - `HostAuthorityV2` (`chinwag.host.authority.v2`), `HostEnrollmentV4` (`chinwag.host.enrollment.v4`),
 //!   and `WaitReconciliationV2` (`chinwag.bus.wait-reconciliation.v2`);
-//! - `CustodyMode` enforcing zero silent fallback between hardware Secure Enclave and Brian's
+//! - `CustodyMode` enforcing zero silent fallback between hardware Secure Enclave and the operator's
 //!   explicit temporary `0600` zeroized FIPS 204 seed exception.
 
 use crate::{
@@ -52,8 +52,10 @@ pub enum CustodyMode {
     /// Hardware-backed Apple CryptoKit Secure Enclave ML-DSA custody.
     SecureEnclave { key_reference_id: String },
     /// Explicitly authorized temporary `0600` zeroized FIPS 204 seed file custody
-    /// (`OFlags::NOFOLLOW`, RAM zeroized; e.g. Brian's 2026-12-24 48h LaunchAgent exception).
+    /// (`OFlags::NOFOLLOW`, RAM zeroized), bounded by `expires_at_unix`.
     TemporarySoftwareSeed0600 {
+        /// The operator's identifier for this exception. The key name is part of the signed
+        /// `HostEnrollmentV4` payload, so renaming it would invalidate existing signatures.
         founder_exception_id: String,
         expires_at_unix: u64,
     },

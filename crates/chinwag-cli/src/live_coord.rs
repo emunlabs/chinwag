@@ -11,7 +11,7 @@
 //!    + `.chinwag/ACTIVE_WORK.md` for raw Git-only local/open-weight models.
 #![forbid(unsafe_code)]
 
-use crate::agent_instance::ActorAddress;
+use crate::agent_instance::{ActorAddress, is_authorized_merger_role};
 use crate::bus_federation::{BusMessage, FederationSink, SinkDisposition};
 use crate::bus_store::NativeJournalSink;
 use chinwag_snapshot_read_owner_private::ReadOwner;
@@ -733,6 +733,13 @@ fn entry_matches_seat(entry: &RepoAllowedSignerEntry, seat_upper: &str) -> bool 
         .is_some_and(|p| p.eq_ignore_ascii_case(seat_upper))
 }
 
+/// Releasing another seat's claims needs a verified signature and a proven
+/// `authorized_merger` role. The process environment cannot grant it, because
+/// any agent can set its own.
+fn merge_authorized(addr: &ActorAddress, sig_verified: bool) -> bool {
+    sig_verified && is_authorized_merger_role(addr.seat())
+}
+
 /// Builds a canonical `BusMessage`, signs it over `chinwag-bus-sig-v2` when the actor's
 /// `0600` key is present, verifies against repo-configurable `<store_root>/.chinwag/allowed_signers`,
 /// and fails closed if `actor` claims a seat registered in `.chinwag/allowed_signers` without a
@@ -817,15 +824,7 @@ fn build_and_verify_beacon_bus_message(
         ));
     }
 
-    let env_merger_match = std::env::var("CHINWAG_AUTHORIZED_MERGER_SEATS")
-        .ok()
-        .is_some_and(|raw| {
-            raw.split(',')
-                .map(str::trim)
-                .any(|s| !s.is_empty() && s.eq_ignore_ascii_case(addr.seat()))
-        });
-    let authorized_merger =
-        msg.sig_verified && (addr.is_human() || env_merger_match || repo_signers.len() == 1);
+    let authorized_merger = merge_authorized(addr, msg.sig_verified);
 
     Ok((msg, authorized_merger))
 }
@@ -2907,5 +2906,26 @@ fn run_install_hooks_cmd(args: &[String], stdout: &mut dyn Write, stderr: &mut d
             let _ = writeln!(stderr, "chinwag bus install-hooks: {e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_instance::roles::{RoleAuthority, with_authority};
+
+    #[test]
+    fn merging_for_other_seats_needs_the_role_and_a_verified_signature() {
+        let addr = |raw| ActorAddress::parse(raw).unwrap();
+        let identity = "seat = \"Priya\"\nroles = [\"authorized_merger\"]";
+        with_authority(RoleAuthority::from_identity(identity), || {
+            assert!(merge_authorized(&addr("PRIYA#one"), true));
+            assert!(!merge_authorized(&addr("PRIYA#one"), false));
+            assert!(!merge_authorized(&addr("BRIAN#one"), true));
+        });
+        let human_only = "seat = \"Alice\"\nrole = \"human\"";
+        with_authority(RoleAuthority::from_identity(human_only), || {
+            assert!(!merge_authorized(&addr("ALICE"), true));
+        });
     }
 }
