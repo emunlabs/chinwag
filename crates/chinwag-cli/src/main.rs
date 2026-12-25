@@ -229,6 +229,14 @@ fn main() -> ExitCode {
             );
             return ExitCode::from(code);
         }
+        if raw_args.get(1).map(|s| s.as_str()) == Some("omp-merge-gate") {
+            let code = chinwag_cli::omp_merge_gate::run_omp_merge_gate_cli(
+                &raw_args[2..],
+                &mut std::io::stdout().lock(),
+                &mut std::io::stderr().lock(),
+            );
+            return ExitCode::from(code);
+        }
         if raw_args.get(1).map(|s| s.as_str()) == Some("ui-gate") {
             let code = chinwag_cli::ui_gate_run::run_ui_gate(
                 &raw_args[2..],

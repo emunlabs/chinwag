@@ -479,6 +479,16 @@ struct ParsedV3Header {
     aead_tag: [u8; AEAD_TAG_BYTES],
 }
 
+/// The sender key id a v3 frame claims, for selecting per-sender receiver state.
+/// Unauthenticated until the `K1` signature verifies.
+#[must_use]
+pub fn claimed_sender_key_id(wire: &[u8]) -> Option<[u8; 32]> {
+    if wire.get(0..8)? != CHWGHPKE_MAGIC || *wire.get(8)? != CHWGHPKE_VERSION_V3 {
+        return None;
+    }
+    wire.get(20..52)?.try_into().ok()
+}
+
 fn parse_and_check_crc_v3(wire: &[u8]) -> Result<ParsedV3Header, SignedHpkeError> {
     if wire.len() < 132 {
         return Err(SignedHpkeError::InvalidFrameLength);

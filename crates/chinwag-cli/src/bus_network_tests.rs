@@ -296,7 +296,7 @@ async fn room_renewal_failure_exits_unsuccessfully_and_preserves_reason() {
     ));
 }
 
-async fn wait_for_owned_daemon(root: &Path) -> Result<DaemonState, String> {
+pub(super) async fn wait_for_owned_daemon(root: &Path) -> Result<DaemonState, String> {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Ok(bytes) = fs::read(daemon_json_path(root))

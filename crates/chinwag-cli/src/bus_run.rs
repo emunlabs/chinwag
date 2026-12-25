@@ -21,10 +21,13 @@ use chinwag_cli::bus_network::{
 use chinwag_cli::bus_observation::{
     FederationObservation, ReceiptCache, RemotePublication, valid_receipt_query,
 };
-use chinwag_cli::bus_v4::{
-    BusV4Policy, verify_bus_message_policy, verify_bus_message_policy_with_legacy,
-};
-use chinwag_pqc::kem::{KemPublicKey, KemSeed};
+use chinwag_cli::bus_pqc_ingress::{BusSecurityPolicy, PqcIngress, parse_bus_security_policy};
+#[cfg(test)]
+use chinwag_cli::bus_v4::BusV4Policy;
+use chinwag_cli::bus_v4::verify_bus_message_policy_with_legacy;
+use chinwag_pqc::kem::KemPublicKey;
+#[cfg(test)]
+use chinwag_pqc::kem::KemSeed;
 use chinwag_pqc::mldsa::MlDsa65Seed;
 use chinwag_pqc::trust::VerifiedOfflineRoster;
 use chinwag_swarm::room::{RoomClient, RoomSession};
@@ -60,6 +63,12 @@ pub const BUS_ALPN: &[u8] = b"chinwag/bus/1";
 const FEDERATION_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_BUS_PORT: u16 = 44330;
 const MAX_FRAME_BYTES: usize = 128 * 1024;
+/// A legacy-sized frame plus the v3 header and operation envelope. Far below the carrier's 16 MiB
+/// ceiling because the daemon buffers the frame before it can authenticate the sender.
+const MAX_PQC_DAEMON_FRAME_BYTES: usize = MAX_FRAME_BYTES + 16 * 1024;
+const PQC_V3_TRANSPORT_LABEL: &str = "iroh-quic/chinwag-pqc-blind/v3";
+const PQC_RECEIPT_ONLY_SCOPE: &str = "AUTHENTICATED_RECEIPT_ONLY_NOT_APPLIED";
+const PQC_KX_REQUIRED: &str = "pqc_kx_required";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -158,21 +167,26 @@ fn valid_federation_original(root: &Path, message: &mut BusMessage) -> bool {
         && bool::from(digest.as_bytes().ct_eq(message.digest_sha256.as_bytes()))
 }
 
-/// Transition-aware federation verifier (`CHWG-PQC-01` Check #11 & ALISTAIR H-2 closure).
-/// When an offline root-verified PQC roster is active, authenticates via `verify_bus_message_policy`
-/// (`DualTransition` or `StrictPqcOnly`, zero silent v2 fallback when any v4 field is present).
-/// Falls back to legacy `valid_federation_original` only when no PQC roster is configured yet.
-fn valid_federation_original_with_policy(
+/// Verifies an original that arrived over legacy `BUS_ALPN`. With PQC trust configured, any v4
+/// field makes the v4 signature mandatory, so damaging it cannot downgrade a message to Ed25519.
+fn valid_legacy_carrier_original(
     root: &Path,
     message: &mut BusMessage,
-    pqc: Option<(&VerifiedOfflineRoster, BusV4Policy, u64)>,
+    pqc: Option<&PqcIngress>,
+    legacy_verify: fn(&Path, &mut BusMessage) -> bool,
 ) -> bool {
-    if let Some((roster, policy, now_unix)) = pqc {
-        let ok = verify_bus_message_policy(message, roster, policy, now_unix).is_ok();
-        message.sig_verified = ok;
-        return ok;
-    }
-    valid_federation_original(root, message)
+    let Some(pqc) = pqc else {
+        return legacy_verify(root, message);
+    };
+    let now_unix = unix_now();
+    let verified = pqc.current_roster(now_unix).is_ok_and(|roster| {
+        verify_bus_message_policy_with_legacy(message, roster, pqc.policy(), now_unix, |m| {
+            legacy_verify(root, &mut m.clone())
+        })
+        .is_ok()
+    });
+    message.sig_verified = verified;
+    verified
 }
 
 /// Runtime parameters for sealing and forwarding inter-node bus frames end-to-end inside
@@ -187,7 +201,7 @@ struct PqcForwardParams<'a> {
     timestamp_unix_micros: u64,
 }
 
-/// Typed authenticated acknowledgement returned by [`accept_pqc_v3_operation_frame_with_legacy`]
+/// Typed authenticated acknowledgement returned by [`verify_opened_pqc_operation`]
 /// for non-bus `ActiveOperationKind` variants (`RoomAdvertisement`, `ClaimDispatch`, `AcuShareRpc`,
 /// `ReviewHandoff`) over `BLIND_PQC_V3_ALPN` (`CHWG-PQC-01` Check #11, closes Codex H-01).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +212,7 @@ struct PqcOperationAck {
     payload_sha256: String,
     daemon_endpoint_id: String,
     transport: String,
+    scope: String,
 }
 
 fn seal_pqc_v3_wire(
@@ -347,114 +362,91 @@ async fn forward_original_pqc_v3(
     result
 }
 
-/// Production receiver boundary for `BLIND_PQC_V3_ALPN`: verifies `CHWGHPKE` v3 (`K1`+`K2`
-/// `ML-DSA-65` Verify-Before-Decrypt, `decap_counter == 0` on forged/unsealed/v2 frames),
-/// authenticates the inner `BusMessage` via [`valid_federation_original_with_policy`], persists
-/// to [`NativePublication`] (backed by on-disk `NativeJournalSink`), and returns [`FederationAck`].
-#[allow(dead_code, clippy::too_many_arguments)]
-fn accept_pqc_v3_federated_frame(
-    wire: &[u8],
-    require_cloud_relay_k2: bool,
-    transport: &mut BlindPqcTransportV3,
-    recipient_kem_seed: &KemSeed,
-    now_unix_micros: u64,
-    repo_root: &Path,
-    roster: &VerifiedOfflineRoster,
-    policy: BusV4Policy,
-    now_unix: u64,
-    daemon_ep: &str,
-    publications: &mut NativePublication,
-    local_tx: &broadcast::Sender<BusMessage>,
-) -> Result<FederationAck, &'static str> {
-    accept_pqc_v3_federated_frame_with_legacy(
-        wire,
-        require_cloud_relay_k2,
-        transport,
-        recipient_kem_seed,
-        now_unix_micros,
-        repo_root,
-        roster,
-        policy,
-        now_unix,
-        daemon_ep,
-        publications,
-        local_tx,
-        |m| chinwag_cli::bus_wait_message::verify_original(m).is_ok(),
-    )
+/// An operation whose carrier, origin, and (for bus frames) inner signature have all verified.
+#[allow(clippy::large_enum_variant)]
+enum VerifiedPqcOperation {
+    /// `BusForward` or `ReleaseSync`: a bus original ready for the journal.
+    Publish(BusMessage),
+    /// The other four operations. No handler applies them yet, so the ACK claims receipt only.
+    Receipt(PqcOperationAck),
 }
 
-#[allow(dead_code, clippy::too_many_arguments)]
-fn accept_pqc_v3_federated_frame_with_legacy<F>(
-    wire: &[u8],
-    require_cloud_relay_k2: bool,
-    transport: &mut BlindPqcTransportV3,
-    recipient_kem_seed: &KemSeed,
-    now_unix_micros: u64,
-    _repo_root: &Path,
+fn verify_opened_pqc_operation(
+    envelope: FramedOperationEnvelopeV3,
     roster: &VerifiedOfflineRoster,
-    policy: BusV4Policy,
+    policy: BusSecurityPolicy,
     now_unix: u64,
     daemon_ep: &str,
-    publications: &mut NativePublication,
-    local_tx: &broadcast::Sender<BusMessage>,
-    legacy_verify: F,
-) -> Result<FederationAck, &'static str>
-where
-    F: Fn(&BusMessage) -> bool,
-{
-    let opened = transport
-        .receive_and_open(
-            wire,
-            require_cloud_relay_k2,
-            recipient_kem_seed,
-            now_unix_micros,
-        )
-        .map_err(|_| "chwg_hpke_v3_rejected")?;
-    if !matches!(
-        opened.envelope.operation,
-        ActiveOperationKind::BusForward | ActiveOperationKind::ReleaseSync
-    ) {
-        return Err("unexpected_pqc_v3_operation");
-    }
-    let BusFrame::Federate { mut message } =
-        serde_json::from_slice::<BusFrame>(&opened.envelope.payload)
-            .map_err(|_| "malformed_inner_federate_frame")?
-    else {
-        return Err("expected_federate_frame");
-    };
-    if opened.envelope.room_or_topic != message.room || opened.envelope.correlation_id != message.id
-    {
-        return Err("envelope_metadata_mismatch");
-    }
-    let sig_ok =
-        verify_bus_message_policy_with_legacy(&message, roster, policy, now_unix, legacy_verify)
+    legacy_verify: impl Fn(&BusMessage) -> bool,
+) -> Result<VerifiedPqcOperation, &'static str> {
+    match envelope.operation {
+        ActiveOperationKind::BusForward | ActiveOperationKind::ReleaseSync => {
+            let BusFrame::Federate { mut message } =
+                serde_json::from_slice::<BusFrame>(&envelope.payload)
+                    .map_err(|_| "malformed_inner_federate_frame")?
+            else {
+                return Err("expected_federate_frame");
+            };
+            if envelope.room_or_topic != message.room || envelope.correlation_id != message.id {
+                return Err("envelope_metadata_mismatch");
+            }
+            message.sig_verified = verify_bus_message_policy_with_legacy(
+                &message,
+                roster,
+                policy,
+                now_unix,
+                legacy_verify,
+            )
             .is_ok();
-    message.sig_verified = sig_ok;
-    if !sig_ok {
-        return Err("bus_v4_signature_rejected");
+            if !message.sig_verified {
+                return Err("bus_v4_signature_rejected");
+            }
+            Ok(VerifiedPqcOperation::Publish(message))
+        }
+        ActiveOperationKind::RoomAdvertisement
+        | ActiveOperationKind::ClaimDispatch
+        | ActiveOperationKind::AcuShareRpc
+        | ActiveOperationKind::ReviewHandoff => {
+            if envelope.payload.is_empty() {
+                return Err("empty_operation_payload");
+            }
+            Ok(VerifiedPqcOperation::Receipt(PqcOperationAck {
+                ok: true,
+                operation: envelope.operation.label().to_owned(),
+                correlation_id: envelope.correlation_id,
+                payload_sha256: hex::encode(Sha256::digest(&*envelope.payload)),
+                daemon_endpoint_id: daemon_ep.to_owned(),
+                transport: PQC_V3_TRANSPORT_LABEL.to_owned(),
+                scope: PQC_RECEIPT_ONLY_SCOPE.to_owned(),
+            }))
+        }
     }
-    let (seq, subscribers) = publications
-        .publish(&message, local_tx, None)
-        .map_err(|_| "native_publication_refused")?;
-    Ok(FederationAck {
+}
+
+fn pqc_publication_ack(
+    message: &BusMessage,
+    seq: u64,
+    subscribers_notified: usize,
+    daemon_ep: &str,
+) -> FederationAck {
+    FederationAck {
         publication: BusAck {
             ok: true,
             seq,
-            message_id: message.id,
+            message_id: message.id.clone(),
             daemon_endpoint_id: daemon_ep.to_owned(),
-            transport: "iroh-quic/chinwag-pqc-blind/v3".to_owned(),
-            room: message.room,
-            subscribers_notified: subscribers,
+            transport: PQC_V3_TRANSPORT_LABEL.to_owned(),
+            room: message.room.clone(),
+            subscribers_notified,
             sig_verified: true,
         },
-        original_digest_sha256: message.digest_sha256,
-    })
+        original_digest_sha256: message.digest_sha256.clone(),
+    }
 }
 
-/// Unified staged `BLIND_PQC_V3_ALPN` operation receiver covering all 6 [`ActiveOperationKind`]
-/// variants (`BusForward` / `ReleaseSync` -> `FederationAck`; `RoomAdvertisement` / `ClaimDispatch`
-/// / `AcuShareRpc` / `ReviewHandoff` -> `PqcOperationAck`), ready for Wave 5C activation flip.
-#[allow(dead_code, clippy::too_many_arguments)]
+/// Runs the receiver steps on one frame with test-controlled trust and time.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn accept_pqc_v3_operation_frame_with_legacy<F>(
     wire: &[u8],
     require_cloud_relay_k2: bool,
@@ -462,7 +454,7 @@ fn accept_pqc_v3_operation_frame_with_legacy<F>(
     recipient_kem_seed: &KemSeed,
     now_unix_micros: u64,
     roster: &VerifiedOfflineRoster,
-    policy: BusV4Policy,
+    policy: BusSecurityPolicy,
     now_unix: u64,
     daemon_ep: &str,
     publications: &mut NativePublication,
@@ -481,68 +473,114 @@ where
         )
         .map_err(|_| "chwg_hpke_v3_rejected")?;
     let op = opened.envelope.operation;
-    match op {
-        ActiveOperationKind::BusForward | ActiveOperationKind::ReleaseSync => {
-            let BusFrame::Federate { mut message } =
-                serde_json::from_slice::<BusFrame>(&opened.envelope.payload)
-                    .map_err(|_| "malformed_inner_federate_frame")?
-            else {
-                return Err("expected_federate_frame");
-            };
-            if opened.envelope.room_or_topic != message.room
-                || opened.envelope.correlation_id != message.id
-            {
-                return Err("envelope_metadata_mismatch");
-            }
-            let sig_ok = verify_bus_message_policy_with_legacy(
-                &message,
-                roster,
-                policy,
-                now_unix,
-                legacy_verify,
-            )
-            .is_ok();
-            message.sig_verified = sig_ok;
-            if !sig_ok {
-                return Err("bus_v4_signature_rejected");
-            }
+    let verified = verify_opened_pqc_operation(
+        opened.envelope,
+        roster,
+        policy,
+        now_unix,
+        daemon_ep,
+        legacy_verify,
+    )?;
+    let ack = match verified {
+        VerifiedPqcOperation::Publish(message) => {
             let (seq, subscribers) = publications
                 .publish(&message, local_tx, None)
                 .map_err(|_| "native_publication_refused")?;
-            let ack = FederationAck {
-                publication: BusAck {
-                    ok: true,
+            serde_json::to_vec(&pqc_publication_ack(&message, seq, subscribers, daemon_ep))
+        }
+        VerifiedPqcOperation::Receipt(ack) => serde_json::to_vec(&ack),
+    };
+    Ok((op, ack.map_err(|_| "ack_encode_failed")?))
+}
+
+/// What the accept loop lends to one PQC connection.
+struct PqcConnectionContext<'a> {
+    pqc: &'a PqcIngress,
+    network: Option<&'a (NetworkSelection, DaemonPeerGate)>,
+    repo_root: &'a Path,
+    daemon_ep: &'a str,
+    publications: &'a Mutex<NativePublication>,
+    local_tx: &'a broadcast::Sender<BusMessage>,
+}
+
+impl PqcConnectionContext<'_> {
+    /// Whether the peer may use this daemon now, and whether a relay carries the connection.
+    fn admit(&self, conn: &iroh::endpoint::Connection) -> Result<bool, &'static str> {
+        match self.network {
+            Some((selection, gate)) if !local_publisher_path(conn) => selection
+                .remote_path(conn, gate)
+                .map(|path| path.selected_transport == "relay")
+                .map_err(|_| "pqc_peer_not_admitted"),
+            _ => Ok(false),
+        }
+    }
+
+    /// Serves one frame. `on_journaled` runs after the original is durable and before its ACK.
+    async fn serve(
+        &self,
+        conn: &iroh::endpoint::Connection,
+        on_journaled: impl FnOnce(&BusMessage, u64) -> Result<(), ()>,
+    ) -> Result<(), &'static str> {
+        // Before `accept_bi`: a connection without the hybrid key exchange gets no stream.
+        verify_iroh_connection_pq_kx(conn).map_err(|_| PQC_KX_REQUIRED)?;
+        let relay_carried = self.admit(conn)?;
+        let io_limit = Duration::from_secs(5);
+        let (mut send, mut recv) = tokio::time::timeout(io_limit, conn.accept_bi())
+            .await
+            .map_err(|_| "pqc_stream_deadline")?
+            .map_err(|_| "pqc_stream_failed")?;
+        let wire = tokio::time::timeout(io_limit, recv.read_to_end(MAX_PQC_DAEMON_FRAME_BYTES))
+            .await
+            .map_err(|_| "pqc_stream_deadline")?
+            .map_err(|_| "pqc_stream_failed")?;
+
+        let now_micros = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|elapsed| u64::try_from(elapsed.as_micros()).ok())
+            .ok_or("clock_unavailable")?;
+        let now_unix = now_micros / 1_000_000;
+        let opened = self.pqc.open(&wire, relay_carried, now_micros)?;
+        let verified = verify_opened_pqc_operation(
+            opened.envelope,
+            self.pqc.current_roster(now_unix)?,
+            self.pqc.policy(),
+            now_unix,
+            self.daemon_ep,
+            |m| valid_federation_original(self.repo_root, &mut m.clone()),
+        )?;
+        let ack = match verified {
+            VerifiedPqcOperation::Publish(message) => {
+                let (seq, subscribers) = {
+                    let mut ingress = self
+                        .publications
+                        .lock()
+                        .map_err(|_| "native_publication_refused")?;
+                    // Taking the lock can block, so check admission again at the write.
+                    self.admit(conn)?;
+                    ingress
+                        .publish(&message, self.local_tx, None)
+                        .map_err(|_| "native_publication_refused")?
+                };
+                on_journaled(&message, seq).map_err(|_| "daemon_state_unavailable")?;
+                self.admit(conn)?;
+                serde_json::to_vec(&pqc_publication_ack(
+                    &message,
                     seq,
-                    message_id: message.id,
-                    daemon_endpoint_id: daemon_ep.to_owned(),
-                    transport: "iroh-quic/chinwag-pqc-blind/v3".to_owned(),
-                    room: message.room,
-                    subscribers_notified: subscribers,
-                    sig_verified: true,
-                },
-                original_digest_sha256: message.digest_sha256,
-            };
-            let bytes = serde_json::to_vec(&ack).map_err(|_| "ack_encode_failed")?;
-            Ok((op, bytes))
-        }
-        ActiveOperationKind::RoomAdvertisement
-        | ActiveOperationKind::ClaimDispatch
-        | ActiveOperationKind::AcuShareRpc
-        | ActiveOperationKind::ReviewHandoff => {
-            if opened.envelope.payload.is_empty() {
-                return Err("empty_operation_payload");
+                    subscribers,
+                    self.daemon_ep,
+                ))
             }
-            let ack = PqcOperationAck {
-                ok: true,
-                operation: op.label().to_owned(),
-                correlation_id: opened.envelope.correlation_id,
-                payload_sha256: hex::encode(Sha256::digest(&*opened.envelope.payload)),
-                daemon_endpoint_id: daemon_ep.to_owned(),
-                transport: "iroh-quic/chinwag-pqc-blind/v3".to_owned(),
-            };
-            let bytes = serde_json::to_vec(&ack).map_err(|_| "ack_encode_failed")?;
-            Ok((op, bytes))
+            VerifiedPqcOperation::Receipt(ack) => serde_json::to_vec(&ack),
         }
+        .map_err(|_| "ack_encode_failed")?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            send.write_all(&ack).await.map_err(|_| ())?;
+            send.finish().map_err(|_| ())?;
+            send.stopped().await.map_err(|_| ())
+        })
+        .await;
+        Ok(())
     }
 }
 
@@ -1228,7 +1266,7 @@ async fn bind_bus_endpoint(
     port: u16,
     lookup: MemoryLookup,
 ) -> Result<Endpoint, String> {
-    bind_configured_bus_endpoint(secret, port, lookup, None).await
+    bind_configured_bus_endpoint(secret, port, lookup, None, None).await
 }
 
 async fn bind_configured_bus_endpoint(
@@ -1236,6 +1274,7 @@ async fn bind_configured_bus_endpoint(
     port: u16,
     lookup: MemoryLookup,
     network: Option<&(NetworkSelection, DaemonPeerGate)>,
+    policy: Option<BusSecurityPolicy>,
 ) -> Result<Endpoint, String> {
     let mut builder = Endpoint::builder(presets::Minimal)
         .secret_key(secret)
@@ -1256,7 +1295,7 @@ async fn bind_configured_bus_endpoint(
                     .relay_mode()
                     .map_err(|_| "relay policy refused")?,
             )
-            .hooks(NativeBusHooks::new(selection.clone(), gate.clone()));
+            .hooks(NativeBusHooks::new(selection.clone(), gate.clone(), policy));
     }
     if let Some(addr) = configured_bus_bind_addr(port, relay_only) {
         builder = builder
@@ -2570,6 +2609,7 @@ async fn run_daemon_loop_inner(
         stdout,
         shutdown,
         controlled_local_driver,
+        None,
     )
     .await
     {
@@ -2591,6 +2631,7 @@ async fn run_daemon_loop_reexecable(
     stdout: &mut dyn Write,
     shutdown: impl std::future::Future<Output = ()>,
     controlled_local_driver: Option<RoomOwnerFuture<'static>>,
+    pqc: Option<Arc<PqcIngress>>,
 ) -> DaemonOutcome {
     // This private seam exercises responsiveness under a pending owner. It
     // cannot replace the real owner or create authority on a networked daemon.
@@ -2639,16 +2680,21 @@ async fn run_daemon_loop_reexecable(
         None => None,
     };
     let lookup = MemoryLookup::new();
-    let endpoint =
-        match bind_configured_bus_endpoint(secret.clone(), port, lookup.clone(), network.as_ref())
-            .await
-        {
-            Ok(endpoint) => endpoint,
-            Err(_) => {
-                let _ = writeln!(stdout, "chinwag bus daemon endpoint bind refused");
-                return DaemonOutcome::Exit(1);
-            }
-        };
+    let endpoint = match bind_configured_bus_endpoint(
+        secret.clone(),
+        port,
+        lookup.clone(),
+        network.as_ref(),
+        pqc.as_ref().map(|pqc| pqc.policy()),
+    )
+    .await
+    {
+        Ok(endpoint) => endpoint,
+        Err(_) => {
+            let _ = writeln!(stdout, "chinwag bus daemon endpoint bind refused");
+            return DaemonOutcome::Exit(1);
+        }
+    };
     // Home-relay selection is diagnostic only. Explicit peer relay addresses
     // can lazily dial a non-home relay, so no HOME selection may gate them.
     if let Some((selection, _)) = &network
@@ -2759,6 +2805,18 @@ async fn run_daemon_loop_reexecable(
         }
     }
 
+    let served_alpns: Vec<String> = match pqc.as_ref().map(|pqc| pqc.policy()) {
+        None => vec!["chinwag/bus/1", "chinwag/agent-dispatch/1"],
+        Some(BusSecurityPolicy::DualTransition) => vec![
+            "chinwag/bus/1",
+            "chinwag-pqc-blind/v3",
+            "chinwag/agent-dispatch/1",
+        ],
+        Some(BusSecurityPolicy::StrictPqcOnly) => vec!["chinwag-pqc-blind/v3"],
+    }
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
     let started_at = unix_now();
     let tasks_md = repo_root.join("TASKS.md").to_string_lossy().to_string();
     let messages_jsonl = messages_jsonl_path(&repo_root)
@@ -2771,10 +2829,7 @@ async fn run_daemon_loop_reexecable(
         pid: std::process::id(),
         endpoint_id: endpoint_id.clone(),
         bound_sockets: bound_sockets.clone(),
-        alpns: vec![
-            "chinwag/bus/1".to_string(),
-            "chinwag/agent-dispatch/1".to_string(),
-        ],
+        alpns: served_alpns.clone(),
         repo_root: repo_root.to_string_lossy().to_string(),
         tasks_md,
         messages_jsonl,
@@ -2810,11 +2865,29 @@ async fn run_daemon_loop_reexecable(
         "⚡ chinwag iroh multi-party bus daemon ONLINE\n\
          • EndpointId: {endpoint_id}\n\
          • Bound QUIC: {}\n\
-         • ALPNs:      chinwag/bus/1, chinwag/agent-dispatch/1\n\
+         • ALPNs:      {}\n\
          • Tasks File: {}/TASKS.md",
         bound_sockets.join(", "),
+        served_alpns.join(", "),
         repo_root.display()
     );
+    if let Some(pqc) = &pqc {
+        // Senders need this public key to seal to the daemon. Nothing distributes it yet.
+        let recipient = pqc.recipient_public_key();
+        let _ = writeln!(
+            stdout,
+            "{}",
+            json!({
+                "event": "native_pqc_ingress_configured",
+                "security_policy": match pqc.policy() {
+                    BusSecurityPolicy::DualTransition => "dual-transition",
+                    BusSecurityPolicy::StrictPqcOnly => "strict-pqc-only",
+                },
+                "recipient_kem_id": recipient.suite().kem_id(),
+                "recipient_kem_public_hex": hex::encode(recipient.as_bytes()),
+            })
+        );
+    }
     let _ = stdout.flush();
 
     let subscriptions = Arc::new(Mutex::new(
@@ -3209,6 +3282,7 @@ async fn run_daemon_loop_reexecable(
                 let release_queue = release_job_tx.clone();
                 let release_reconcile = release_reconcile_needed.clone();
                 let release_gate = release_job_gate.clone();
+                let pqc = pqc.clone();
                 handlers.spawn(async move {
                     let _slot = slot;
                     let Ok(Ok(conn)) = tokio::time::timeout(Duration::from_secs(5), incoming).await else {
@@ -3216,6 +3290,57 @@ async fn run_daemon_loop_reexecable(
                     };
                     let owned_connection = OwnedBusConnection(conn);
                     let conn = &owned_connection.0;
+                    if conn.alpn() == BLIND_PQC_V3_ALPN && let Some(pqc) = &pqc {
+                        let context = PqcConnectionContext {
+                            pqc,
+                            network: network.as_ref(),
+                            repo_root: &repo_clone,
+                            daemon_ep: &daemon_ep,
+                            publications: &publications,
+                            local_tx: &tx_clone,
+                        };
+                        let served = context.serve(conn, |message, seq| {
+                            let update = state_clone.lock().map_err(|_| ()).and_then(|mut guard| {
+                                guard.last_heartbeat = unix_now();
+                                guard.total_messages = seq;
+                                write_daemon_state(&repo_clone, &guard)
+                            });
+                            if update.is_err() {
+                                let _ = state_error.try_send(());
+                                return Err(());
+                            }
+                            // The release worker checks its own trust roots before acting.
+                            if chinwag_cli::release_sync::is_release_built_candidate(message)
+                                && let Some(queue) = &release_queue
+                                && try_enqueue_release_job(
+                                    queue,
+                                    &release_gate,
+                                    ReleaseDaemonJob::LiveMessage(Box::new(message.clone())),
+                                )
+                                .is_err()
+                            {
+                                release_reconcile.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            Ok(())
+                        }).await;
+                        if let Err(reason) = served {
+                            eprintln!("{}", json!({"event":"native_pqc_frame_refused", "reason":reason}));
+                            // Peers learn the exact reason only for the handshake check. Frame
+                            // failures look alike so they cannot be used to probe the verifier.
+                            let wire_reason = if reason == PQC_KX_REQUIRED { reason } else { "pqc_frame_refused" };
+                            conn.close(0x403u32.into(), wire_reason.as_bytes());
+                        }
+                        return;
+                    }
+                    // Decided from the ALPN alone, before any stream is accepted or read.
+                    if conn.alpn() != BUS_ALPN {
+                        conn.close(0x403u32.into(), b"wrong_bus_alpn");
+                        return;
+                    }
+                    if pqc.as_ref().is_some_and(|pqc| pqc.policy() == BusSecurityPolicy::StrictPqcOnly) {
+                        conn.close(0x403u32.into(), b"legacy_bus_refused_strict_pqc");
+                        return;
+                    }
                     let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await else {
                         return;
                     };
@@ -3225,12 +3350,6 @@ async fn run_daemon_loop_reexecable(
                     ).await else {
                         return;
                     };
-                    if conn.alpn() != BUS_ALPN {
-                        // Unconfigured daemon refuses PQC v3 / unknown ALPNs fail-closed rather
-                        // than ever falling back to unsealed JSON handling.
-                        conn.close(0x403u32.into(), b"wrong_bus_alpn");
-                        return;
-                    }
                     let (mut message, federated) = match serde_json::from_slice::<BusFrame>(&bytes) {
                         Ok(BusFrame::Publish { message }) => (message, false),
                         Ok(BusFrame::Federate { message }) => (message, true),
@@ -3309,11 +3428,12 @@ async fn run_daemon_loop_reexecable(
                         }
                     } else { None };
                     let admitted = if federated { path.is_some() } else { network.is_none() || local_publisher_path(conn) };
-                    let signature = if federated {
-                        valid_federation_original_with_policy(&repo_clone, &mut message, None)
-                    } else {
-                        verify_detached_bus_signature(&repo_clone, &mut message)
-                    };
+                    let signature = valid_legacy_carrier_original(
+                        &repo_clone,
+                        &mut message,
+                        pqc.as_deref(),
+                        if federated { valid_federation_original } else { verify_detached_bus_signature },
+                    );
                     let result = if admitted && signature {
                         // Revalidate AFTER the potentially blocking ingress
                         // lock, at this frame admission boundary. A remote
@@ -3728,6 +3848,8 @@ fn print_bus_help(stdout: &mut dyn Write) -> u8 {
   chinwag bus network-status [--repo <path>] --json
   chinwag bus receipt --id <ORIGINAL-ID> --digest <SHA256> [--repo <path>] --json
   chinwag bus daemon [--port <44330>] [--repo <path>] [--no-governors] [--no-release-sync]
+  chinwag bus daemon --bus-security-policy <dual-transition|strict-pqc-only> --pqc-root-pin <ABS_JSON>
+    --pqc-roster <ABS_JSON> --pqc-kem-seed <ABS_0600_FILE>
   chinwag bus daemon --network-room-origin <HTTPS> --network-coordinator <PUBLIC-ID> --network-peer <PUBLIC-ID>
     --relay-origin <HTTPS> --expected-relay-origin <HTTPS> --network-configuration <ID> --network-generation <U64> [--relay-only]
   chinwag bus send --from <SEAT#INSTANCE> [--room <ROOM>] [--to <ADDRESS,...>] [--task <TASK-ID>] [--json] --message <BODY>
@@ -3873,6 +3995,36 @@ impl Drop for NativeWaitSubscription {
     }
 }
 
+/// No PQC flags keeps the legacy daemon. A partial set is refused, not treated as legacy.
+fn load_pqc_ingress(
+    args: &std::collections::BTreeMap<String, String>,
+) -> Result<Option<PqcIngress>, &'static str> {
+    if args.is_empty() {
+        return Ok(None);
+    }
+    let get = |flag: &str| args.get(flag).ok_or("incomplete_pqc_configuration");
+    // Re-exec changes the working directory, so a relative path would name another file.
+    let path = |flag: &str| {
+        let path = Path::new(get(flag)?);
+        if path.is_absolute() {
+            Ok(path)
+        } else {
+            Err("pqc_paths_must_be_absolute")
+        }
+    };
+    let policy = parse_bus_security_policy(get("--bus-security-policy")?)
+        .ok_or("unknown_bus_security_policy")?;
+    let (root_pin, roster, kem_seed) = (
+        path("--pqc-root-pin")?,
+        path("--pqc-roster")?,
+        path("--pqc-kem-seed")?,
+    );
+    let binary = std::env::current_exe()
+        .ok()
+        .and_then(|exe| chinwag_cli::release_sync::local_binary_sha256(&exe));
+    PqcIngress::load(policy, root_pin, roster, kem_seed, binary, unix_now()).map(Some)
+}
+
 pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
     if args.first().map(String::as_str) == Some("recovery") {
         return chinwag_cli::bus_recovery_run::run_recovery_cli(&args[1..], stdout, stderr);
@@ -3901,6 +4053,7 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
     }
 
     let mut network_args = std::collections::BTreeMap::<String, String>::new();
+    let mut pqc_args = std::collections::BTreeMap::<String, String>::new();
     let mut relay_only = false;
     let mut no_governors = false;
     let mut no_release_sync = false;
@@ -3965,6 +4118,18 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
                 };
                 if network_args.insert(a.to_owned(), value.clone()).is_some() {
                     let _ = writeln!(stderr, "chinwag bus: duplicate_network_selection");
+                    return 2;
+                }
+                i += 2;
+            }
+            "--bus-security-policy" | "--pqc-root-pin" | "--pqc-roster" | "--pqc-kem-seed" => {
+                let value = args.get(i + 1).filter(|value| !value.starts_with("--"));
+                let Some(value) = value.filter(|_| sub == "daemon") else {
+                    let _ = writeln!(stderr, "chinwag bus: invalid_pqc_configuration");
+                    return 2;
+                };
+                if pqc_args.insert(a.to_owned(), value.clone()).is_some() {
+                    let _ = writeln!(stderr, "chinwag bus: duplicate_pqc_configuration");
                     return 2;
                 }
                 i += 2;
@@ -4628,6 +4793,13 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
         }
         "worker" => scheduler_admission_required(stderr),
         "daemon" => {
+            let pqc = match load_pqc_ingress(&pqc_args) {
+                Ok(pqc) => pqc.map(Arc::new),
+                Err(reason) => {
+                    let _ = writeln!(stderr, "chinwag bus daemon HELD: {reason}");
+                    return 2;
+                }
+            };
             let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
@@ -4646,6 +4818,7 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
                     let _ = tokio::signal::ctrl_c().await;
                 },
                 None,
+                pqc,
             ));
             drop(rt);
             match outcome {
@@ -8574,7 +8747,8 @@ mod tests {
                 );
                 match step {
                     0..=3 => {
-                        let (op, ack_bytes) = res.unwrap_or_else(|e| panic!("step {step} failed: {e}"));
+                        let (op, ack_bytes) =
+                            res.unwrap_or_else(|e| panic!("step {step} failed: {e}"));
                         assert_eq!(transport.decap_count(), before_decaps + 1);
                         let ack: FederationAck = serde_json::from_slice(&ack_bytes).unwrap();
                         seqs.push(ack.publication.seq);
@@ -8593,7 +8767,8 @@ mod tests {
                         let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
                     }
                     5..=8 => {
-                        let (op, ack_bytes) = res.unwrap_or_else(|e| panic!("step {step} failed: {e}"));
+                        let (op, ack_bytes) =
+                            res.unwrap_or_else(|e| panic!("step {step} failed: {e}"));
                         assert_eq!(transport.decap_count(), before_decaps + 1);
                         if !seen_ops.contains(&op) {
                             seen_ops.push(op);
@@ -8732,10 +8907,38 @@ mod tests {
 
         // Steps 5..8 (H-01): dispatch the remaining 4 ActiveOperationKind variants over real loopback iroh QUIC!
         let remaining_ops = [
-            (ActiveOperationKind::RoomAdvertisement, "#eng", "corr-room-ad", b"room-ad-secret-payload".to_vec(), false, 6u64),
-            (ActiveOperationKind::ClaimDispatch, "#eng", "corr-claim-sync", b"claim-sync-secret-payload".to_vec(), true, 7u64),
-            (ActiveOperationKind::AcuShareRpc, "#eng", "corr-acu-share", b"acu-share-secret-payload".to_vec(), false, 8u64),
-            (ActiveOperationKind::ReviewHandoff, "#eng", "corr-review", b"review-handoff-secret-payload".to_vec(), true, 9u64),
+            (
+                ActiveOperationKind::RoomAdvertisement,
+                "#eng",
+                "corr-room-ad",
+                b"room-ad-secret-payload".to_vec(),
+                false,
+                6u64,
+            ),
+            (
+                ActiveOperationKind::ClaimDispatch,
+                "#eng",
+                "corr-claim-sync",
+                b"claim-sync-secret-payload".to_vec(),
+                true,
+                7u64,
+            ),
+            (
+                ActiveOperationKind::AcuShareRpc,
+                "#eng",
+                "corr-acu-share",
+                b"acu-share-secret-payload".to_vec(),
+                false,
+                8u64,
+            ),
+            (
+                ActiveOperationKind::ReviewHandoff,
+                "#eng",
+                "corr-review",
+                b"review-handoff-secret-payload".to_vec(),
+                true,
+                9u64,
+            ),
         ];
         for (op, topic, corr, payload, use_mlkem, seq_num) in remaining_ops {
             let pk = if use_mlkem {
@@ -8782,13 +8985,18 @@ mod tests {
         assert_eq!(&bad_reply, b"refused");
         bad_conn.close(0u32.into(), b"done");
 
-        let (srv_seqs, seen_ops, decaps) = tokio::time::timeout(Duration::from_secs(5), server_task)
-            .await
-            .unwrap()
-            .unwrap();
+        let (srv_seqs, seen_ops, decaps) =
+            tokio::time::timeout(Duration::from_secs(5), server_task)
+                .await
+                .unwrap()
+                .unwrap();
         sender_ep.close().await;
         assert_eq!(srv_seqs, vec![1, 1, 2, 2]);
-        assert_eq!(seen_ops.len(), 6, "all 6 ActiveOperationKind variants must traverse BLIND_PQC_V3_ALPN");
+        assert_eq!(
+            seen_ops.len(),
+            6,
+            "all 6 ActiveOperationKind variants must traverse BLIND_PQC_V3_ALPN"
+        );
         assert_eq!(decaps, 9); // 4 valid federated + 1 decrypted-then-rejected witness + 4 remaining ops; 0 for unsealed JSON!
 
         eprintln!(
@@ -8800,3 +9008,7 @@ mod tests {
 #[cfg(test)]
 #[path = "bus_network_tests.rs"]
 mod network_tests;
+
+#[cfg(test)]
+#[path = "bus_pqc_daemon_tests.rs"]
+mod pqc_daemon_tests;
