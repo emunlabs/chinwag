@@ -7,6 +7,7 @@
 //! A daemon without a [`PqcIngress`] keeps refusing the PQC ALPN. There is no default policy: the
 //! operator chooses one together with the root pin, roster, and KEM seed.
 
+use crate::bus_pqc_descriptor::{active_bus_signer, load_optional, publish_peer_kem_descriptor};
 use crate::bus_pqc_replay::ReplayStore;
 use crate::bus_v4::BUS_SIGNING_ROLE;
 use crate::release_sync::ReleasePqcTrust;
@@ -21,7 +22,7 @@ use chinwag_swarm::transport_pqc::{
     BlindPqcTransportV3, TransportProfilePolicy, VerifiedOperationV3,
 };
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// Which carriers and signatures a PQC-configured daemon accepts.
@@ -44,6 +45,8 @@ pub struct PqcIngress {
     policy: BusSecurityPolicy,
     roster: VerifiedOfflineRoster,
     kem_seed: KemSeed,
+    signer: Option<MlDsa65Seed>,
+    peer_dir: Option<PathBuf>,
     /// One receiver per enrolled origin. Senders number their frames independently, so a shared
     /// replay window would let one sender's high sequence shut out all the others.
     receivers: BTreeMap<[u8; 32], Mutex<BlindPqcTransportV3>>,
@@ -111,6 +114,8 @@ impl PqcIngress {
             policy,
             roster,
             kem_seed,
+            signer: None,
+            peer_dir: None,
             receivers,
             replay: Mutex::new(replay),
         })
@@ -125,33 +130,33 @@ impl PqcIngress {
         running_binary_sha256: Option<[u8; 32]>,
         now_unix: u64,
     ) -> Result<Self, &'static str> {
-        let pin: RootTrustPinFile = serde_json::from_slice(&read_operator_trust_file(
-            files.root_pin,
-            MAX_ROOT_PIN_BYTES,
-        )?)
-        .map_err(|_| "pqc_root_pin_malformed")?;
-        let bound_artifact = match pin.bound_release_artifact_sha256 {
-            Some(_) => Some(hex::encode(
-                running_binary_sha256.ok_or("pqc_running_binary_unmeasured")?,
-            )),
-            None => None,
-        };
-        let root = pin
-            .verify_pin(bound_artifact.as_deref())
-            .map_err(|_| "pqc_root_pin_refused")?;
-        let roster = OfflineRosterBundleV2::verify_bytes(
-            &read_operator_trust_file(files.roster, MAX_OFFLINE_ROSTER_BYTES)?,
-            &root,
-            pin.min_roster_epoch,
-            bound_artifact.as_deref(),
+        Self::load_with_suite(
+            policy,
+            files,
+            || running_binary_sha256,
             now_unix,
+            HpkeKemSuite::XWing,
         )
-        .map_err(|_| "pqc_roster_refused")?;
+    }
+
+    pub fn load_with_suite(
+        policy: BusSecurityPolicy,
+        files: &PqcIngressFiles<'_>,
+        running_binary_sha256: impl FnOnce() -> Option<[u8; 32]>,
+        now_unix: u64,
+        suite: HpkeKemSuite,
+    ) -> Result<Self, &'static str> {
+        let roster = load_verified_roster(
+            files.root_pin,
+            files.roster,
+            running_binary_sha256,
+            now_unix,
+        )?;
         // An X-Wing seed is also 32 raw bytes, so it gets the same descriptor-level custody
         // checks as a signing seed.
         let seed = MlDsa65Seed::load_from_0600_file_nofollow(files.kem_seed)
             .map_err(|_| "pqc_kem_seed_custody_refused")?;
-        let kem_seed = KemSeed::from_bytes(HpkeKemSuite::XWing, *seed.to_zeroizing_bytes())
+        let kem_seed = KemSeed::from_bytes(suite, *seed.to_zeroizing_bytes())
             .map_err(|_| "pqc_kem_seed_refused")?;
         let mut relay_ring = RelayKeyRingV3::new();
         if let Some(path) = files.relay_k2_pub {
@@ -240,4 +245,145 @@ impl PqcIngress {
             })
             .sum()
     }
+}
+
+pub fn load_verified_roster(
+    root_pin: &Path,
+    roster_path: &Path,
+    running_binary_sha256: impl FnOnce() -> Option<[u8; 32]>,
+    now_unix: u64,
+) -> Result<VerifiedOfflineRoster, &'static str> {
+    let pin: RootTrustPinFile =
+        serde_json::from_slice(&read_operator_trust_file(root_pin, MAX_ROOT_PIN_BYTES)?)
+            .map_err(|_| "pqc_root_pin_malformed")?;
+    let bound_artifact = match pin.bound_release_artifact_sha256 {
+        Some(_) => Some(hex::encode(
+            running_binary_sha256().ok_or("pqc_running_binary_unmeasured")?,
+        )),
+        None => None,
+    };
+    let root = pin
+        .verify_pin(bound_artifact.as_deref())
+        .map_err(|_| "pqc_root_pin_refused")?;
+    let roster = OfflineRosterBundleV2::verify_bytes(
+        &read_operator_trust_file(roster_path, MAX_OFFLINE_ROSTER_BYTES)?,
+        &root,
+        pin.min_roster_epoch,
+        bound_artifact.as_deref(),
+        now_unix,
+    )
+    .map_err(|_| "pqc_roster_refused")?;
+    Ok(roster)
+}
+
+impl PqcIngress {
+    pub fn configure_sender(
+        &mut self,
+        seed: Option<&Path>,
+        peer_dir: Option<&Path>,
+        now: u64,
+    ) -> Result<(), &'static str> {
+        if let Some(path) = seed {
+            let signer = load_signer(path)?;
+            active_bus_signer(&self.roster, &signer, now)?;
+            self.signer = Some(signer);
+        }
+        self.peer_dir = peer_dir.map(Path::to_owned);
+        Ok(())
+    }
+
+    pub fn publish_descriptor(
+        &self,
+        root: &Path,
+        endpoint: iroh::EndpointId,
+        now: u64,
+    ) -> Result<(), &'static str> {
+        if let Some(seed) = &self.signer {
+            publish_peer_kem_descriptor(
+                root,
+                self.current_roster(now)?,
+                endpoint,
+                seed,
+                &self.recipient_public_key(),
+                now,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Add the v4 witness only to a locally generated and already authenticated
+    /// installation receipt. A daemon may never sign for another seat.
+    pub fn sign_local_install_receipt(
+        &self,
+        receipt: &mut crate::bus_federation::BusMessage,
+        now: u64,
+    ) -> Result<(), &'static str> {
+        use crate::bus_v4::{sign_bus_message_v4, verify_bus_message_v4_with_roster};
+        const REFUSED: &str = "pqc_install_receipt_refused";
+        if !receipt
+            .body
+            .starts_with(crate::release_sync::RELEASE_INSTALLED_PREFIX)
+        {
+            return Err(REFUSED);
+        }
+        let signer = self.signer.as_ref().filter(|seed| {
+            active_bus_signer(&self.roster, seed, now).is_ok_and(|key| {
+                receipt
+                    .sender
+                    .split_once('#')
+                    .is_some_and(|(seat, _)| seat.eq_ignore_ascii_case(&key.seat))
+            })
+        });
+        let Some(signer) = signer else {
+            return if self.policy == BusSecurityPolicy::DualTransition {
+                Ok(())
+            } else {
+                Err(REFUSED)
+            };
+        };
+        if self.policy == BusSecurityPolicy::StrictPqcOnly {
+            receipt.pubkey_ed25519 = None;
+            receipt.signature_ed25519 = None;
+        }
+        sign_bus_message_v4(receipt, signer).map_err(|_| REFUSED)?;
+        verify_bus_message_v4_with_roster(receipt, &self.roster, self.policy, now)
+            .map_err(|_| REFUSED)
+    }
+
+    /// Reopen on each send so a rotation takes effect without a daemon restart.
+    pub fn outbound_key(
+        &self,
+        root: &Path,
+        peer: iroh::EndpointId,
+        now: u64,
+    ) -> Result<Option<(&MlDsa65Seed, KemPublicKey)>, &'static str> {
+        let roster = self.current_roster(now)?;
+        let default = root.join(".chinwag/pqc-peer-kems");
+        let dir = self.peer_dir.as_deref().unwrap_or(&default);
+        let key = if self.peer_dir.is_none()
+            && matches!(std::fs::symlink_metadata(dir),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+        {
+            None
+        } else {
+            load_optional(&dir.join(format!("{peer}.json")), roster, peer, now)?
+        };
+        match key {
+            None if self.policy == BusSecurityPolicy::DualTransition => Ok(None),
+            None => Err("pqc_peer_kem_missing"),
+            Some(key) => {
+                let seed = self.signer.as_ref().ok_or("pqc_sign_seed_missing")?;
+                active_bus_signer(roster, seed, now)?;
+                Ok(Some((seed, key)))
+            }
+        }
+    }
+}
+
+pub fn load_signer(path: &Path) -> Result<MlDsa65Seed, &'static str> {
+    use std::os::unix::fs::MetadataExt;
+    const ERROR: &str = "pqc_sign_seed_custody_refused";
+    if std::fs::symlink_metadata(path).map_err(|_| ERROR)?.mode() & 0o7777 != 0o600 {
+        return Err(ERROR);
+    }
+    MlDsa65Seed::load_from_0600_file_nofollow(path).map_err(|_| ERROR)
 }

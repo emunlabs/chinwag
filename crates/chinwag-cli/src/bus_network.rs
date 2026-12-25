@@ -204,7 +204,11 @@ fn selected_path(connection: &Connection) -> Result<PathObservation, NetworkUnav
 /// require the existing seat signature. They enter only over actual loopback.
 /// This exception cannot authorize a remote Federation frame.
 pub fn local_publisher_path(connection: &Connection) -> bool {
-    selected_path(connection).is_ok_and(|path| {
+    loopback_path(connection).is_some()
+}
+
+pub fn loopback_path(connection: &Connection) -> Option<PathObservation> {
+    selected_path(connection).ok().filter(|path| {
         matches!(path.address,
         TransportAddr::Ip(socket) if socket.ip().is_loopback())
     })

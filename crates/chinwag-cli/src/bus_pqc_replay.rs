@@ -172,7 +172,11 @@ impl Drop for ReplayStore {
 }
 
 /// Opens an owned, single-link, `0600` regular file without following a symlink.
-fn open_private(directory: &BusDirectory, name: &str, flags: OFlags) -> Result<Option<File>> {
+pub(crate) fn open_private(
+    directory: &impl std::os::fd::AsFd,
+    name: &str,
+    flags: OFlags,
+) -> Result<Option<File>> {
     let fd = match openat(
         directory,
         name,

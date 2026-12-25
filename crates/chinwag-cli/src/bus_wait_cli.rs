@@ -809,7 +809,7 @@ where
         crate::agent_instance::ActorAddress::parse(actor)
             .and_then(crate::agent_instance::ActorAddress::require_instance)
             .map_err(|_| "QUALIFIED_ACTOR_REQUIRED")?;
-        let policy = BusV4Policy::configured("CHINWAG_BUS_SIG_POLICY")?;
+        let policy = BusV4Policy::configured_bus_policy()?;
         let trust = if policy.is_some() || PqcTrust::configured() {
             WaitTrust::Pqc(
                 Box::new(PqcTrust::load(now())?),
