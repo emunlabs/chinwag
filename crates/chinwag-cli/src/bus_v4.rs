@@ -5,8 +5,7 @@
 //! Post-Quantum Bus Wire Signing & Framing (`chinwag-bus-sig-v4`, `ML-DSA-65`)
 //! (`CHWG-PQC-01` Wave 2 Check #7 & Check #10 transition cohort gate).
 //!
-//! Remediated per independent `ALISTAIR` (Claude Opus 5.5 High) + `Codex` (GPT-6.3-Astra High)
-//! Wave 2 reviews:
+//! Verification rules:
 //! - Takes ONLY root-verified [`VerifiedOfflineRoster`] + explicit `now_unix` (enforcing both
 //!   bundle expiry and per-key `[not_before_unix, not_after_unix]` validity windows).
 //! - Authenticates `sender_endpoint_id` as the 8th length-prefixed field AND enforces
@@ -23,18 +22,22 @@
 use crate::agent_instance::{self, ActorAddress};
 use crate::bus_federation::BusMessage;
 use crate::bus_wait_message::{message_digest, verify_original};
+use crate::seat_pubkey_registry::{KeyBijectionValidator, TrustAnchorError};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chinwag_pqc::mldsa::{ML_DSA_65_SIG_B64URL_LEN, MlDsa65Seed, MlDsa65Signature};
-use chinwag_pqc::trust::VerifiedOfflineRoster;
+use chinwag_pqc::trust::{MAX_OFFLINE_ROSTER_BYTES, VerifiedOfflineRoster};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use subtle::ConstantTimeEq;
 
 pub const BUS_SIG_V4_DOMAIN: &str = "chinwag-bus-sig-v4";
 pub const BUS_ENVELOPE_V4_SCHEMA: &str = "chinwag.bus.envelope.v4";
 pub const BUS_JOURNAL_ROW_V4_SCHEMA: &str = "chinwag.bus.journal-row.v4";
 pub const BUS_SIGNING_ROLE: &str = "bus_signing";
+/// The only roster role that may authorize replacing a binary.
+pub const RELEASE_SIGNING_ROLE: &str = "release_signing";
 
 /// Hard ceiling (`64 KiB`) on a raw binary v4 bus frame.
 pub const MAX_V4_BINARY_FRAME_BYTES: usize = 64 * 1024;
@@ -104,31 +107,25 @@ impl PqcTrust {
     }
 
     pub fn load(now: u64) -> Result<Self, &'static str> {
-        use chinwag_pqc::trust::{
-            MAX_OFFLINE_ROSTER_BYTES, OfflineRosterBundleV2, RootTrustPinFile,
+        let pin = read_trust_env("CHINWAG_PQC_ROOT_PIN", 4096)?;
+        Self::load_pinned(&pin, None, now)
+    }
+
+    /// Verifies a roster under caller-supplied pin bytes. The roster is root-signed, so it may
+    /// come from `CHINWAG_PQC_ROSTER` when `roster_path` is absent.
+    pub fn load_pinned(
+        pin: &[u8],
+        roster_path: Option<&Path>,
+        now: u64,
+    ) -> Result<Self, &'static str> {
+        use chinwag_pqc::trust::{OfflineRosterBundleV2, RootTrustPinFile};
+        const ROSTER: &str = "CHINWAG_PQC_ROSTER";
+        let bundle = match roster_path {
+            Some(path) => read_trust_path(path, "roster_path", MAX_OFFLINE_ROSTER_BYTES)?,
+            None => read_trust_env(ROSTER, MAX_OFFLINE_ROSTER_BYTES)?,
         };
-        use std::{io::Read, os::unix::fs::MetadataExt, path::PathBuf};
-        fn read(name: &'static str, limit: usize) -> Result<Vec<u8>, &'static str> {
-            let path = PathBuf::from(std::env::var_os(name).ok_or(name)?);
-            if !path.is_absolute() || path.canonicalize().map_err(|_| name)? != path {
-                return Err(name);
-            }
-            let (file, meta) = crate::release_sync::open_regular_file_nofollow(&path, true, true)
-                .map_err(|_| name)?;
-            if meta.mode() & 0o7022 != 0 || meta.len() > limit as u64 {
-                return Err(name);
-            }
-            let mut data = Vec::new();
-            file.take(limit as u64 + 1)
-                .read_to_end(&mut data)
-                .map_err(|_| name)?;
-            if data.len() > limit {
-                return Err(name);
-            }
-            Ok(data)
-        }
-        let pin: RootTrustPinFile = serde_json::from_slice(&read("CHINWAG_PQC_ROOT_PIN", 4096)?)
-            .map_err(|_| "invalid PQC root pin")?;
+        let pin: RootTrustPinFile =
+            serde_json::from_slice(pin).map_err(|_| "invalid PQC root pin")?;
         let artifact = if pin.bound_release_artifact_sha256.is_some() {
             let exe = std::env::current_exe().map_err(|_| "PQC executable unavailable")?;
             Some(hex::encode(
@@ -141,19 +138,45 @@ impl PqcTrust {
             .verify_pin(artifact.as_deref())
             .map_err(|_| "invalid PQC root pin or artifact")?;
         let roster = OfflineRosterBundleV2::verify_bytes(
-            &read("CHINWAG_PQC_ROSTER", MAX_OFFLINE_ROSTER_BYTES)?,
+            &bundle,
             &root,
             pin.min_roster_epoch,
             artifact.as_deref(),
             now,
         )
         .map_err(|_| "invalid or expired PQC roster")?;
+        KeyBijectionValidator::check_roster(&roster).map_err(|error| error.code())?;
         Ok(Self {
             root,
             min_authority_epoch: pin.min_authority_epoch,
             roster,
         })
     }
+}
+
+fn read_trust_env(name: &'static str, limit: usize) -> Result<Vec<u8>, &'static str> {
+    let path = PathBuf::from(std::env::var_os(name).ok_or(name)?);
+    read_trust_path(&path, name, limit)
+}
+
+fn read_trust_path(path: &Path, name: &'static str, limit: usize) -> Result<Vec<u8>, &'static str> {
+    use std::{io::Read, os::unix::fs::MetadataExt};
+    if !path.is_absolute() || path.canonicalize().map_err(|_| name)? != path {
+        return Err(name);
+    }
+    let (file, meta) =
+        crate::release_sync::open_regular_file_nofollow(path, true, true).map_err(|_| name)?;
+    if meta.mode() & 0o7022 != 0 || meta.len() > limit as u64 {
+        return Err(name);
+    }
+    let mut data = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| name)?;
+    if data.len() > limit {
+        return Err(name);
+    }
+    Ok(data)
 }
 
 /// The signature trust a journal reader applies to stored rows.
@@ -328,11 +351,39 @@ pub fn sign_bus_message_v4(msg: &mut BusMessage, seed: &MlDsa65Seed) -> Result<(
 
 /// Verifies a `BusMessage` carrying `chinwag-bus-sig-v4` against a root-verified
 /// [`VerifiedOfflineRoster`] and explicit `now_unix` clock (ignoring untrusted `msg.sig_verified`).
+///
+/// This admits a message to the bus. A `release_signing` key may sign only `RELEASE_BUILT`.
+/// Admission is not permission to install: see [`verify_release_authority_v4`].
 pub fn verify_bus_message_v4_with_roster(
     msg: &BusMessage,
     roster: &VerifiedOfflineRoster,
     policy: BusV4Policy,
     now_unix: u64,
+) -> Result<(), BusV4Error> {
+    verify_v4_for_role(msg, roster, policy, now_unix, |role| {
+        role == BUS_SIGNING_ROLE
+            || (role == RELEASE_SIGNING_ROLE
+                && crate::release_sync::is_release_built_candidate(msg))
+    })
+}
+
+/// Requires a v4 signature by an active `release_signing` key. `bus_signing` is refused.
+pub(crate) fn verify_release_authority_v4(
+    msg: &BusMessage,
+    roster: &VerifiedOfflineRoster,
+    now_unix: u64,
+) -> Result<(), BusV4Error> {
+    verify_v4_for_role(msg, roster, BusV4Policy::DualTransition, now_unix, |role| {
+        role == RELEASE_SIGNING_ROLE
+    })
+}
+
+fn verify_v4_for_role(
+    msg: &BusMessage,
+    roster: &VerifiedOfflineRoster,
+    policy: BusV4Policy,
+    now_unix: u64,
+    role_allowed: impl Fn(&str) -> bool,
 ) -> Result<(), BusV4Error> {
     check_field_bounds(msg)?;
     if now_unix > roster.expires_at_unix {
@@ -406,7 +457,7 @@ pub fn verify_bus_message_v4_with_roster(
     let role_key = roster
         .get_by_key_id(&key_id_bytes)
         .ok_or(BusV4Error::UnpinnedSender)?;
-    if !role_key.seat.eq_ignore_ascii_case(&base_seat) || role_key.role != BUS_SIGNING_ROLE {
+    if !role_key.seat.eq_ignore_ascii_case(&base_seat) || !role_allowed(&role_key.role) {
         return Err(BusV4Error::UnpinnedSender);
     }
     if !bool::from(role_key.key_id.ct_eq(&key_id_bytes)) {
@@ -468,7 +519,7 @@ where
                     BusV4Policy::DualTransition,
                     now_unix,
                 )?;
-                // ALISTAIR H-2 dual-mode gap closure: if ANY legacy Ed25519 field is present
+                // Dual-mode gap closure: if ANY legacy Ed25519 field is present
                 // alongside v4, it MUST also verify cryptographically (preventing unauthenticated
                 // Ed25519 witness stuffing); if both Ed25519 fields are absent, v4 alone governs.
                 let has_ed = msg.pubkey_ed25519.is_some() || msg.signature_ed25519.is_some();
@@ -647,7 +698,7 @@ impl BusJournalRowV4 {
     }
 }
 
-/// Fail-closed cohort release transition gate (`CHWG-PQC-01` Check #10, closes ALISTAIR N-2):
+/// Fail-closed cohort release transition gate (`CHWG-PQC-01` Check #10):
 /// binds each required cohort `host` to its OWN designated `seat` in `VerifiedOfflineRoster`,
 /// refusing `strict_pqc` until every `(host, expected_seat)` pair has emitted a cryptographically
 /// verified `RELEASE_INSTALLED` bus message naming `target_release_sha`.
@@ -826,10 +877,10 @@ pub fn emit_dual_signed_release_built(
         rollback: false,
     };
     let actor = ActorAddress::parse(&sender.into()).map_err(|_| BusV4Error::InvalidActor)?;
-    if crate::canonical_seat_pubkeys::canonical_seat_pubkey(actor.seat())
-        == Some(*ed.public().as_bytes())
-    {
-        return Err(BusV4Error::WitnessMismatch);
+    match KeyBijectionValidator::load_configured() {
+        Ok(registry) if !registry.verify(actor.seat(), ed.public().as_bytes()) => {}
+        Err(TrustAnchorError::Missing) => {}
+        _ => return Err(BusV4Error::WitnessMismatch),
     }
     let mut msg = release_sync::sign_release_manifest(
         &actor,
@@ -844,128 +895,143 @@ pub fn emit_dual_signed_release_built(
     dual_sign_release_manifest(msg, seed)
 }
 
-/// Exercise real environment selection in isolated children. Test threads
-/// never race on process-global configuration or access the operator's keys.
 #[cfg(test)]
-pub(crate) enum PolicyCases {
-    Wait,
-    Publisher,
-    Receiver,
-}
+mod policy_fixture {
+    use super::*;
 
-#[cfg(test)]
-pub(crate) fn run_policy_cases(cases: PolicyCases) -> Option<std::path::PathBuf> {
-    use chinwag_pqc::slhdsa::SlhDsa192sSigningKey;
-    use chinwag_pqc::trust::{
-        HostAuthorityV2, OfflineRosterBundleV2, RootTrustPinFile, RosterEntryV2,
-    };
-    use std::{fs, process::Command};
-    if let Some(dir) = std::env::var_os("CHINWAG_TEST_POLICY_DIR") {
-        return Some(dir.into());
+    /// The sender that `bus_wait_cli.rs` hard-codes in its own fixture messages.
+    const WAIT_SENDER: &str = "INFRAJR";
+
+    /// Exercise real environment selection in isolated children. Test threads
+    /// never race on process-global configuration or access the operator's keys.
+    pub(crate) enum PolicyCases {
+        Wait,
+        Publisher,
+        Receiver,
     }
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().canonicalize().unwrap();
-    let root = SlhDsa192sSigningKey::generate().unwrap();
-    let pin = RootTrustPinFile::new(&root.verifying_key(), None, 2, 3).unwrap();
-    fs::write(dir.join("pin"), serde_json::to_vec(&pin).unwrap()).unwrap();
-    let now = crate::release_sync::now_unix_ms() / 1000;
-    let mut entries = vec![];
-    for (seat, role, name) in [
-        ("INFRAJR", BUS_SIGNING_ROLE, "bus.seed"),
-        ("OWNER", "enrollment_authority", "owner.seed"),
-    ] {
-        let seed = MlDsa65Seed::generate().unwrap();
-        seed.write_new_0600_file_nofollow(&dir.join(name)).unwrap();
-        entries.push(
-            RosterEntryV2::new(seat, role, 1, &seed.verifying_key(), now - 1, now + 3600).unwrap(),
-        );
-    }
-    let (_, roster) = OfflineRosterBundleV2::sign_new(
-        &root,
-        2,
-        2,
-        now - 1,
-        now + 3600,
-        None,
-        None,
-        entries.clone(),
-        vec![],
-    )
-    .unwrap();
-    fs::write(dir.join("roster"), roster).unwrap();
-    if matches!(cases, PolicyCases::Wait) {
-        entries.retain(|entry| entry.role == "enrollment_authority");
-        let (_, revoked) = OfflineRosterBundleV2::sign_new(
+
+    pub(crate) fn run_policy_cases(cases: PolicyCases) -> Option<std::path::PathBuf> {
+        use chinwag_pqc::slhdsa::SlhDsa192sSigningKey;
+        use chinwag_pqc::trust::{
+            HostAuthorityV2, OfflineRosterBundleV2, RootTrustPinFile, RosterEntryV2,
+        };
+        use std::{fs, process::Command};
+        if let Some(dir) = std::env::var_os("CHINWAG_TEST_POLICY_DIR") {
+            return Some(dir.into());
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let root = SlhDsa192sSigningKey::generate().unwrap();
+        let pin = RootTrustPinFile::new(&root.verifying_key(), None, 2, 3).unwrap();
+        fs::write(dir.join("pin"), serde_json::to_vec(&pin).unwrap()).unwrap();
+        let now = crate::release_sync::now_unix_ms() / 1000;
+        let mut entries = vec![];
+        let sender = match cases {
+            PolicyCases::Wait => WAIT_SENDER,
+            _ => "RELEASER",
+        };
+        for (seat, role, name) in [
+            (sender, BUS_SIGNING_ROLE, "bus.seed"),
+            (sender, RELEASE_SIGNING_ROLE, "release.seed"),
+            ("OWNER", "enrollment_authority", "owner.seed"),
+        ] {
+            let seed = MlDsa65Seed::generate().unwrap();
+            seed.write_new_0600_file_nofollow(&dir.join(name)).unwrap();
+            entries.push(
+                RosterEntryV2::new(seat, role, 1, &seed.verifying_key(), now - 1, now + 3600)
+                    .unwrap(),
+            );
+        }
+        let (_, roster) = OfflineRosterBundleV2::sign_new(
             &root,
-            3,
+            2,
             2,
             now - 1,
             now + 3600,
             None,
             None,
-            entries,
+            entries.clone(),
             vec![],
         )
         .unwrap();
-        fs::write(dir.join("sender-removed"), revoked).unwrap();
-        let authority = HostAuthorityV2::sign_new(&root, 3, vec![], vec![]).unwrap();
-        fs::write(
-            dir.join("authority"),
-            serde_json::to_vec(&authority).unwrap(),
-        )
-        .unwrap();
-    }
-    let policies: &[&str] = match cases {
-        PolicyCases::Receiver => &["unset"],
-        PolicyCases::Publisher => &["dual_transition", "strict_pqc", "missing_transition"],
-        PolicyCases::Wait => &["dual_transition", "strict_pqc"],
-    };
-    for &policy in policies {
-        let home = dir.join(policy);
-        fs::create_dir(&home).unwrap();
-        let mut child = Command::new(std::env::current_exe().unwrap());
-        child
-            .args(["--exact", std::thread::current().name().unwrap()])
-            .env("HOME", &home)
-            .env("CHINWAG_TEST_POLICY_DIR", &dir)
-            .env("CHINWAG_PQC_ROOT_PIN", dir.join("pin"))
-            .env("CHINWAG_PQC_ROSTER", dir.join("roster"))
-            .env_remove("CHINWAG_RELEASE_MLDSA65_SEED")
-            .env_remove("CHINWAG_RELEASE_SIG_POLICY")
-            .env_remove("CHINWAG_RELEASE_TRANSITION_SHA");
-        match cases {
-            PolicyCases::Wait => {
-                let roster = home.join("roster");
-                fs::copy(dir.join("roster"), &roster).unwrap();
-                child
-                    .env("CHINWAG_PQC_ROSTER", roster)
-                    .env("CHINWAG_BUS_SIG_POLICY", policy);
-            }
-            PolicyCases::Publisher => {
-                child
-                    .env("CHINWAG_RELEASE_MLDSA65_SEED", home.join("publisher.seed"))
-                    .env("CHINWAG_RELEASE_COHORT", r#"{"studio":"INFRAJR"}"#);
-                if policy == "missing_transition" {
-                    child.env("CHINWAG_RELEASE_SIG_POLICY", "strict_pqc");
-                } else {
-                    child.env("CHINWAG_RELEASE_SIG_POLICY", policy).env(
-                        "CHINWAG_RELEASE_TRANSITION_SHA",
-                        "525acf5de04899824bf55fffcab561247ba94e1c",
-                    );
-                }
-            }
-            PolicyCases::Receiver => {}
+        fs::write(dir.join("roster"), roster).unwrap();
+        if matches!(cases, PolicyCases::Wait) {
+            entries.retain(|entry| entry.role == "enrollment_authority");
+            let (_, revoked) = OfflineRosterBundleV2::sign_new(
+                &root,
+                3,
+                2,
+                now - 1,
+                now + 3600,
+                None,
+                None,
+                entries,
+                vec![],
+            )
+            .unwrap();
+            fs::write(dir.join("sender-removed"), revoked).unwrap();
+            let authority = HostAuthorityV2::sign_new(&root, 3, vec![], vec![]).unwrap();
+            fs::write(
+                dir.join("authority"),
+                serde_json::to_vec(&authority).unwrap(),
+            )
+            .unwrap();
         }
-        let output = child.output().unwrap();
-        let log = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && log.contains("1 passed"),
-            "{policy}: {log} {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let policies: &[&str] = match cases {
+            PolicyCases::Receiver => &["unset"],
+            PolicyCases::Publisher => &["dual_transition", "strict_pqc", "missing_transition"],
+            PolicyCases::Wait => &["dual_transition", "strict_pqc"],
+        };
+        for &policy in policies {
+            let home = dir.join(policy);
+            fs::create_dir(&home).unwrap();
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("HOME", &home)
+                .env("CHINWAG_TEST_POLICY_DIR", &dir)
+                .env("CHINWAG_PQC_ROOT_PIN", dir.join("pin"))
+                .env("CHINWAG_PQC_ROSTER", dir.join("roster"))
+                .env_remove("CHINWAG_RELEASE_MLDSA65_SEED")
+                .env_remove(crate::seat_pubkey_registry::ALLOWED_SIGNERS_ENV)
+                .env_remove("CHINWAG_RELEASE_SIG_POLICY")
+                .env_remove("CHINWAG_RELEASE_TRANSITION_SHA");
+            match cases {
+                PolicyCases::Wait => {
+                    let roster = home.join("roster");
+                    fs::copy(dir.join("roster"), &roster).unwrap();
+                    child
+                        .env("CHINWAG_PQC_ROSTER", roster)
+                        .env("CHINWAG_BUS_SIG_POLICY", policy);
+                }
+                PolicyCases::Publisher => {
+                    child
+                        .env("CHINWAG_RELEASE_MLDSA65_SEED", home.join("publisher.seed"))
+                        .env("CHINWAG_RELEASE_COHORT", r#"{"studio":"RELEASER"}"#);
+                    if policy == "missing_transition" {
+                        child.env("CHINWAG_RELEASE_SIG_POLICY", "strict_pqc");
+                    } else {
+                        child.env("CHINWAG_RELEASE_SIG_POLICY", policy).env(
+                            "CHINWAG_RELEASE_TRANSITION_SHA",
+                            "525acf5de04899824bf55fffcab561247ba94e1c",
+                        );
+                    }
+                }
+                PolicyCases::Receiver => {}
+            }
+            let output = child.output().unwrap();
+            let log = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && log.contains("1 passed"),
+                "{policy}: {log} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        None
     }
-    None
 }
+#[cfg(test)]
+pub(crate) use policy_fixture::{PolicyCases, run_policy_cases};
 
 #[cfg(test)]
 mod tests {
@@ -1020,12 +1086,12 @@ mod tests {
             ts_unix: 1_798_000_000 + seq,
             ts_iso: "2026-12-24T20:00:00Z".into(),
             room: "#eng".into(),
-            sender: "GEMINI-PM#5b7a79c5635207d8287ece79686f4ec2".into(),
-            sender_cast: "GEMINI-PM".into(),
+            sender: "PLANNER-1#5b7a79c5635207d8287ece79686f4ec2".into(),
+            sender_cast: "PLANNER-1".into(),
             sender_endpoint_id: "e00880a1a3660000111122223333444455556666777788889999aaaabbbbcccc"
                 .into(),
             to: Some(
-                "@WORKHORSE#01a2a8a8-ad6c-7fa1-9bf5-0410ee7ad444,@ALISTAIR#01a2a8a8-ad6c-7fa1-9bf5-0410ee7ad445"
+                "@BUILDER#01a2a8a8-ad6c-7fa1-9bf5-0410ee7ad444,@REVIEWER#01a2a8a8-ad6c-7fa1-9bf5-0410ee7ad445"
                     .into(),
             ),
             task_id: Some("CHWG-PQC-01".into()),
@@ -1092,7 +1158,7 @@ mod tests {
         let seed = MlDsa65Seed::from_bytes([0x42; 32]).unwrap();
         let pk = seed.verifying_key();
         let roster = make_verified_roster(
-            vec![("GEMINI-PM", &pk, 1_798_000_000, 1_798_001_000)],
+            vec![("PLANNER-1", &pk, 1_798_000_000, 1_798_001_000)],
             1_798_002_000,
         );
 
@@ -1198,7 +1264,7 @@ mod tests {
         let seed = MlDsa65Seed::from_bytes([0x55; 32]).unwrap();
         let pk = seed.verifying_key();
         let roster = make_verified_roster(
-            vec![("GEMINI-PM", &pk, 1_798_000_000, 1_900_000_000)],
+            vec![("PLANNER-1", &pk, 1_798_000_000, 1_900_000_000)],
             1_900_000_000,
         );
 
@@ -1333,13 +1399,13 @@ mod tests {
         let sender_seed = MlDsa65Seed::from_bytes([0x77; 32]).unwrap();
         let sender_pk = sender_seed.verifying_key();
         let roster = make_verified_roster(
-            vec![("GEMINI-PM", &sender_pk, 1_798_000_000, 1_900_000_000)],
+            vec![("PLANNER-1", &sender_pk, 1_798_000_000, 1_900_000_000)],
             1_900_000_000,
         );
 
         // Build valid HostGrant
         let owner = SecretKey::generate();
-        let recipient = "WORKHORSE#01a2a8a8-ad6c-7fa1-9bf5-0410ee7ad444";
+        let recipient = "BUILDER#01a2a8a8-ad6c-7fa1-9bf5-0410ee7ad444";
         let mut authority = Authority {
             schema: "chinwag.host.authority.v1".into(),
             min_authority_epoch: 1,
@@ -1403,8 +1469,8 @@ mod tests {
                 ts_unix: 1_798_000_000 + i,
                 ts_iso: "2026-12-24T20:00:00Z".into(),
                 room: "#eng".into(),
-                sender: "GEMINI-PM#5b7a79c5635207d8287ece79686f4ec2".into(),
-                sender_cast: "GEMINI-PM".into(),
+                sender: "PLANNER-1#5b7a79c5635207d8287ece79686f4ec2".into(),
+                sender_cast: "PLANNER-1".into(),
                 sender_endpoint_id: "e".repeat(64),
                 to: Some(recipient.to_owned()),
                 task_id: Some("CHWG-PQC-01".into()),
@@ -1478,23 +1544,20 @@ mod tests {
         assert!(batches_observed >= 3);
 
         // Check #10 ReleaseTransitionGate (N-2 per-host seat binding): HELD until node-1-studio
-        // (INFRAJR) AND node-2-macbook (WORKHORSE) each sign with their OWN distinct roster key!
+        // (RELEASER) AND node-2-macbook (BUILDER) each sign with their OWN distinct roster key!
         let node2_seed = MlDsa65Seed::from_bytes([0x78; 32]).unwrap();
         let node2_pk = node2_seed.verifying_key();
         let cohort_roster = make_verified_roster(
             vec![
-                ("INFRAJR", &sender_pk, 1_798_000_000, 1_900_000_000),
-                ("WORKHORSE", &node2_pk, 1_798_000_000, 1_900_000_000),
+                ("RELEASER", &sender_pk, 1_798_000_000, 1_900_000_000),
+                ("BUILDER", &node2_pk, 1_798_000_000, 1_900_000_000),
             ],
             1_900_000_000,
         );
         let target_sha = "925dbcea57ddae4195f97373bb8515ec0dcab11d";
         let gate = ReleaseTransitionGate::new(
             target_sha,
-            &[
-                ("node-1-studio", "INFRAJR"),
-                ("node-2-macbook", "WORKHORSE"),
-            ],
+            &[("node-1-studio", "RELEASER"), ("node-2-macbook", "BUILDER")],
         );
 
         let mut r1 = BusMessage {
@@ -1503,8 +1566,8 @@ mod tests {
             ts_unix: TEST_NOW,
             ts_iso: "2026-12-24T20:08:00Z".into(),
             room: "#all".into(),
-            sender: "INFRAJR#5b7a79c5635207d8287ece79686f4ec2".into(),
-            sender_cast: "INFRAJR".into(),
+            sender: "RELEASER#5b7a79c5635207d8287ece79686f4ec2".into(),
+            sender_cast: "RELEASER".into(),
             sender_endpoint_id: "e".repeat(64),
             to: Some("@ALL".into()),
             task_id: Some("CHWG-PQC-01".into()),
@@ -1519,7 +1582,7 @@ mod tests {
         };
         sign_bus_message_v4(&mut r1, &sender_seed).unwrap();
 
-        // N-2 attack: Studio (INFRAJR) signing host=node-2-macbook MUST HOLD!
+        // N-2 attack: Studio (RELEASER) signing host=node-2-macbook MUST HOLD!
         let mut r2_spoof_host = r1.clone();
         r2_spoof_host.seq = 102;
         r2_spoof_host.ts_unix = TEST_NOW + 1;
@@ -1535,12 +1598,12 @@ mod tests {
             Err(BusV4Error::CohortNotReady)
         );
 
-        // Genuine Node 2 (WORKHORSE) receipt -> READY!
+        // Genuine Node 2 (BUILDER) receipt -> READY!
         let mut r2 = r1.clone();
         r2.seq = 103;
         r2.ts_unix = TEST_NOW + 2;
-        r2.sender = "WORKHORSE#01a2a8a8-ad6c-7fa1-9bf5-0410ee7ad444".into();
-        r2.sender_cast = "WORKHORSE".into();
+        r2.sender = "BUILDER#01a2a8a8-ad6c-7fa1-9bf5-0410ee7ad444".into();
+        r2.sender_cast = "BUILDER".into();
         r2.body = format!("event=RELEASE_INSTALLED\nhost=node-2-macbook\nrelease_sha={target_sha}");
         sign_bus_message_v4(&mut r2, &node2_seed).unwrap();
 
@@ -1560,7 +1623,7 @@ mod tests {
         let pqc_seed = MlDsa65Seed::from_bytes([0x66; 32]).unwrap();
         let pqc_pk = pqc_seed.verifying_key();
         let roster = make_verified_roster(
-            vec![("INFRAJR", &pqc_pk, 1_798_000_000, 1_900_000_000)],
+            vec![("RELEASER", &pqc_pk, 1_798_000_000, 1_900_000_000)],
             1_900_000_000,
         );
 
@@ -1568,7 +1631,7 @@ mod tests {
             201,
             TEST_NOW,
             "2026-12-24T20:15:00Z",
-            "INFRAJR#5b7a79c5635207d8287ece79686f4ec2",
+            "RELEASER#5b7a79c5635207d8287ece79686f4ec2",
             "node-1-studio",
             "e683469b34b57d8889080baaa3e729002984ad35",
             &ed_sk,
@@ -1604,7 +1667,7 @@ mod tests {
         verify_bus_message_policy(&stripped_v4, &roster, BusV4Policy::DualTransition, TEST_NOW)
             .unwrap();
 
-        // ALISTAIR H-2 strip closure: ingesting stripped_v4 first and then genuine dual_msg
+        // Strip closure: ingesting stripped_v4 first and then genuine dual_msg
         // (or vice versa) MUST collapse cleanly to ExactReplay — ZERO ConflictingOriginal poisoning!
         assert!(same_immutable_original(&stripped_v4, &dual_msg));
         assert!(same_immutable_original(&dual_msg, &stripped_v4));
@@ -1633,5 +1696,54 @@ mod tests {
             Err(IngressError::ConflictingOriginal)
         );
         eprintln!("CHECK_11_H2_STRIP_AND_DUAL_RELEASE_BUILT_OK");
+    }
+
+    #[test]
+    fn release_key_signs_only_releases_and_bus_key_never_authorizes_one() {
+        let seeds = [0x71, 0x72].map(|b| MlDsa65Seed::from_bytes([b; 32]).unwrap());
+        let [bus, release] = &seeds;
+        let bus_pk = bus.verifying_key();
+        let mut roster = make_verified_roster(
+            vec![("RELEASER", &bus_pk, 1_798_000_000, 1_900_000_000)],
+            1_900_000_000,
+        );
+        let mut key = roster.active_keys[&bus_pk.key_id()].clone();
+        key.role = RELEASE_SIGNING_ROLE.into();
+        key.pubkey = release.verifying_key();
+        key.key_id = key.pubkey.key_id();
+        roster.active_keys.insert(key.key_id, key);
+        let built = |seed: &MlDsa65Seed| {
+            emit_dual_signed_release_built(
+                1,
+                TEST_NOW,
+                "fixture",
+                "RELEASER#fixture",
+                "host-a",
+                "e683469b34b57d8889080baaa3e729002984ad35",
+                &SecretKey::from_bytes(&[0x73; 32]),
+                seed,
+            )
+            .unwrap()
+        };
+        let admit = |msg: &BusMessage| {
+            verify_bus_message_v4_with_roster(msg, &roster, BusV4Policy::DualTransition, TEST_NOW)
+        };
+        for seed in &seeds {
+            assert_eq!(admit(&built(seed)), Ok(()));
+        }
+        assert_eq!(
+            verify_release_authority_v4(&built(release), &roster, TEST_NOW),
+            Ok(())
+        );
+        assert_eq!(
+            verify_release_authority_v4(&built(bus), &roster, TEST_NOW),
+            Err(BusV4Error::UnpinnedSender)
+        );
+        let mut chat = built(release);
+        chat.body = "ordinary chat".into();
+        sign_bus_message_v4(&mut chat, release).unwrap();
+        assert_eq!(admit(&chat), Err(BusV4Error::UnpinnedSender));
+        sign_bus_message_v4(&mut chat, bus).unwrap();
+        assert_eq!(admit(&chat), Ok(()));
     }
 }
