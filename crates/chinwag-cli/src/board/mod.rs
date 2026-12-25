@@ -70,11 +70,7 @@ pub const VERIFIED_COMMIT_CHIPS: i64 = 100;
 /// Total chips clawed back when a shipped commit causes a `<168h` regression on `main` (`-150 ◈`).
 pub const REGRESSION_CLAWBACK_CHIPS: i64 = 150;
 
-/// seats that are hard-locked to `--private` per `INV-DEFAULT-PRIVATE-TASK-01`.
-pub const PRIVATE_LOCKED_SEATS: [&str; 6] =
-    ["PATENT", "EAGLE-EYE", "ALISTAIR", "AUSDRA", "VENTURE", "MO"];
-
-/// Canonical 5-column board status (`<= 27ch` headers per `INV-DECLARATION-COPY-GATE-01`).
+/// Canonical 5-column board status (`<= 27ch` headers per board copy budget).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BoardStatus {
     #[serde(rename = "01_OPEN_BOUNTY")]
@@ -842,6 +838,16 @@ pub fn validate_h_board_issue(
     issue: &AtomicTaskIssue,
     raw_markdown: &str,
 ) -> Result<(), HBoardViolation> {
+    validate_h_board_issue_with_policy(issue, raw_markdown, None)
+}
+
+/// Validates an `AtomicTaskIssue` against `H_board` invariants and the customer's
+/// `.chinwag/board.toml` (`BoardPolicyTomlV1`) when present.
+pub fn validate_h_board_issue_with_policy(
+    issue: &AtomicTaskIssue,
+    raw_markdown: &str,
+    policy: Option<&BoardPolicyTomlV1>,
+) -> Result<(), HBoardViolation> {
     // 1. INV-NO-DRAFT-ISSUES-01: Complete ban on DraftIssue / addProjectV2DraftIssue
     if issue.item_type.eq_ignore_ascii_case("DraftIssue")
         || issue
@@ -923,17 +929,19 @@ pub fn validate_h_board_issue(
         });
     }
 
-    // 4. INV-DEFAULT-PRIVATE-TASK-01: Restricted seats hard-locked to private
-    if issue.visibility.eq_ignore_ascii_case("public") {
+    // 4. INV-DEFAULT-PRIVATE-TASK-01: Policy-configured private-locked seats cannot publish publicly
+    if issue.visibility.eq_ignore_ascii_case("public")
+        && let Some(policy) = policy
+    {
         for seat in &issue.assigned_seats {
             let base = normalize_seat_token(seat);
-            if PRIVATE_LOCKED_SEATS.contains(&base.as_str()) {
+            if policy.locks_seat_private(&base) {
                 return Err(HBoardViolation {
                     exit_code: EXIT_H_BOARD_REJECT,
                     invariant: "INV-DEFAULT-PRIVATE-TASK-01".to_string(),
                     issue_id: issue.id.clone(),
                     reason: format!(
-                        "seat `{base}` is hard-locked to `--private` and cannot be published on a public board"
+                        "seat `{base}` is locked to `--private` by board policy and cannot be published on a public board"
                     ),
                 });
             }
@@ -943,22 +951,23 @@ pub fn validate_h_board_issue(
     // 5. Secrets are forbidden in every repository, including raw metadata and receipts.
     // Public copy additionally requires internal-information and formatting redaction.
     let combined = format!("{}\n{raw_markdown}", issue.to_markdown());
-    if !issue.id.starts_with("CHWG-")
-        || issue.id.contains(',')
-        || issue.id.contains("..")
-        || issue.id.eq_ignore_ascii_case("CHWG-PM-DELIVERY-LOOP-01")
-    {
+    let expected_prefix = policy.map(|p| p.board.ticket_prefix.as_str());
+    if !is_valid_ticket_id_for_prefix(&issue.id, expected_prefix) {
+        let shape_hint = match expected_prefix {
+            Some(prefix) => format!("canonical `{prefix}-*` IDs matching board.toml ticket_prefix"),
+            None => "canonical single-ticket `<PREFIX>-<DIGITS>` IDs".to_string(),
+        };
         return Err(HBoardViolation {
             exit_code: EXIT_H_BOARD_REJECT,
             invariant: "INV-ENTITY-SEP-01".to_string(),
             issue_id: issue.id.clone(),
             reason: format!(
-                "ticket id `{}` violates INV-ENTITY-SEP-01 (only canonical single-ticket CHWG-* IDs are allowed)",
+                "ticket id `{}` violates INV-ENTITY-SEP-01 (only {shape_hint} are allowed)",
                 issue.id
             ),
         });
     }
-    if let Err((invariant, reason)) = scan_entity_firewall_text(&combined) {
+    if let Err((invariant, reason)) = scan_entity_firewall_text_with_policy(&combined, policy) {
         return Err(HBoardViolation {
             exit_code: EXIT_H_BOARD_REJECT,
             invariant,
@@ -974,7 +983,7 @@ pub fn validate_h_board_issue(
             reason,
         });
     }
-    if !issue_requires_private_repo(issue)
+    if !issue_requires_private_repo_with_policy(issue, policy)
         && let Err((invariant, reason)) = scan_zero_leak_text(&combined)
     {
         return Err(HBoardViolation {
@@ -988,44 +997,77 @@ pub fn validate_h_board_issue(
     Ok(())
 }
 
-/// Returns `true` iff `ticket_id` is a canonical single-ticket Chinwag ID matching `^CHWG-[0-9]{4}$`.
-pub fn is_canonical_chwg_ticket_id(ticket_id: &str) -> bool {
+/// Validates a single-ticket ID against an optional configured `ticket_prefix` from
+/// `.chinwag/board.toml`. When a policy prefix is supplied, accepts `TicketId::parse`
+/// (and `<PREFIX>-<NNNN>-CI-FAIL` regression children); when no policy is loaded,
+/// accepts any well-formed `<2..=16 UPPER>-<DIGITS>` single-ticket identifier.
+pub fn is_valid_ticket_id_for_prefix(ticket_id: &str, prefix: Option<&str>) -> bool {
     let trimmed = ticket_id.trim();
-    trimmed.len() == 9
-        && trimmed.starts_with("CHWG-")
-        && trimmed[5..].chars().all(|c| c.is_ascii_digit())
+    if trimmed.is_empty()
+        || trimmed.contains(',')
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_whitespace() || !c.is_ascii())
+    {
+        return false;
+    }
+    if let Some(p) = prefix {
+        if TicketId::parse(trimmed, p).is_some() {
+            return true;
+        }
+        if let Some(parent) = trimmed.strip_suffix("-CI-FAIL") {
+            return TicketId::parse(parent, p).is_some();
+        }
+        return false;
+    }
+    let Some((raw_prefix, rest)) = trimmed.split_once('-') else {
+        return false;
+    };
+    let prefix_ok = (2..=16).contains(&raw_prefix.len())
+        && raw_prefix
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_uppercase)
+        && raw_prefix
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+    if !prefix_ok || rest.is_empty() {
+        return false;
+    }
+    let lead_digits = rest
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .count();
+    lead_digits >= 1
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
 }
 
-/// Enforces the `INV-ENTITY-SEP-01` Entity Firewall, rejecting any cross-entity (`Drey`, `DreyBits`,
-/// `DreyWallet`, `Rogue Machine`, `RMM-`, `2Real`, `SquirrelSystems`, `Robert R. Khan`) strings.
-pub fn scan_entity_firewall_text(text: &str) -> Result<(), (String, String)> {
+/// Enforces customer-configured `[board.privacy] forbidden_public_substrings` from `.chinwag/board.toml`.
+pub fn scan_entity_firewall_text_with_policy(
+    text: &str,
+    policy: Option<&BoardPolicyTomlV1>,
+) -> Result<(), (String, String)> {
+    let Some(policy) = policy else {
+        return Ok(());
+    };
     let lower = text.to_ascii_lowercase();
-    for marker in [
-        "drey-",
-        "dreybits",
-        "dreywallet",
-        "rogue machine",
-        "rmm-",
-        "2real",
-        "squirrelsystems",
-        "robert r. khan",
-        "robert khan",
-    ] {
-        if lower.contains(marker) {
+    for needle in &policy.privacy().forbidden_public_substrings {
+        let clean = needle.trim();
+        if !clean.is_empty() && lower.contains(&clean.to_ascii_lowercase()) {
             return Err((
                 "INV-ENTITY-SEP-01".to_string(),
-                format!("cross-entity firewall rejected forbidden marker `{marker}`"),
+                format!("board privacy firewall rejected forbidden substring `{clean}`"),
             ));
         }
     }
-    for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if token == "drey" {
-            return Err((
-                "INV-ENTITY-SEP-01".to_string(),
-                "cross-entity firewall rejected forbidden entity token `drey`".to_string(),
-            ));
-        }
-    }
+    Ok(())
+}
+
+/// Stateless entity firewall check (custom forbidden substrings are loaded from `.chinwag/board.toml`).
+pub fn scan_entity_firewall_text(_text: &str) -> Result<(), (String, String)> {
     Ok(())
 }
 
@@ -1054,11 +1096,11 @@ pub fn scan_zero_leak_text(text: &str) -> Result<(), (String, String)> {
         }
     }
 
-    // 1. Check Tailscale CGNAT (100.64.0.0/10) and RFC1918 / Loopback IPv4 addresses
+    // 1. Check RFC 6598 shared address space (CGNAT) and RFC 1918 / loopback IPv4 addresses
     if let Some(ip) = find_forbidden_ipv4(text) {
         return Err((
             "INV-PUBLIC-BOARD-REDACTION-01".to_string(),
-            format!("forbidden internal/Tailscale/RFC1918 IP address detected: {ip}"),
+            format!("forbidden internal/CGNAT/RFC1918 IP address detected: {ip}"),
         ));
     }
 
@@ -1132,14 +1174,14 @@ fn find_forbidden_ipv4(text: &str) -> Option<String> {
             let octets: Option<Vec<u8>> = parts.iter().map(|p| p.parse::<u8>().ok()).collect();
             if let Some(o) = octets {
                 let (a, b, c, d) = (o[0], o[1], o[2], o[3]);
-                // Tailscale CGNAT: 100.64.0.0/10 (100.64.0.0 .. 100.127.255.255)
-                let is_tailscale = a == 100 && (64..=127).contains(&b);
+                // RFC 6598 shared CGNAT address space (100.64/10)
+                let is_cgnat = a == 100 && (64..=127).contains(&b);
                 // Loopback: 127.x.x.x
                 let is_loopback = a == 127;
-                // RFC1918: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
+                // RFC 1918 private networks
                 let is_rfc1918 =
                     a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168);
-                if is_tailscale || is_loopback || is_rfc1918 {
+                if is_cgnat || is_loopback || is_rfc1918 {
                     return Some(format!("{a}.{b}.{c}.{d}"));
                 }
             }
@@ -1217,7 +1259,7 @@ pub struct CIFailureDiagnosticV1 {
     pub zero_leak_verified: bool,
 }
 
-/// Optional `■ DELIVERY` `++ Triage` escalation decision (`INV-DIRECT-CI-AGENT-ROUTING-01`).
+/// Optional `DELIVERY` triage escalation decision (`INV-DIRECT-CI-AGENT-ROUTING-01`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryTriageDecision {
     pub delivery_licensed: bool,
@@ -1253,7 +1295,7 @@ pub fn build_ci_failure_routing_plan(
         .filter(|s| !s.trim().is_empty())
         .or(issue.author_instance.as_deref())
         .or_else(|| issue.assigned_seats.first().map(|s| s.as_str()))
-        .unwrap_or("WORKHORSE");
+        .unwrap_or("UNASSIGNED");
 
     let clean_author = raw_author
         .trim()
@@ -1275,13 +1317,12 @@ pub fn build_ci_failure_routing_plan(
     let base_seat = clean_author
         .split('#')
         .next()
-        .unwrap_or("WORKHORSE")
+        .unwrap_or("UNASSIGNED")
         .to_ascii_uppercase();
-    let orthogonal_partner = match base_seat.as_str() {
-        "RUST" | "WORKHORSE" => "ARCHITECT",
-        "ARCHITECT" => "FLINT",
-        "TYPE" => "DECLARATION",
-        _ => "ARCHITECT",
+    let orthogonal_partner = if base_seat == "REVIEWER" {
+        "QA"
+    } else {
+        "REVIEWER"
     };
 
     if !delivery_licensed {
@@ -1301,7 +1342,7 @@ pub fn build_ci_failure_routing_plan(
                 } else {
                     0
                 },
-                reason: "Base Chinwag ($0) deterministic direct-to-author fast path (no DELIVERY LLM required)".to_string(),
+                reason: "Base Chinwag deterministic direct-to-author fast path (no triage LLM required)".to_string(),
             },
         };
     }
@@ -1314,19 +1355,19 @@ pub fn build_ci_failure_routing_plan(
         )
     });
     let reason = if is_main_regression {
-        "Licensed ■ DELIVERY ++ Triage: <168h main regression detected; upgraded to Pair Team, triggered Calm Handoff, and adjudicated -150 ◈ SURV clawback".to_string()
+        "Licensed DELIVERY triage: <168h main regression detected; upgraded to Pair Team, triggered Calm Handoff, and adjudicated -150 SURV clawback".to_string()
     } else if issue.ci_failure_count >= 2 {
         format!(
-            "Licensed ■ DELIVERY ++ Triage: authoring agent failed {} times; upgraded to Pair Team with @{} and triggered Calm Handoff",
+            "Licensed DELIVERY triage: authoring agent failed {} times; upgraded to Pair Team with @{} and triggered Calm Handoff",
             issue.ci_failure_count, orthogonal_partner
         )
     } else if cross_module_blast {
         format!(
-            "Licensed ■ DELIVERY ++ Triage: codegraph blast radius crosses module boundaries; upgraded to Pair Team with @{}",
+            "Licensed DELIVERY triage: codegraph blast radius crosses module boundaries; upgraded to Pair Team with @{}",
             orthogonal_partner
         )
     } else {
-        "Licensed ■ DELIVERY ++ Triage: CC'd @DELIVERY on first-failure direct-to-author dispatch"
+        "Licensed DELIVERY triage: CC'd @DELIVERY on first-failure direct-to-author dispatch"
             .to_string()
     };
 
@@ -1543,7 +1584,12 @@ pub fn run_tasks_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
         return 1;
     }
 
-    let mut issue_id = "CHWG-0001".to_string();
+    let default_prefix = resolve_board_policy(args, &tasks_dir)
+        .ok()
+        .flatten()
+        .map(|p| p.board.ticket_prefix)
+        .unwrap_or_else(|| STARTER_TICKET_PREFIX.to_string());
+    let mut issue_id = format!("{default_prefix}-0001");
     let mut title = "Initialize Chinwag Atomic Task & Native Board Sync".to_string();
     let mut tier = DoraTier::M;
     let mut author = None;
@@ -1687,18 +1733,18 @@ impl Default for BoardConfigV1 {
         );
         Self {
             schema: "chinwag.board.config.v1".to_string(),
-            org: "emunlabs".to_string(),
-            project_id: "PVT_kwDOChinwag1".to_string(),
+            org: String::new(),
+            project_id: String::new(),
             project_number: 1,
             project_title: "Chinwag Engineering Velocity & Agent Fleet".to_string(),
-            project_url: "https://github.com/orgs/emunlabs/projects/1".to_string(),
+            project_url: String::new(),
             public_board: false,
             assignee_login: None,
-            private_repo: Some("emunlabs/chinwag-tasks".to_string()),
-            public_repo: Some("emunlabs/chinwag".to_string()),
+            private_repo: None,
+            public_repo: None,
             repository_id: None,
             private_repository_id: None,
-            repository_name_with_owner: Some("emunlabs/chinwag".to_string()),
+            repository_name_with_owner: None,
             status_field_id: None,
             status_option_ids: BTreeMap::new(),
             custom_field_ids: BTreeMap::new(),
@@ -1717,24 +1763,26 @@ impl Default for BoardConfigV1 {
 
 impl BoardConfigV1 {
     fn normalize_repository_bindings(&mut self, org: &str) {
-        if self.org != org {
-            if self.public_repo.as_deref() == Some(&format!("{}/chinwag", self.org)) {
+        let prev_org = self.org.clone();
+        if !prev_org.is_empty() && prev_org != org {
+            if self.public_repo.as_deref() == Some(&format!("{prev_org}/chinwag")) {
                 self.public_repo = None;
             }
-            if self.private_repo.as_deref() == Some(&format!("{}/chinwag-tasks", self.org)) {
+            if self.private_repo.as_deref() == Some(&format!("{prev_org}/chinwag-tasks")) {
                 self.private_repo = None;
             }
         }
         self.org = org.to_string();
-        if self.private_repo.is_none()
-            || self.private_repo.as_deref() == Some("emunlabs/chinwag-private")
-            || self.private_repo.as_deref() == Some(&format!("{org}/chinwag-private"))
-        {
-            self.private_repo = Some(format!("{org}/chinwag-tasks"));
-            self.private_repository_id = None;
-        }
-        if self.public_repo.is_none() {
-            self.public_repo = Some(format!("{org}/chinwag"));
+        if !org.is_empty() {
+            if self.private_repo.is_none()
+                || self.private_repo.as_deref() == Some(&format!("{org}/chinwag-private"))
+            {
+                self.private_repo = Some(format!("{org}/chinwag-tasks"));
+                self.private_repository_id = None;
+            }
+            if self.public_repo.is_none() {
+                self.public_repo = Some(format!("{org}/chinwag"));
+            }
         }
         if self.repository_name_with_owner != self.public_repo {
             self.repository_id = None;
@@ -1742,18 +1790,38 @@ impl BoardConfigV1 {
         }
     }
 
-    fn target_repository(&self, issue: &AtomicTaskIssue) -> String {
-        if issue_requires_private_repo(issue) {
+    fn target_repository_with_policy(
+        &self,
+        issue: &AtomicTaskIssue,
+        policy: Option<&BoardPolicyTomlV1>,
+    ) -> String {
+        if issue_requires_private_repo_with_policy(issue, policy) {
             self.private_repo
-                .as_deref()
-                .filter(|repo| *repo != "emunlabs/chinwag-private")
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("{}/chinwag-tasks", self.org))
+                .clone()
+                .or_else(|| policy.and_then(|p| p.board.private_repo.clone()))
+                .unwrap_or_else(|| {
+                    if self.org.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}/chinwag-tasks", self.org)
+                    }
+                })
         } else {
             self.public_repo
                 .clone()
-                .unwrap_or_else(|| format!("{}/chinwag", self.org))
+                .or_else(|| policy.map(|p| p.board.public_repo.clone()))
+                .unwrap_or_else(|| {
+                    if self.org.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}/chinwag", self.org)
+                    }
+                })
         }
+    }
+
+    fn target_repository(&self, issue: &AtomicTaskIssue) -> String {
+        self.target_repository_with_policy(issue, None)
     }
 
     pub fn load(tasks_dir: &Path) -> Option<Self> {
@@ -1772,12 +1840,21 @@ impl BoardConfigV1 {
     }
 }
 
-fn issue_requires_private_repo(issue: &AtomicTaskIssue) -> bool {
+pub(super) fn issue_requires_private_repo(issue: &AtomicTaskIssue) -> bool {
+    issue_requires_private_repo_with_policy(issue, None)
+}
+
+fn issue_requires_private_repo_with_policy(
+    issue: &AtomicTaskIssue,
+    policy: Option<&BoardPolicyTomlV1>,
+) -> bool {
     issue.visibility.eq_ignore_ascii_case("private")
-        || issue
-            .assigned_seats
-            .iter()
-            .any(|seat| PRIVATE_LOCKED_SEATS.contains(&normalize_seat_token(seat).as_str()))
+        || policy.is_some_and(|p| {
+            issue
+                .assigned_seats
+                .iter()
+                .any(|seat| p.locks_seat_private(&normalize_seat_token(seat)))
+        })
 }
 
 /// Write `.chinwag/templates/github-project-v2-schema.json` and `.chinwag/templates/linear-template.json`.
@@ -1923,89 +2000,44 @@ pub fn build_issue_surface_impact_manifest(issue: &AtomicTaskIssue) -> SurfaceIm
     let v3 = check_subtask(3, default_verified);
     let v4 = check_subtask(4, default_verified);
 
-    let (subtasks, ui_gate_passed) = if issue.id == "CHWG-0198" {
-        let items = vec![
-            BoardSubTaskEntryV1 {
-                subtask_id: sub1_id,
-                surface: "marketing_site".to_string(),
-                label: format!(
-                    "#{}.1 marketing_site (css/site.css & scripts/site-v1/pages/*.html subtle neutral grey inline code pills across chinwag.sh)",
-                    issue.id
-                ),
-                owner_seats: vec!["TYPE".to_string()],
-                required: true,
-                verified: v1,
-            },
-            BoardSubTaskEntryV1 {
-                subtask_id: sub2_id,
-                surface: "docs_site".to_string(),
-                label: format!(
-                    "#{}.2 docs_site (assets/css/main.css subtle neutral grey inline <code> pills across docs.chinwag.sh)",
-                    issue.id
-                ),
-                owner_seats: vec!["DOCS".to_string()],
-                required: true,
-                verified: v2,
-            },
-            BoardSubTaskEntryV1 {
-                subtask_id: sub3_id,
-                surface: "ui_qa".to_string(),
-                label: format!(
-                    "#{}.3 ui_qa (1440×900 desktop & 390×844 mobile Playwright verification via chinwag-ci ui-gate --surface all)",
-                    issue.id
-                ),
-                owner_seats: vec!["QA".to_string()],
-                required: true,
-                verified: v3,
-            },
-        ];
-        (items, v3 && !has_explicit_fail_badge)
-    } else {
-        let items = vec![
-            BoardSubTaskEntryV1 {
-                subtask_id: sub1_id,
-                surface: "code".to_string(),
-                label: format!("#{}.1 Code (chinwag / chinwag-ci)", issue.id),
-                owner_seats: vec!["RUST".to_string(), "WORKHORSE".to_string()],
-                required: true,
-                verified: v1,
-            },
-            BoardSubTaskEntryV1 {
-                subtask_id: sub2_id,
-                surface: "docs_and_readmes".to_string(),
-                label: format!(
-                    "#{}.2 Docs & READMEs (README.md / docs.chinwag.sh)",
-                    issue.id
-                ),
-                owner_seats: vec!["DOCS".to_string()],
-                required: true,
-                verified: v2,
-            },
-            BoardSubTaskEntryV1 {
-                subtask_id: sub3_id,
-                surface: "website_and_posthog_proxy".to_string(),
-                label: format!(
-                    "#{}.3 Website & PostHog Proxy (chinwag.sh / chinwag-edge-proxy)",
-                    issue.id
-                ),
-                owner_seats: vec!["DOCS".to_string(), "DEX".to_string(), "INFRAJR".to_string()],
-                required: true,
-                verified: v3,
-            },
-            BoardSubTaskEntryV1 {
-                subtask_id: sub4_id,
-                surface: "qa_and_ui_gate".to_string(),
-                label: format!(
-                    "#{}.4 QA & UI Gate (chinwag-ci ui-gate + surface-gate Pillar 12)",
-                    issue.id
-                ),
-                owner_seats: vec!["QA".to_string()],
-                required: true,
-                verified: v4,
-            },
-        ];
-        (items, v4 && !has_explicit_fail_badge)
-    };
+    let subtasks = vec![
+        BoardSubTaskEntryV1 {
+            subtask_id: sub1_id,
+            surface: "code".to_string(),
+            label: format!("#{}.1 Code (crates/**, src/**)", issue.id),
+            owner_seats: vec!["DEV".to_string()],
+            required: true,
+            verified: v1,
+        },
+        BoardSubTaskEntryV1 {
+            subtask_id: sub2_id,
+            surface: "docs_and_readmes".to_string(),
+            label: format!("#{}.2 Docs & READMEs (README.md, docs/**)", issue.id),
+            owner_seats: vec!["DOCS".to_string()],
+            required: true,
+            verified: v2,
+        },
+        BoardSubTaskEntryV1 {
+            subtask_id: sub3_id,
+            surface: "site_and_relay".to_string(),
+            label: format!("#{}.3 Site & Relay (site/**, hosted-relay/**)", issue.id),
+            owner_seats: vec!["OPS".to_string()],
+            required: true,
+            verified: v3,
+        },
+        BoardSubTaskEntryV1 {
+            subtask_id: sub4_id,
+            surface: "qa_and_ui_gate".to_string(),
+            label: format!(
+                "#{}.4 QA & UI Gate (ui-gate + surface-gate Pillar 12)",
+                issue.id
+            ),
+            owner_seats: vec!["QA".to_string()],
+            required: true,
+            verified: v4,
+        },
+    ];
+    let ui_gate_passed = v4 && !has_explicit_fail_badge;
 
     let unsynced_subtasks: Vec<String> = subtasks
         .iter()
@@ -2262,16 +2294,13 @@ struct GithubRepositoryIssues {
 }
 
 fn github_task_id_from_title(title: &str) -> Option<&str> {
-    if let Some(rest) = title.strip_prefix('[') {
-        return rest
-            .split_once(']')
-            .map(|(id, _)| id)
-            .filter(|id| id.starts_with("CHWG-"));
-    }
-    title
-        .split_once(':')
-        .map(|(id, _)| id.trim())
-        .filter(|id| id.starts_with("CHWG-"))
+    let trimmed = title.trim_start();
+    let candidate = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split_once(']').map(|(id, _)| id.trim())
+    } else {
+        trimmed.split_once(':').map(|(id, _)| id.trim())
+    }?;
+    is_valid_ticket_id_for_prefix(candidate, None).then_some(candidate)
 }
 
 fn fetch_github_repository_issues(
@@ -2527,7 +2556,7 @@ fn push_governed(
         .map_err(|v| format!("{} on {}: {}", v.invariant, v.issue_id, v.reason))?;
     let mut local_ids = std::collections::BTreeSet::new();
     for issue in issues {
-        validate_h_board_issue(issue, &issue.to_markdown())
+        validate_h_board_issue_with_policy(issue, &issue.to_markdown(), Some(policy))
             .map_err(|v| format!("{} on {}: {}", v.invariant, v.issue_id, v.reason))?;
         if !local_ids.insert(&issue.id) {
             return Err(format!("duplicate local task ID `{}`", issue.id));
@@ -2547,7 +2576,6 @@ fn push_governed(
                     .as_ref()
                     .is_none_or(|id| id == &c.project_id)
                 && !c.project_id.trim().is_empty()
-                && c.project_id != "PVT_kwDOChinwag1"
                 && c.public_repo.is_some()
                 && c.private_repo.is_some() =>
         {
@@ -2557,7 +2585,7 @@ fn push_governed(
             "scoped push requires an initialized project with matching org and repository bindings"
                 .into(),
         ),
-        Some(c) if c.project_id != "PVT_kwDOChinwag1" && !c.custom_field_ids.is_empty() => c,
+        Some(c) if !c.project_id.trim().is_empty() && !c.custom_field_ids.is_empty() => c,
         Some(c) => init_github_project_v2_live_with_visibility(
             tasks_dir,
             org,
@@ -3014,7 +3042,7 @@ query($org: String!, $number: Int!) {
 }
 
 /// Ticket prefix written into a starter policy when `chinwag board init` is given none.
-const STARTER_TICKET_PREFIX: &str = "CHWG";
+const STARTER_TICKET_PREFIX: &str = "TASK";
 
 fn emit_h_board_rejection(
     violation: &HBoardViolation,
@@ -3095,7 +3123,7 @@ fn write_starter_board_policy(
     let policy = BoardPolicyTomlV1::starter(
         &cfg.org,
         cfg.project_number,
-        Some(cfg.project_id.as_str()).filter(|id| !id.is_empty() && *id != "PVT_kwDOChinwag1"),
+        Some(cfg.project_id.as_str()).filter(|id| !id.trim().is_empty()),
         &public_repo,
         cfg.private_repo.as_deref(),
         ticket_prefix,
@@ -3125,7 +3153,12 @@ pub fn run_board_sync_loop(args: &[String], stdout: &mut dyn Write, stderr: &mut
     let issues_dir = tasks_dir.join("issues");
     let _ = fs::create_dir_all(&issues_dir);
 
-    let mut org = "emunlabs".to_string();
+    let mut org = resolve_board_policy(args, &tasks_dir)
+        .ok()
+        .flatten()
+        .map(|p| p.board.org)
+        .or_else(|| BoardConfigV1::load(&tasks_dir).map(|c| c.org))
+        .unwrap_or_default();
     let mut live = false;
     let mut workspace_root: Option<PathBuf> = None;
 
@@ -3434,13 +3467,21 @@ pub fn run_board_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
     };
     let mut org = policy
         .as_ref()
-        .map_or_else(|| "emunlabs".to_string(), |p| p.board.org.clone());
-    let mut ticket_prefix = STARTER_TICKET_PREFIX.to_string();
+        .map(|p| p.board.org.clone())
+        .or_else(|| BoardConfigV1::load(&tasks_dir).map(|c| c.org))
+        .unwrap_or_default();
+    let mut ticket_prefix = policy
+        .as_ref()
+        .map(|p| p.board.ticket_prefix.clone())
+        .unwrap_or_else(|| STARTER_TICKET_PREFIX.to_string());
     let mut title = "Chinwag Engineering Velocity & Agent Fleet".to_string();
     let mut github_project = BoardConfigV1::load(&tasks_dir)
         .map(|c| c.project_id)
-        .unwrap_or_else(|| "PVT_kwDOChinwag1".to_string());
-    let mut linear_team = "LIN-TEAM-CHWG".to_string();
+        .unwrap_or_default();
+    let mut linear_team = policy
+        .as_ref()
+        .map(|p| p.board.ticket_prefix.clone())
+        .unwrap_or_default();
     let mut project_number: Option<u64> = None;
     let mut dry_run = false;
     let mut from_ci = false;
@@ -3587,7 +3628,9 @@ pub fn run_board_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
             }
         };
 
-        if let Err(violation) = validate_h_board_issue(&issue, &raw) {
+        if let Err(violation) =
+            validate_h_board_issue_with_policy(&issue, &raw, policy.as_ref())
+        {
             let err_payload = json!({
                 "ok": false,
                 "exit_code": EXIT_H_BOARD_REJECT,
@@ -4110,8 +4153,8 @@ impl Default for BoardCardsLedgerV1 {
     fn default() -> Self {
         Self {
             schema: "chinwag.board.cards.v1".to_string(),
-            project_id: "PVT_kwDOFJPsXM4BrFUV".to_string(),
-            project_url: "https://github.com/orgs/emunlabs/projects/1".to_string(),
+            project_id: String::new(),
+            project_url: String::new(),
             total_cards: 0,
             shipped_cards: 0,
             total_dora_baseline_hours: 0.0,
@@ -4125,6 +4168,8 @@ impl Default for BoardCardsLedgerV1 {
 impl BoardCardsLedgerV1 {
     pub fn sanitize_entity_firewall(&mut self, tasks_dir: &Path) {
         let issues_dir = tasks_dir.join("issues");
+        let policy = resolve_board_policy(&[], tasks_dir).ok().flatten();
+        let expected_prefix = policy.as_ref().map(|p| p.board.ticket_prefix.as_str());
         let has_disk_issues = fs::read_dir(&issues_dir).ok().is_some_and(|mut entries| {
             entries.any(|e| {
                 e.ok()
@@ -4134,15 +4179,17 @@ impl BoardCardsLedgerV1 {
         });
         self.cards.retain(|card| {
             let valid_id = if has_disk_issues {
-                is_canonical_chwg_ticket_id(&card.id)
+                is_valid_ticket_id_for_prefix(&card.id, expected_prefix)
                     && issues_dir.join(format!("{}.md", card.id)).is_file()
             } else {
-                card.id.starts_with("CHWG-")
-                    && !card.id.contains(',')
-                    && !card.id.contains("..")
-                    && !card.id.eq_ignore_ascii_case("CHWG-PM-DELIVERY-LOOP-01")
+                is_valid_ticket_id_for_prefix(&card.id, expected_prefix)
             };
-            valid_id && scan_entity_firewall_text(&format!("{}\n{}", card.id, card.title)).is_ok()
+            valid_id
+                && scan_entity_firewall_text_with_policy(
+                    &format!("{}\n{}", card.id, card.title),
+                    policy.as_ref(),
+                )
+                .is_ok()
         });
     }
 
@@ -4223,7 +4270,7 @@ fn card_entry_from_issue(
         })
         .collect();
     let active_seats = if assigned_seats.is_empty() {
-        "■ DELIVERY".to_string()
+        "Unassigned".to_string()
     } else {
         assigned_seats
             .iter()
@@ -4293,8 +4340,9 @@ pub fn sync_board_cards_ledger(
     cfg: Option<&BoardConfigV1>,
 ) -> Result<BoardCardsLedgerV1, String> {
     let mut ledger = BoardCardsLedgerV1::load(tasks_dir);
+    let policy = resolve_board_policy(&[], tasks_dir).ok().flatten();
     if let Some(c) = cfg {
-        if !c.project_id.is_empty() && c.project_id != "PVT_kwDOChinwag1" {
+        if !c.project_id.trim().is_empty() {
             ledger.project_id = c.project_id.clone();
         }
         if !c.project_url.is_empty() {
@@ -4337,8 +4385,12 @@ pub fn sync_board_cards_ledger(
                 let _ = fs::write(&disk_path, effective_issue.to_markdown());
             }
         }
-        validate_h_board_issue(&effective_issue, &effective_issue.to_markdown()).map_err(
-            |violation| {
+        validate_h_board_issue_with_policy(
+            &effective_issue,
+            &effective_issue.to_markdown(),
+            policy.as_ref(),
+        )
+        .map_err(|violation| {
                 format!(
                     "H_board rejected (exit {}) [{}] on {}: {}",
                     violation.exit_code, violation.invariant, violation.issue_id, violation.reason
@@ -4394,9 +4446,17 @@ pub fn upsert_agent_thread_board_card(
     {
         return Err("empty or placeholder ticket_id".to_string());
     }
-    if !is_canonical_chwg_ticket_id(clean_ticket) {
+    let tasks_dir = repo_root.join(".chinwag").join("tasks");
+    if !repo_root.join(".chinwag").is_dir() && !tasks_dir.is_dir() {
+        return Err("repository does not have a .chinwag directory".to_string());
+    }
+    let _ = fs::create_dir_all(&tasks_dir);
+
+    let policy = resolve_board_policy(&[], &tasks_dir).ok().flatten();
+    let expected_prefix = policy.as_ref().map(|p| p.board.ticket_prefix.as_str());
+    if !is_valid_ticket_id_for_prefix(clean_ticket, expected_prefix) {
         return Err(format!(
-            "H_board rejected [INV-ENTITY-SEP-01]: ticket_id `{clean_ticket}` must match ^CHWG-[0-9]{{4}}$"
+            "H_board rejected [INV-ENTITY-SEP-01]: ticket_id `{clean_ticket}` is not a valid canonical ticket ID"
         ));
     }
 
@@ -4404,12 +4464,6 @@ pub fn upsert_agent_thread_board_card(
     let secondary_seat = peer_seat
         .map(normalize_seat_token)
         .filter(|s| !s.is_empty() && s != "ALL" && s != &primary_seat);
-
-    let tasks_dir = repo_root.join(".chinwag").join("tasks");
-    if !repo_root.join(".chinwag").is_dir() && !tasks_dir.is_dir() {
-        return Err("repository does not have a .chinwag directory".to_string());
-    }
-    let _ = fs::create_dir_all(&tasks_dir);
 
     let issues_dir = tasks_dir.join("issues");
     let has_disk_issues = fs::read_dir(&issues_dir).ok().is_some_and(|mut entries| {
@@ -4457,7 +4511,7 @@ pub fn upsert_agent_thread_board_card(
         peer_seat.unwrap_or_default(),
         receipt_hash.unwrap_or_default(),
     );
-    scan_entity_firewall_text(&full_input)
+    scan_entity_firewall_text_with_policy(&full_input, policy.as_ref())
         .map_err(|(invariant, reason)| format!("H_board rejected [{invariant}]: {reason}"))?;
     scan_secret_text(&full_input)
         .map_err(|(invariant, reason)| format!("H_board rejected [{invariant}]: {reason}"))?;
@@ -4479,7 +4533,9 @@ pub fn upsert_agent_thread_board_card(
             card_issue.assigned_seats.push(seat.clone());
         }
     }
-    if !issue_requires_private_repo(&card_issue) && scan_zero_leak_text(&clean_summary).is_err() {
+    if !issue_requires_private_repo_with_policy(&card_issue, policy.as_ref())
+        && scan_zero_leak_text(&clean_summary).is_err()
+    {
         clean_summary = format!("{clean_ticket} Autonomous Multi-Model Fleet Execution");
     }
     card_issue.title = existing
@@ -4491,16 +4547,24 @@ pub fn upsert_agent_thread_board_card(
         card_issue.t_ship_ms = card.t_ship_ms;
         card_issue.receipt_trailers = vec![card.cryptographic_receipt.clone()];
     }
-    validate_h_board_issue(&card_issue, &card_issue.to_markdown()).map_err(|violation| {
-        format!(
-            "H_board rejected (exit {}) [{}]: {}",
-            violation.exit_code, violation.invariant, violation.reason
-        )
-    })?;
+    validate_h_board_issue_with_policy(&card_issue, &card_issue.to_markdown(), policy.as_ref())
+        .map_err(|violation| {
+            format!(
+                "H_board rejected (exit {}) [{}]: {}",
+                violation.exit_code, violation.invariant, violation.reason
+            )
+        })?;
     let mut cfg = BoardConfigV1::load(&tasks_dir).unwrap_or_default();
-    let org = cfg.org.clone();
+    let org = if !cfg.org.is_empty() {
+        cfg.org.clone()
+    } else {
+        policy
+            .as_ref()
+            .map(|p| p.board.org.clone())
+            .unwrap_or_default()
+    };
     cfg.normalize_repository_bindings(&org);
-    let target_repository = cfg.target_repository(&card_issue);
+    let target_repository = cfg.target_repository_with_policy(&card_issue, policy.as_ref());
 
     let mut entry = if let Some(idx) = existing_idx {
         let mut cur = ledger.cards[idx].clone();
@@ -4535,7 +4599,7 @@ pub fn upsert_agent_thread_board_card(
             cur.assigned_seats.push(sec.clone());
         }
         cur.active_seats = if cur.assigned_seats.is_empty() {
-            "■ DELIVERY".to_string()
+            "Unassigned".to_string()
         } else {
             cur.assigned_seats
                 .iter()
@@ -4682,7 +4746,7 @@ pub fn upsert_agent_thread_board_card(
     // When CHINWAG_BOARD_AUTO_PUSH=1 and a live board-config.json is present, trigger background board push
     if std::env::var("CHINWAG_BOARD_AUTO_PUSH").as_deref() == Ok("1")
         && let Some(cfg) = BoardConfigV1::load(&tasks_dir)
-        && cfg.project_id != "PVT_kwDOChinwag1"
+        && !cfg.project_id.trim().is_empty()
         && let Ok(exe) = std::env::current_exe()
     {
         let _ = std::process::Command::new(exe)
@@ -5136,10 +5200,10 @@ fn run_board_add_or_move(
                 return emit_h_board_rejection(&violation, stdout, stderr);
             }
         }
-        None if !is_canonical_chwg_ticket_id(&id) => {
+        None if !is_valid_ticket_id_for_prefix(&id, None) => {
             let _ = writeln!(
                 stderr,
-                "H_board rejected [INV-ENTITY-SEP-01]: ticket `{id}` must match ^CHWG-[0-9]{{4}}$"
+                "H_board rejected [INV-ENTITY-SEP-01]: ticket `{id}` is not a valid canonical ticket ID"
             );
             return EXIT_H_BOARD_REJECT;
         }
@@ -5591,11 +5655,13 @@ pub fn run_ci_report_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut d
             }
 
             let board_sync = push_boards.then(|| {
-                build_board_push_graphql_payload(
+                let cfg = BoardConfigV1::load(&tasks_dir).unwrap_or_default();
+                build_board_push_graphql_payload_with_config(
                     std::slice::from_ref(&issue),
-                    "PVT_kwDOChinwag1",
-                    "LIN-TEAM-CHWG",
+                    &cfg.project_id,
+                    "",
                     true,
+                    &cfg,
                 )
             });
 
@@ -5711,11 +5777,13 @@ pub fn run_ci_report_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut d
             issues_to_push.insert(0, issue.clone());
 
             let board_sync = push_boards.then(|| {
-                build_board_push_graphql_payload(
+                let cfg = BoardConfigV1::load(&tasks_dir).unwrap_or_default();
+                build_board_push_graphql_payload_with_config(
                     &issues_to_push,
-                    "PVT_kwDOChinwag1",
-                    "LIN-TEAM-CHWG",
+                    &cfg.project_id,
+                    "",
                     true,
+                    &cfg,
                 )
             });
 
@@ -5845,6 +5913,22 @@ mod tests {
         dir
     }
 
+    fn acme_policy_with_privacy(locked: &[&str], forbidden: &[&str]) -> BoardPolicyTomlV1 {
+        let mut policy = BoardPolicyTomlV1::starter(
+            "acme-co",
+            7,
+            Some("PVT_acme_example"),
+            "acme-co/product",
+            Some("acme-co/tasks"),
+            "ACME",
+        );
+        policy.board.privacy.private_locked_seats =
+            locked.iter().map(|s| (*s).to_string()).collect();
+        policy.board.privacy.forbidden_public_substrings =
+            forbidden.iter().map(|s| (*s).to_string()).collect();
+        policy
+    }
+
     #[test]
     fn board_config_legacy_fields_and_private_repo_fallback_are_compatible() {
         let mut legacy = serde_json::to_value(BoardConfigV1::default()).unwrap();
@@ -5853,13 +5937,13 @@ mod tests {
             .unwrap()
             .remove("private_repository_id");
         legacy.as_object_mut().unwrap().remove("synced_issue_repos");
-        for private_repo in [Value::Null, json!("emunlabs/chinwag-private")] {
+        for private_repo in [Value::Null, json!("acme-co/chinwag-private")] {
             legacy["private_repo"] = private_repo;
             let mut cfg: BoardConfigV1 = serde_json::from_value(legacy.clone()).unwrap();
             assert!(cfg.private_repository_id.is_none());
             assert!(cfg.synced_issue_repos.is_empty());
-            cfg.normalize_repository_bindings("emunlabs");
-            assert_eq!(cfg.private_repo.as_deref(), Some("emunlabs/chinwag-tasks"));
+            cfg.normalize_repository_bindings("acme-co");
+            assert_eq!(cfg.private_repo.as_deref(), Some("acme-co/chinwag-tasks"));
         }
     }
 
@@ -5867,12 +5951,19 @@ mod tests {
     fn board_repository_routing_preserves_explicit_bindings_and_locked_seats() {
         let mut cfg = BoardConfigV1::default();
         cfg.normalize_repository_bindings("another-org");
-        let mut issue = AtomicTaskIssue::new_default("CHWG-9999", "Routing", DoraTier::S);
+        let policy = acme_policy_with_privacy(&["LEGAL", "SECURITY"], &[]);
+        let mut issue = AtomicTaskIssue::new_default("ACME-9999", "Routing", DoraTier::S);
         issue.visibility = "PuBlIc".to_string();
-        assert_eq!(cfg.target_repository(&issue), "another-org/chinwag");
-        for seat in PRIVATE_LOCKED_SEATS {
+        assert_eq!(
+            cfg.target_repository_with_policy(&issue, Some(&policy)),
+            "another-org/chinwag"
+        );
+        for seat in ["LEGAL", "SECURITY"] {
             issue.assigned_seats = vec![format!("@■ {seat}#instance")];
-            assert_eq!(cfg.target_repository(&issue), "another-org/chinwag-tasks");
+            assert_eq!(
+                cfg.target_repository_with_policy(&issue, Some(&policy)),
+                "another-org/chinwag-tasks"
+            );
         }
         cfg.private_repo = Some("other-owner/confidential".to_string());
         cfg.normalize_repository_bindings("another-org");
@@ -5884,12 +5975,12 @@ mod tests {
     #[test]
     fn board_issue_prefix_parser_handles_both_supported_title_formats() {
         assert_eq!(
-            github_task_id_from_title("[CHWG-0214] Board routing"),
-            Some("CHWG-0214")
+            github_task_id_from_title("[ACME-0214] Board routing"),
+            Some("ACME-0214")
         );
         assert_eq!(
-            github_task_id_from_title("CHWG-0214: Board routing"),
-            Some("CHWG-0214")
+            github_task_id_from_title("ACME-0214: Board routing"),
+            Some("ACME-0214")
         );
         assert_eq!(github_task_id_from_title("Unrelated: issue"), None);
     }
@@ -5950,13 +6041,13 @@ mod tests {
 
     #[test]
     fn test_03_h_board_rejects_tailscale_and_rfc1918_ips_with_exit_78() {
-        let dir = temp_tasks_dir("tailscale-ip");
+        let dir = temp_tasks_dir("cgnat-rfc1918-ip");
         let issues_dir = dir.join("issues");
         fs::create_dir_all(&issues_dir).unwrap();
-        let mut issue = AtomicTaskIssue::new_default("CHWG-0201", "Leak Test", DoraTier::S);
+        let mut issue = AtomicTaskIssue::new_default("ACME-0201", "Leak Test", DoraTier::S);
         issue.visibility = "public".to_string();
-        issue.body = "Connected to Node 2 at 100.108.108.25:11500 over Tailscale.".to_string();
-        fs::write(issues_dir.join("CHWG-0201.md"), issue.to_markdown()).unwrap();
+        issue.body = "Connected to peer at 192.168.42.10:8080 over internal network.".to_string();
+        fs::write(issues_dir.join("ACME-0201.md"), issue.to_markdown()).unwrap();
 
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -5972,7 +6063,8 @@ mod tests {
         );
         assert_eq!(code, EXIT_H_BOARD_REJECT);
         let stderr_str = String::from_utf8_lossy(&err);
-        assert!(stderr_str.contains("100.108.108.25"));
+        assert!(stderr_str.contains("192.168.42.10"));
+        assert!(scan_zero_leak_text("peer 100.64.0.9").is_err()); // adr-014-allow: negative-sanitizer-test
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6134,23 +6226,23 @@ mod tests {
         let issues_dir = dir.join("issues");
         fs::create_dir_all(&issues_dir).unwrap();
         let mut issue =
-            AtomicTaskIssue::new_default("CHWG-0302", "In-Flight Gate Fail", DoraTier::M);
+            AtomicTaskIssue::new_default("ACME-0302", "In-Flight Gate Fail", DoraTier::M);
         issue.status = BoardStatus::TribunalGate;
-        issue.author_instance = Some("WORKHORSE#AaFG0NdpegKhpXXEB_-qPA".to_string());
-        fs::write(issues_dir.join("CHWG-0302.md"), issue.to_markdown()).unwrap();
+        issue.author_instance = Some("BUILD#AaFG0NdpegKhpXXEB_-qPA".to_string());
+        fs::write(issues_dir.join("ACME-0302.md"), issue.to_markdown()).unwrap();
 
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = run_ci_report_cli(
             &[
                 "--issue".to_string(),
-                "CHWG-0302".to_string(),
+                "ACME-0302".to_string(),
                 "--status".to_string(),
                 "fail".to_string(),
                 "--gate".to_string(),
                 "H2-Clippy".to_string(),
                 "--diagnostic".to_string(),
-                "error in /Users/brianspector/repo/src/lib.rs at 100.108.108.25".to_string(),
+                "error in /Users/alice/repo/src/lib.rs at 10.0.0.42".to_string(),
                 "--push-boards".to_string(),
                 "--tasks-dir".to_string(),
                 dir.to_string_lossy().to_string(),
@@ -6170,7 +6262,7 @@ mod tests {
         );
         assert_eq!(
             resp["routing"]["primary_recipient"],
-            "@WORKHORSE#AaFG0NdpegKhpXXEB_-qPA"
+            "@BUILD#AaFG0NdpegKhpXXEB_-qPA"
         );
         assert_eq!(
             resp["routing"]["cc_recipients"].as_array().unwrap().len(),
@@ -6291,12 +6383,15 @@ mod tests {
 
     #[test]
     fn test_13_h_board_rejects_public_board_push_for_private_locked_seats_with_exit_78() {
-        for seat in PRIVATE_LOCKED_SEATS {
+        let policy = acme_policy_with_privacy(&["LEGAL", "SECURITY"], &[]);
+        for seat in ["LEGAL", "SECURITY"] {
             let mut issue =
-                AtomicTaskIssue::new_default("CHWG-0305", "Sensitive Advisory Task", DoraTier::M);
+                AtomicTaskIssue::new_default("ACME-0305", "Sensitive Advisory Task", DoraTier::M);
             issue.visibility = "public".to_string();
             issue.assigned_seats = vec![seat.to_string()];
-            let err = validate_h_board_issue(&issue, &issue.to_markdown()).unwrap_err();
+            let err =
+                validate_h_board_issue_with_policy(&issue, &issue.to_markdown(), Some(&policy))
+                    .unwrap_err();
             assert_eq!(err.exit_code, EXIT_H_BOARD_REJECT);
             assert_eq!(err.invariant, "INV-DEFAULT-PRIVATE-TASK-01");
         }
@@ -6429,7 +6524,7 @@ mod tests {
                 "--tasks-dir".to_string(),
                 dir.to_string_lossy().to_string(),
                 "--org".to_string(),
-                "emunlabs".to_string(),
+                "acme-co".to_string(),
                 "--json".to_string(),
             ],
             &mut out,
@@ -6567,10 +6662,16 @@ mod tests {
         assert_eq!(ledger.total_net_hours_saved, 0.0);
 
         // Confidential seats remain available through private repository routing.
+        let policy = acme_policy_with_privacy(&["LEGAL"], &[]);
+        fs::write(
+            BoardPolicyTomlV1::policy_path(&repo_dir),
+            policy.to_toml_string(),
+        )
+        .unwrap();
         let private_card = upsert_agent_thread_board_card(
             &repo_dir,
-            "CHWG-0502",
-            "PATENT#11223344556677889900aabbccddeeff",
+            "ACME-0502",
+            "LEGAL#11223344556677889900aabbccddeeff",
             None,
             "Confidential claim drafting",
             false,
@@ -6579,23 +6680,29 @@ mod tests {
         )
         .expect("upsert confidential private card");
         assert_eq!(private_card.visibility, "private");
-        assert_eq!(private_card.target_repository, "emunlabs/chinwag-tasks");
-        assert_eq!(private_card.assigned_seats, vec!["PATENT".to_string()]);
+        assert_eq!(private_card.target_repository, "acme-co/chinwag-tasks");
+        assert_eq!(private_card.assigned_seats, vec!["LEGAL".to_string()]);
 
         let _ = fs::remove_dir_all(&repo_dir);
     }
 
     #[test]
     fn private_tasks_accept_internal_strategy_and_locked_seats() {
-        for seat in PRIVATE_LOCKED_SEATS {
+        let policy = acme_policy_with_privacy(&["LEGAL", "SECURITY"], &[]);
+        for seat in ["LEGAL", "SECURITY"] {
             let mut issue =
-                AtomicTaskIssue::new_default("CHWG-0214", "Internal Strategy", DoraTier::M);
+                AtomicTaskIssue::new_default("ACME-0214", "Internal Strategy", DoraTier::M);
             issue.assigned_seats = vec![format!("■ @{seat}#instance")];
             issue.body = "Patent claim strategy for a US Provisional; MPEP 608. Internal node 10.0.0.1, state /Users/alice/.chinwag/state.crdb, formula $$x^2$$.".to_string();
-            assert_eq!(validate_h_board_issue(&issue, &issue.to_markdown()), Ok(()));
+            assert_eq!(
+                validate_h_board_issue_with_policy(&issue, &issue.to_markdown(), Some(&policy)),
+                Ok(())
+            );
 
             issue.visibility = "public".to_string();
-            let err = validate_h_board_issue(&issue, &issue.to_markdown()).unwrap_err();
+            let err =
+                validate_h_board_issue_with_policy(&issue, &issue.to_markdown(), Some(&policy))
+                    .unwrap_err();
             assert_eq!(err.exit_code, EXIT_H_BOARD_REJECT);
             assert_eq!(err.invariant, "INV-DEFAULT-PRIVATE-TASK-01");
         }
@@ -6735,14 +6842,36 @@ mod tests {
     #[test]
     fn dry_run_preserves_private_and_public_repository_routes_without_writing_cards() {
         let dir = temp_tasks_dir("dual-repo-dry-run");
-        let issues_dir = dir.join("issues");
+        let root = dir.parent().unwrap().join(format!(
+            "dual-repo-dry-run-root-{}",
+            NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let tasks = root.join(".chinwag/tasks");
+        let issues_dir = tasks.join("issues");
         fs::create_dir_all(&issues_dir).unwrap();
+        let mut policy = BoardPolicyTomlV1::starter(
+            "example",
+            7,
+            Some("PVT_example"),
+            "example/product",
+            Some("example/strategy"),
+            "ACME",
+        );
+        policy.board.ledger.require_scoping_on_add = false;
+        policy.board.ledger.require_settlement_on_ship = false;
+        policy.board.privacy.private_locked_seats = vec!["LEGAL".to_string()];
+        fs::write(
+            BoardPolicyTomlV1::policy_path(&root),
+            policy.to_toml_string(),
+        )
+        .unwrap();
         let mut private =
-            AtomicTaskIssue::new_default("CHWG-0214-PRIVATE", "Patent Review", DoraTier::M);
-        private.assigned_seats = vec!["@PATENT#instance".to_string()];
+            AtomicTaskIssue::new_default("ACME-0214", "Legal Review", DoraTier::M);
+        private.assigned_seats = vec!["@LEGAL#instance".to_string()];
         private.body = "Patent claim strategy for a US Provisional.".to_string();
         let mut public =
-            AtomicTaskIssue::new_default("CHWG-0214-PUBLIC", "Public Routing", DoraTier::S);
+            AtomicTaskIssue::new_default("ACME-0215", "Public Routing", DoraTier::S);
         public.visibility = "public".to_string();
         for issue in [&private, &public] {
             fs::write(
@@ -6758,7 +6887,7 @@ mod tests {
             &[
                 "push".to_string(),
                 "--tasks-dir".to_string(),
-                dir.to_string_lossy().to_string(),
+                tasks.to_string_lossy().to_string(),
                 "--public-board".to_string(),
                 "--private-repo".to_string(),
                 "example/strategy".to_string(),
@@ -6791,8 +6920,8 @@ mod tests {
             assert_eq!(public_mutation["visibility"], "public");
             assert_eq!(public_mutation["target_repository"], "example/product");
         }
-        assert!(!dir.join("board-cards.json").exists());
-        assert!(!dir.join("board-config.json").exists());
+        assert!(!tasks.join("board-cards.json").exists());
+        assert!(!tasks.join("board-config.json").exists());
 
         private.visibility = "public".to_string();
         fs::write(
@@ -6806,7 +6935,7 @@ mod tests {
             &[
                 "push".to_string(),
                 "--tasks-dir".to_string(),
-                dir.to_string_lossy().to_string(),
+                tasks.to_string_lossy().to_string(),
                 "--dry-run".to_string(),
             ],
             &mut out,
@@ -6815,6 +6944,7 @@ mod tests {
         assert_eq!(rejected, EXIT_H_BOARD_REJECT);
         let rejection: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(rejection["invariant"], "INV-DEFAULT-PRIVATE-TASK-01");
+        let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6879,19 +7009,20 @@ mod tests {
 
     #[test]
     fn card_links_follow_repository_ownership_and_legacy_url_evidence() {
-        let issue = AtomicTaskIssue::new_default("CHWG-0214", "Private Task", DoraTier::S);
+        let issue = AtomicTaskIssue::new_default("ACME-0214", "Private Task", DoraTier::S);
         let mut cfg = BoardConfigV1::default();
+        cfg.normalize_repository_bindings("acme-co");
         cfg.synced_issue_numbers.insert(issue.id.clone(), 14);
         cfg.synced_issue_urls.insert(
             issue.id.clone(),
-            "https://github.com/emunlabs/chinwag/issues/14".to_string(),
+            "https://github.com/acme-co/chinwag/issues/14".to_string(),
         );
         cfg.synced_project_item_ids
             .insert(issue.id.clone(), "PVTI_public".to_string());
         cfg.synced_issue_repos
-            .insert(issue.id.clone(), "emunlabs/chinwag".to_string());
+            .insert(issue.id.clone(), "acme-co/chinwag".to_string());
         let mismatched = card_entry_from_issue(&issue, Some(&cfg), None, None);
-        assert_eq!(mismatched.target_repository, "emunlabs/chinwag-tasks");
+        assert_eq!(mismatched.target_repository, "acme-co/chinwag-tasks");
         assert_eq!(mismatched.github_issue_number, None);
         assert_eq!(mismatched.github_issue_url, None);
         assert_eq!(mismatched.project_item_id, None);
@@ -6901,19 +7032,19 @@ mod tests {
         assert_eq!(legacy_mismatch.github_issue_number, None);
         cfg.synced_issue_urls.insert(
             issue.id.clone(),
-            "https://github.com/emunlabs/chinwag-tasks/issues/14".to_string(),
+            "https://github.com/acme-co/chinwag-tasks/issues/14".to_string(),
         );
         let legacy_match = card_entry_from_issue(&issue, Some(&cfg), None, None);
         assert_eq!(legacy_match.github_issue_number, Some(14));
         assert_eq!(legacy_match.project_item_id.as_deref(), Some("PVTI_public"));
 
         cfg.synced_issue_repos
-            .insert(issue.id.clone(), "emunlabs/chinwag-tasks".to_string());
+            .insert(issue.id.clone(), "acme-co/chinwag-tasks".to_string());
         let owned = card_entry_from_issue(&issue, Some(&cfg), None, None);
         assert_eq!(owned.github_issue_number, Some(14));
         assert_eq!(owned.github_issue_url, legacy_match.github_issue_url);
         cfg.synced_issue_repos
-            .insert(issue.id.clone(), "emunlabs/chinwag".to_string());
+            .insert(issue.id.clone(), "acme-co/chinwag".to_string());
         let conflicting_owner = card_entry_from_issue(&issue, Some(&cfg), None, None);
         assert_eq!(conflicting_owner.github_issue_number, None);
     }
@@ -6923,11 +7054,11 @@ mod tests {
         let repo_dir = temp_tasks_dir("thread-card-move");
         let tasks_dir = repo_dir.join(".chinwag/tasks");
         fs::create_dir_all(&tasks_dir).unwrap();
-        let issue = AtomicTaskIssue::new_default("CHWG-0214", "Private Task", DoraTier::S);
+        let issue = AtomicTaskIssue::new_default("ACME-0214", "Private Task", DoraTier::S);
         let mut ledger = sync_board_cards_ledger(&tasks_dir, &[issue], None).unwrap();
         ledger.cards[0].github_issue_number = Some(14);
         ledger.cards[0].github_issue_url =
-            Some("https://github.com/emunlabs/chinwag-tasks/issues/14".to_string());
+            Some("https://github.com/acme-co/chinwag-tasks/issues/14".to_string());
         ledger.cards[0].project_item_id = Some("PVTI_old".to_string());
         ledger.save(&tasks_dir).unwrap();
         let cfg = BoardConfigV1 {
@@ -6937,8 +7068,8 @@ mod tests {
         cfg.save(&tasks_dir).unwrap();
         let moved = upsert_agent_thread_board_card(
             &repo_dir,
-            "CHWG-0214",
-            "PATENT",
+            "ACME-0214",
+            "LEGAL",
             None,
             "Private review",
             false,
@@ -6958,11 +7089,17 @@ mod tests {
         let repo_dir = temp_tasks_dir("thread-card-security");
         let tasks_dir = repo_dir.join(".chinwag/tasks");
         fs::create_dir_all(&tasks_dir).unwrap();
+        let policy = acme_policy_with_privacy(&["LEGAL"], &[]);
+        fs::write(
+            BoardPolicyTomlV1::policy_path(&repo_dir),
+            policy.to_toml_string(),
+        )
+        .unwrap();
         let secret_summary = format!("{} ghp_example", "safe ".repeat(30));
         let err = upsert_agent_thread_board_card(
             &repo_dir,
-            "CHWG-0214",
-            "PATENT",
+            "ACME-0214",
+            "LEGAL",
             None,
             &secret_summary,
             false,
@@ -6973,13 +7110,13 @@ mod tests {
         assert!(err.contains("INV-BOARD-ZERO-LEAK-01"));
         assert!(!tasks_dir.join("board-cards.json").exists());
 
-        let mut issue = AtomicTaskIssue::new_default("CHWG-0214", "Public Task", DoraTier::S);
+        let mut issue = AtomicTaskIssue::new_default("ACME-0214", "Public Task", DoraTier::S);
         issue.visibility = "public".to_string();
         sync_board_cards_ledger(&tasks_dir, &[issue], None).unwrap();
         let err = upsert_agent_thread_board_card(
             &repo_dir,
-            "CHWG-0214",
-            "PATENT",
+            "ACME-0214",
+            "LEGAL",
             None,
             "Review task",
             false,
@@ -6993,7 +7130,7 @@ mod tests {
             !ledger.cards[0]
                 .assigned_seats
                 .iter()
-                .any(|seat| seat == "PATENT")
+                .any(|seat| seat == "LEGAL")
         );
         let _ = fs::remove_dir_all(&repo_dir);
     }
@@ -7058,38 +7195,42 @@ mod tests {
     }
 
     #[test]
-    fn test_22_entity_firewall_rejects_drey_rmm_multi_id_and_protects_shipped_verified() {
+    fn test_22_entity_firewall_enforces_customer_board_policy_and_protects_shipped_verified() {
         let repo_dir = temp_tasks_dir("entity-firewall-repo");
         let tasks_dir = repo_dir.join(".chinwag/tasks");
         let issues_dir = tasks_dir.join("issues");
         fs::create_dir_all(&issues_dir).unwrap();
 
+        let policy = acme_policy_with_privacy(
+            &["LEGAL"],
+            &["globex-secret", "rival-holding-llc", "project-obsidian"],
+        );
+        fs::write(
+            BoardPolicyTomlV1::policy_path(&repo_dir),
+            policy.to_toml_string(),
+        )
+        .unwrap();
+
         let mut shipped_issue =
-            AtomicTaskIssue::new_default("CHWG-0208", "Shipped Header Fix", DoraTier::M);
+            AtomicTaskIssue::new_default("ACME-0001", "Shipped Header Fix", DoraTier::M);
         shipped_issue.status = BoardStatus::ShippedVerified;
         shipped_issue.t_claim_ms = 1_794_370_620_000;
         shipped_issue.t_ship_ms = 1_794_371_700_000;
         shipped_issue.loc_changed = Some(180);
-        fs::write(issues_dir.join("CHWG-0208.md"), shipped_issue.to_markdown()).unwrap();
+        fs::write(issues_dir.join("ACME-0001.md"), shipped_issue.to_markdown()).unwrap();
         sync_board_cards_ledger(&tasks_dir, &[shipped_issue.clone()], None).unwrap();
 
-        // 1. Reject DREY-*, RMM-*, SEC-*, INV-*, CHWG-PM-DELIVERY-LOOP-01, and comma-separated multi-IDs
+        // 1. Reject non-ACME prefix, comma-separated multi-IDs, range IDs, and unbacked IDs
         for bad_id in [
-            "DREY-AUDIT-2026-11-11",
-            "DREY-WALLET-SQUIRREL-AUDIT-01",
-            "RMM-DREY-REVIEW-01",
-            "RMM-INVESTIGATIONS-CARBON-HIGH",
-            "SEC-GLASSWORM-HOST-CHECK",
-            "INV-PR-MERGE-TRIBUNAL-01",
-            "CHWG-PM-DELIVERY-LOOP-01",
-            "CHWG-0209,CHWG-0207.3",
-            "CHWG-0203,CHWG-0205,CHWG-0227..0233",
-            "CHWG-9999",
+            "OTHER-0001",
+            "ACME-0001,ACME-0002",
+            "ACME-0001..0005",
+            "ACME-9999",
         ] {
             let err = upsert_agent_thread_board_card(
                 &repo_dir,
                 bad_id,
-                "DEX",
+                "BUILD",
                 None,
                 "Safe summary",
                 true,
@@ -7103,17 +7244,16 @@ mod tests {
             );
         }
 
-        // 2. Reject cross-entity body/summary strings even on a valid CHWG-0208 ID
+        // 2. Reject customer-configured forbidden substrings from board.toml even on valid ACME-0001
         for bad_summary in [
-            "Audit Drey Finance wallet",
-            "Rogue Machine Media LLC review",
-            "SquirrelSystems Robert R. Khan check",
-            "2Real token contract",
+            "Audit Globex-Secret module",
+            "Rival-Holding-LLC contract review",
+            "Leak Project-Obsidian details",
         ] {
             let err = upsert_agent_thread_board_card(
                 &repo_dir,
-                "CHWG-0208",
-                "DEX",
+                "ACME-0001",
+                "BUILD",
                 None,
                 bad_summary,
                 false,
@@ -7124,12 +7264,12 @@ mod tests {
             assert!(err.contains("INV-ENTITY-SEP-01"));
         }
 
-        // 3. Monotonic 05_SHIPPED_VERIFIED protection: mark_completed=false or stale sync cannot downgrade CHWG-0208
+        // 3. Monotonic 05_SHIPPED_VERIFIED protection: mark_completed=false or stale sync cannot downgrade ACME-0001
         let card_after = upsert_agent_thread_board_card(
             &repo_dir,
-            "CHWG-0208",
-            "DEX",
-            Some("INFRAJR"),
+            "ACME-0001",
+            "BUILD",
+            Some("AUDIT"),
             "Follow-up bus receipt",
             false,
             None,
@@ -7142,7 +7282,7 @@ mod tests {
         stale_issue.status = BoardStatus::InFlight;
         let ledger_after = sync_board_cards_ledger(&tasks_dir, &[stale_issue], None).unwrap();
         assert_eq!(ledger_after.cards.len(), 1);
-        assert_eq!(ledger_after.cards[0].id, "CHWG-0208");
+        assert_eq!(ledger_after.cards[0].id, "ACME-0001");
         assert_eq!(ledger_after.cards[0].status, "05_SHIPPED_VERIFIED");
 
         let _ = fs::remove_dir_all(&repo_dir);

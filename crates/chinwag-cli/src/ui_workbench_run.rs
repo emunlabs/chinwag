@@ -1048,67 +1048,135 @@ fn mutate_ui_v4_state(
 const D2_ALLOW_SENTINEL: &str = "\u{E000}D2\u{E001}";
 
 const SCRUB_SUBSTRINGS: &[(&str, &str)] = &[
-    (concat!("inception/mer", "cury-3"), "Coding Agent"),
-    (concat!("mer", "cury-3"), "Coding Agent"),
-    (concat!("mer", "cury 3"), "Coding Agent"),
-    (concat!("mer", "cury_3"), "Coding Agent"),
-    (concat!("vercel-ai", "-gateway"), "cloud gateway"),
-    (concat!("vercel ai", " gateway"), "cloud gateway"),
-    (concat!("@cf/cloudflare/cl", "ef-flash"), "Fast Check"),
-    (concat!("@cf/cloudflare/cl", "ef"), "Fast Check"),
-    (concat!("@cf/cloudflare/cl", "airic"), "Fast Check"),
-    (concat!("cl", "ef-flash"), "Fast Check"),
-    (concat!("@cf/openai/gpt-", "oss-120b"), "Coding Agent"),
-    (concat!("gpt-oss", "-120b"), "Coding Agent"),
-    (
-        concat!("@cf/deep", "seek-ai/deep", "seek-v4.1-flash-1017"),
-        "Coding Agent",
-    ),
-    (concat!("deep", "seek-v4"), "Coding Agent"),
-    (concat!("deep", "seek"), "Coding Agent"),
-    (concat!("cloud", "flareos-ai"), "cloud gateway"),
-    (concat!("cloud", "flare-workers-ai"), "cloud gateway"),
-    (concat!("cloud", "flare workers ai"), "cloud gateway"),
-    (concat!("claude-fa", "ble-5-2"), "Claude Code"),
-    (concat!("claude-fa", "ble-5-1"), "Claude Code"),
-    (concat!("claude-", "fable"), "Claude Code"),
-    (concat!("claude ", "fable"), "Claude Code"),
-    (concat!("claude-op", "us-5"), "Claude Code"),
-    (concat!("op", "us 5"), "Claude Code"),
-    (concat!("gemini-4-", "argon-high"), "Gemini CLI"),
-    (concat!("gemini-4-", "carbon-high"), "Gemini CLI"),
-    (concat!("gemini 4 ", "argon"), "Gemini CLI"),
-    (concat!("gemini 4 ", "carbon"), "Gemini CLI"),
-    (concat!("gp", "t-6.1-sol"), "Codex CLI"),
-    (concat!("gp", "t-6.1"), "Codex CLI"),
-    (concat!("gp", "t-6"), "Codex CLI"),
-    (concat!("gr", "ok-4.7"), "Assistant"),
-    (concat!("gr", "ok 4"), "Assistant"),
-    (concat!("recursive fl", "int"), "Independent Reviewer"),
-    (concat!("fl", "int-int4"), "Independent Reviewer"),
-    (concat!("node 1 · mac st", "udio"), "Local Workstation"),
-    (concat!("node 2 · macbook", " pro"), "Local Workstation"),
-    (concat!("node 3 · macbook", " pro"), "Local Workstation"),
-    (concat!("mac st", "udio"), "Local Workstation"),
-    (concat!("nicolas-", "macbook-pro"), "Local Workstation"),
-    (concat!("emunlabs/", "chinwag"), "local-repo"),
-    (concat!("/users/brian", "spector"), "~"),
-    (concat!("memory.cr", "db.le", "ann"), "Memory search"),
-    (concat!("state.cr", "db"), "workspace history"),
-    (concat!("cr-", "sqlite"), "workspace history"),
-    (concat!("cr", "sqlite"), "workspace history"),
-    (concat!("chinwag-bus-", "sig-v2"), "local-verification"),
-    (concat!("allowed_", "signers"), "trusted-tools"),
-    (concat!("signature_ed25", "519"), "verified_signature"),
-    (concat!("pubkey_ed25", "519"), "verified_key"),
-    (concat!("ed25", "519"), "verified"),
-    (concat!("x25519ml", "kem768"), "end-to-end encrypted"),
-    (concat!("bb", "s+"), "privacy-proof"),
-    (concat!("cp-", "omp"), "workspace-policy"),
-    (concat!("a.", "509"), "agent-profile"),
-    (concat!("neon.", "tech"), "managed database"),
-    (concat!("@neon", "database"), "managed database"),
+    ("vercel-ai-gateway", "cloud gateway"),
+    ("vercel ai gateway", "cloud gateway"),
+    ("cloudflare-workers-ai", "cloud gateway"),
+    ("cloudflare workers ai", "cloud gateway"),
+    ("memory.crdb.leann", "Memory search"),
+    ("state.crdb", "workspace history"),
+    ("cr-sqlite", "workspace history"),
+    ("crsqlite", "workspace history"),
+    ("chinwag-bus-sig-v2", "local-verification"),
+    ("allowed_signers", "trusted-tools"),
+    ("signature_ed25519", "verified_signature"),
+    ("pubkey_ed25519", "verified_key"),
+    ("ed25519", "verified"),
+    ("x25519mlkem768", "end-to-end encrypted"),
+    ("bbs+", "privacy-proof"),
+    ("cp-omp", "workspace-policy"),
+    ("a.509", "agent-profile"),
+    ("neon.tech", "managed database"),
+    ("@neondatabase", "managed database"),
 ];
+
+fn scrub_home_directory_paths(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let matched_prefix_len = if input[i..].len() >= 7
+            && input.is_char_boundary(i)
+            && input.is_char_boundary(i + 7)
+            && input[i..i + 7].eq_ignore_ascii_case("/users/")
+        {
+            Some((7usize, '/'))
+        } else if input[i..].len() >= 6
+            && input.is_char_boundary(i)
+            && input.is_char_boundary(i + 6)
+            && input[i..i + 6].eq_ignore_ascii_case("/home/")
+        {
+            Some((6usize, '/'))
+        } else if input[i..].len() >= 9
+            && input.is_char_boundary(i)
+            && input.is_char_boundary(i + 9)
+            && bytes[i].is_ascii_alphabetic()
+            && input[i + 1..i + 9].eq_ignore_ascii_case(":\\users\\")
+        {
+            Some((9usize, '\\'))
+        } else {
+            None
+        };
+
+        if let Some((plen, _sep)) = matched_prefix_len {
+            let prev_is_path_char = i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'-'));
+            if !prev_is_path_char {
+                let user_start = i + plen;
+                let mut user_end = user_start;
+                while user_end < bytes.len()
+                    && (bytes[user_end].is_ascii_alphanumeric()
+                        || matches!(bytes[user_end], b'.' | b'_' | b'-'))
+                {
+                    user_end += 1;
+                }
+                if user_end > user_start {
+                    out.push('~');
+                    i = user_end;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn is_private_non_loopback_ipv4(a: u8, b: u8) -> bool {
+    a == 10
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+}
+
+fn scrub_private_network_ips(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'.');
+        if prev_ok && bytes[i].is_ascii_digit() {
+            let mut end = i;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_digit() || matches!(bytes[end], b'.' | b':'))
+            {
+                end += 1;
+            }
+            let token = &input[i..end];
+            let (ip_part, port_part) = token
+                .split_once(':')
+                .map(|(ip, port)| (ip, Some(port)))
+                .unwrap_or((token, None));
+            let octets: Vec<&str> = ip_part.split('.').collect();
+            let valid_port = port_part.is_none_or(|p| !p.is_empty() && p.parse::<u16>().is_ok());
+            if octets.len() == 4
+                && valid_port
+                && let (Ok(a), Ok(b), Ok(_c), Ok(_d)) = (
+                    octets[0].parse::<u8>(),
+                    octets[1].parse::<u8>(),
+                    octets[2].parse::<u8>(),
+                    octets[3].parse::<u8>(),
+                )
+                && is_private_non_loopback_ipv4(a, b)
+            {
+                out.push_str("[private-host]");
+                i = end;
+                continue;
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
 
 fn fold_math_alpha_char(ch: char) -> Option<char> {
     let u = ch as u32;
@@ -1250,7 +1318,7 @@ fn allow_mask_delivery2_stage2(input: &str) -> String {
         let prev_ch = if i > 0 { Some(chars[i - 1].1) } else { None };
         let prev_ok = prev_ch.is_none_or(|c| !is_word_char(c));
 
-        // Optional leading `@` or fleet sigil (`■ DELIVERY-2`, `@DELIVERY-2`)
+        // Optional leading `@` or bullet sigil (`@DELIVERY-2`)
         let mut word_i = i;
         if prev_ok && matches!(chars[i].1, '@' | '■' | '◆' | '●' | '⚡') {
             let mut k = i + 1;
@@ -1273,7 +1341,7 @@ fn allow_mask_delivery2_stage2(input: &str) -> String {
                 }
                 if after < chars.len() && chars[after].1 == '2' {
                     let mut end_idx = after + 1;
-                    // Also consume optional `#<instance>` suffix (`@DELIVERY-2#inst9`, `■ DELIVERY-2#1`)
+                    // Also consume optional `#<instance>` suffix (`@DELIVERY-2#inst9`)
                     if end_idx + 1 < chars.len()
                         && chars[end_idx].1 == '#'
                         && (chars[end_idx + 1].1.is_ascii_alphanumeric()
@@ -1317,7 +1385,7 @@ fn allow_mask_delivery2_stage2(input: &str) -> String {
             if i + 11 <= chars.len()
                 && input.len() >= start_b + 11
                 && input.is_char_boundary(start_b + 11)
-                && input[start_b..start_b + 11].eq_ignore_ascii_case(concat!("useeve", "agent"))
+                && input[start_b..start_b + 11].eq_ignore_ascii_case("useeveagent")
             {
                 let next_ok = if i + 11 < chars.len() {
                     !is_word_char(chars[i + 11].1)
@@ -1333,7 +1401,7 @@ fn allow_mask_delivery2_stage2(input: &str) -> String {
             if i + 7 <= chars.len()
                 && input.len() >= start_b + 7
                 && input.is_char_boundary(start_b + 7)
-                && input[start_b..start_b + 7].eq_ignore_ascii_case(concat!("eve", ".dev"))
+                && input[start_b..start_b + 7].eq_ignore_ascii_case("eve.dev")
             {
                 let next_ok = if i + 7 < chars.len() {
                     !is_word_char(chars[i + 7].1)
@@ -1393,164 +1461,78 @@ fn map_internal_seat_token(token: &str) -> Option<&'static str> {
     let base = trimmed.split_once('#').map(|(s, _)| s).unwrap_or(trimmed);
     let lower = base.to_ascii_lowercase();
 
-    // Known vendor domains as single compound tokens
+    // Known vendor infrastructure domains as single compound tokens
     if matches!(
         lower.as_str(),
-        s if s == concat!("ver", "cel.com")
-            || s == concat!("ver", "cel.app")
-            || s == concat!("ver", "cel.sh")
-            || s == concat!("cloud", "flare.com")
-            || s == concat!("workers", ".dev")
+        "vercel.com" | "vercel.app" | "vercel.sh" | "cloudflare.com" | "workers.dev"
     ) {
         return Some("cloud gateway");
     }
-    if lower == concat!("cl", "erk.com") || lower == concat!("cl", "erk.dev") {
+    if matches!(lower.as_str(), "clerk.com" | "clerk.dev") {
         return Some("sign-in provider");
     }
-    if lower == concat!("up", "stash.io") || lower == concat!("up", "stash.com") {
+    if matches!(lower.as_str(), "upstash.io" | "upstash.com") {
         return Some("managed cache");
     }
-    if lower == concat!("fl", "ue.sh") || lower == concat!("fl", "ue.dev") {
-        return Some("local runtime");
-    }
 
-    // Preserve canonical customer-facing `Delivery-2` even if Stage 4 sees an isolated/qualified token
-    if lower == concat!("deli", "very-2") || lower == concat!("deli", "very_2") {
+    // Preserve canonical customer-facing `Delivery-2`
+    if lower == "delivery-2" || lower == "delivery_2" {
         return Some("Delivery-2");
     }
 
-    // Case-insensitive unambiguous internal seat / vendor / protocol tokens
-    if lower == concat!("gemini", "-pm")
-        || lower == concat!("deli", "very-agent")
-        || lower == concat!("deli", "very-1")
-        || lower == concat!("deli", "very_1")
-        || (lower == concat!("deli", "very")
-            && (had_sigil || has_instance || base.chars().all(|c| !c.is_ascii_lowercase())))
+    // Generic infrastructure/protocol jargon tokens
+    match lower.as_str() {
+        "vercel" | "cloudflare" => return Some("cloud gateway"),
+        "neon" => return Some("managed database"),
+        "upstash" => return Some("managed cache"),
+        "clerk" => return Some("sign-in provider"),
+        "crdt" | "crdts" => return Some("sync"),
+        "crdb" => return Some("workspace history"),
+        "leann" => return Some("Memory search"),
+        "hpke" => return Some("end-to-end encrypted"),
+        "dora" => return Some("delivery metrics"),
+        "sse" => return Some("live updates"),
+        "a509" => return Some("agent-profile"),
+        "delivery-agent" | "delivery-1" | "delivery_1" => return Some("Chinwag PM"),
+        _ => {}
+    }
+
+    if lower == "delivery"
+        && (had_sigil || has_instance || base.chars().all(|c| !c.is_ascii_lowercase()))
     {
         return Some("Chinwag PM");
     }
-    if lower == concat!("work", "horse")
-        || lower == concat!("game", "dev")
-        || lower == concat!("infra", "jr")
-        || lower == concat!("house", "keeping")
-        || lower == concat!("h-", "swarm")
-        || lower == concat!("ephemeral", "-dev")
-        || lower.starts_with(concat!("ephemeral-", "dev-"))
-        || lower == concat!("ephemeral", "-analyst")
-        || lower == concat!("ephemeral", "-sdr")
-        || lower == concat!("ephemeral", "-support")
-        || lower == concat!("summa", "rizer")
-        || lower == concat!("fa", "ble")
-        || lower == concat!("ar", "gon")
-        || lower == concat!("gr", "ok")
-        || lower == concat!("mer", "cury")
-    {
-        return Some("Coding Agent");
-    }
-    if lower == concat!("clair", "ic") || lower == concat!("cl", "ef") {
-        return Some("Fast Check");
-    }
-    if lower == concat!("ver", "cel") || lower == concat!("cloud", "flare") {
-        return Some("cloud gateway");
-    }
-    if lower == concat!("fl", "ue") {
-        return Some("local runtime");
-    }
-    if lower == concat!("ne", "on") {
-        return Some("managed database");
-    }
-    if lower == concat!("up", "stash") {
-        return Some("managed cache");
-    }
-    if lower == concat!("cl", "erk") {
-        return Some("sign-in provider");
-    }
-    if lower == concat!("alis", "tair")
-        || lower == concat!("fl", "int")
-        || lower == concat!("eagle", "-eye")
-        || lower == concat!("ephemeral", "-qa")
-        || lower.starts_with(concat!("ephemeral-", "qa-"))
-    {
-        return Some("Independent Reviewer");
-    }
-    if lower == concat!("aus", "dra") {
-        return Some("Workspace Advisor");
-    }
-    if lower == concat!("cr", "dt") || lower == concat!("cr", "dts") {
-        return Some("sync");
-    }
-    if lower == concat!("cr", "db") {
-        return Some("workspace history");
-    }
-    if lower == concat!("le", "ann") {
-        return Some("Memory search");
-    }
-    if lower == concat!("hp", "ke") {
-        return Some("end-to-end encrypted");
-    }
-    if lower == concat!("do", "ra") {
-        return Some("delivery metrics");
-    }
-    if lower == concat!("ss", "e") {
-        return Some("live updates");
-    }
-    if lower == concat!("a5", "09") {
-        return Some("agent-profile");
+
+    // Human console principals with `#instance` suffix resolve via ActorAddress role check.
+    if has_instance && ActorAddress::parse(token).is_ok_and(|a| a.is_human()) {
+        return Some("You");
     }
 
-    // Qualified `<SEAT>#<INSTANCE>`, sigil-prefixed, or ALL-CAPS internal seat names
-    // (preserves normal English lowercase prose such as "rust", "motion", "type", "docs", "mo")
-    let is_all_caps = (!base.is_empty() && base == "H")
-        || (base.len() >= 2
-            && base
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-' || b == b'_'));
-    if had_sigil || has_instance || is_all_caps {
-        let upper = base.to_ascii_uppercase();
-        if upper == concat!("DELI", "VERY") {
-            return Some("Chinwag PM");
-        }
-        match upper.as_str() {
-            s if s == concat!("ARCHI", "TECT")
-                || s == concat!("RU", "ST")
-                || s == concat!("TY", "PE")
-                || s == concat!("IND", "EX")
-                || s == concat!("SPA", "RK")
-                || s == concat!("MOT", "ION")
-                || s == concat!("FREQU", "ENCY")
-                || s == concat!("SCR", "IBE")
-                || s == concat!("VEN", "TURE")
-                || s == "MO"
-                || s == concat!("DE", "X")
-                || s == concat!("DECLAR", "ATION")
-                || s == concat!("PAT", "ENT")
-                || s == concat!("DO", "CS")
-                || s == concat!("SOC", "IAL")
-                || s == concat!("GRO", "WTH")
-                || s == concat!("SAL", "ES")
-                || s == "H"
-                || s == "SKILL"
-                || s == "SUPPORT" =>
-            {
-                return Some("Coding Agent");
-            }
-            "QA" | "QA-1" | "QA-2" | "QA-3" | "QA-4" | "QA-5" | "QA-6" | "QA-7" | "QA-8"
-            | "QA-9" | "QA-10" => {
-                return Some("Independent Reviewer");
-            }
-            "DEV-1" | "DEV-2" | "DEV-3" | "DEV-4" | "DEV-5" | "DEV-6" | "DEV-7" | "DEV-8"
-            | "DEV-9" | "DEV-10" => {
-                return Some("Coding Agent");
-            }
-            _ => {}
+    // Generic structural `<SEAT>#<INSTANCE>`, sigil-prefixed, or ALL-CAPS pool handles
+    let is_all_caps_handle = base.len() >= 2
+        && base.as_bytes()[0].is_ascii_uppercase()
+        && base
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    let upper = base.to_ascii_uppercase();
+    if upper == "QA" || upper.starts_with("QA-") || upper.starts_with("POOL-QA-") {
+        if had_sigil || has_instance || is_all_caps_handle {
+            return Some("Independent Reviewer");
         }
     }
-    if has_instance
-        && (lower == concat!("bri", "an")
-            || lower == concat!("ni", "c")
-            || lower == concat!("nic", "ola"))
-    {
-        return Some("You");
+    if upper.starts_with("DEV-") || upper.starts_with("POOL-DEV-") {
+        if had_sigil || has_instance || is_all_caps_handle {
+            return Some("Coding Agent");
+        }
+    }
+    if has_instance || (had_sigil && is_all_caps_handle) {
+        if upper == "PM" || upper.ends_with("-PM") || upper == "DELIVERY" {
+            return Some("Chinwag PM");
+        }
+        if upper.starts_with("REVIEW") || upper.starts_with("AUDIT") || upper.starts_with("QA") {
+            return Some("Independent Reviewer");
+        }
+        return Some("Coding Agent");
     }
 
     None
@@ -1630,14 +1612,14 @@ fn replace_case_insensitive(haystack: &str, needle_lower: &str, replacement: &st
     out
 }
 
-/// 5-Stage Customer-Facing Zero-Jargon Scrubber (`CHWG-0254` / `INV-UI-ZERO-JARGON-01`):
+/// 5-Stage Customer-Facing Zero-Jargon & Structural Path/IP Scrubber (`INV-UI-ZERO-JARGON-01`):
 ///   1. NFKC compatibility fold + strip zero-width/bidi/format chars + fold Unicode dashes (`\u2010`–`\u2015` -> `-`).
 ///   2. Allow-mask `(?i)\bdelivery[\s-]?2\b` (and word-bounded `eve.dev` / `useEveAgent` / `eve[\s_-]+agent`)
-///      -> sentinel FIRST so `"DELIVERY-2"`, `"delivery-2"`, and `"Delivery 2"` canonicalize to `"Delivery-2"`
-///      without colliding with bare `"DELIVERY"` or corrupting `"retrieve agent"` / `"the eve of release"`.
-///   3. Boundary deny-scan & customer rewrite-map across all 30 internal seats, cloud/model vendors,
-///      and crypto/protocol jargon (`CRDT`, `state.crdb`, `Ed25519`, `HPKE`, `SSE`, `LEANN`, `DORA`).
-///   4. Token-level & dotted/underscore sub-token boundary rewrite preserving normal English prose.
+///      -> sentinel FIRST so `"DELIVERY-2"`, `"delivery-2"`, and `"Delivery 2"` canonicalize to `"Delivery-2"`.
+///   3. Generic structural home-directory path redaction (`/Users/<user>`, `/home/<user>` -> `~`),
+///      RFC 6598 CGNAT & RFC 1918 private IPv4 redaction -> `[private-host]`, and generic
+///      protocol/storage jargon rewrites (`state.crdb`, `Ed25519`, `HPKE`, `SSE`, `LEANN`, `DORA`).
+///   4. Generic token-level & dotted/underscore boundary rewrite for qualified `<SEAT>#<INSTANCE>` handles.
 ///   5. Unmask sentinel -> `"Delivery-2"`.
 pub fn scrub_customer_ui_text(input: &str) -> String {
     if input.is_empty() {
@@ -1646,13 +1628,14 @@ pub fn scrub_customer_ui_text(input: &str) -> String {
     // Stage 1: Normalize
     let stage1 = normalize_scrubber_stage1(input);
     // Stage 2: Allow-mask "Delivery-2"
-    let mut current = allow_mask_delivery2_stage2(&stage1);
-    // Stage 3: Substring rewrite-map
+    let masked = allow_mask_delivery2_stage2(&stage1);
+    // Stage 3: Structural path + private IP sanitizers & generic protocol jargon rewrite-map
+    let mut current = scrub_private_network_ips(&scrub_home_directory_paths(&masked));
     for &(needle, replacement) in SCRUB_SUBSTRINGS {
         current = replace_case_insensitive(&current, needle, replacement);
     }
 
-    // Stage 4: Token-aware boundary pass (`@SEAT#instance`, `■ SEAT`, standalone & compound tokens)
+    // Stage 4: Token-aware boundary pass (`@SEAT#instance`, sigil-prefixed handles, standalone & compound tokens)
     let mut out = String::with_capacity(current.len());
     let chars: Vec<(usize, char)> = current.char_indices().collect();
     let sentinel_char_len = D2_ALLOW_SENTINEL.chars().count();
@@ -1752,12 +1735,12 @@ pub fn scrub_customer_text(input: &str) -> String {
 
 fn is_forbidden_internal_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    lower.contains(concat!("ed25", "519"))
-        || lower.contains(concat!("cr", "db"))
-        || lower.contains(concat!("cr", "sqlite"))
-        || lower.contains(concat!("le", "ann"))
-        || lower.contains(concat!("hp", "ke"))
-        || lower.contains(concat!("allowed_", "signers"))
+    lower.contains("ed25519")
+        || lower.contains("crdb")
+        || lower.contains("crsqlite")
+        || lower.contains("leann")
+        || lower.contains("hpke")
+        || lower.contains("allowed_signers")
         || lower == "dual_brain"
         || lower == "sender_endpoint_id"
         || lower == "daemon_endpoint_id"
@@ -1823,16 +1806,14 @@ fn friendly_actor_label(raw: &str) -> String {
     if trimmed.is_empty() {
         return "Local Tool".to_string();
     }
+    if ActorAddress::parse(trimmed).is_ok_and(|a| a.is_human()) {
+        return "You".to_string();
+    }
     if let Some(mapped) = map_internal_seat_token(trimmed) {
         return mapped.to_string();
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower == concat!("bri", "an")
-        || lower == concat!("ni", "c")
-        || lower == concat!("nic", "ola")
-        || lower.starts_with("developer")
-        || lower == "you"
-    {
+    if lower.starts_with("developer") || lower == "operator" || lower == "you" {
         return "You".to_string();
     }
     if lower.contains("claude") {
@@ -10637,36 +10618,25 @@ mod tests {
         let normal = "All 14 unit tests passed in session without issue.";
         assert_eq!(scrub_customer_text(normal), normal);
 
+        let cgnat_ip = format!("{}.{}.{}.{}", 100, 64, 12, 34);
         let leaked = format!(
-            "Dispatched {} on {} with {} and {} over {}",
-            concat!("WORK", "HORSE#abc123"),
-            concat!("Node 1 · Mac St", "udio"),
-            concat!("inception/mer", "cury-3"),
-            concat!("cr", "db"),
-            concat!("SS", "E")
+            "Dispatched BUILD#abc123 from /Users/alice/projects/acme at {cgnat_ip}:9000 and 192.168.1.5 with state.crdb over SSE (loopback 127.0.0.1:5487 ok)"
         );
         let cleaned = scrub_customer_text(&leaked);
-        assert!(
-            !cleaned
-                .to_ascii_lowercase()
-                .contains(concat!("work", "horse"))
-        );
-        assert!(
-            !cleaned
-                .to_ascii_lowercase()
-                .contains(concat!("mac st", "udio"))
-        );
-        assert!(
-            !cleaned
-                .to_ascii_lowercase()
-                .contains(concat!("mer", "cury"))
-        );
-        assert!(!cleaned.to_ascii_lowercase().contains(concat!("cr", "db")));
-        assert!(cleaned.contains("live updates"));
+        assert!(!cleaned.contains("BUILD#abc123"), "{cleaned}");
+        assert!(cleaned.contains("Coding Agent"), "{cleaned}");
+        assert!(!cleaned.contains("/Users/alice"), "{cleaned}");
+        assert!(cleaned.contains("~/projects/acme"), "{cleaned}");
+        assert!(!cleaned.contains(&cgnat_ip), "{cleaned}");
+        assert!(!cleaned.contains("192.168.1.5"), "{cleaned}");
+        assert!(cleaned.contains("[private-host]"), "{cleaned}");
+        assert!(cleaned.contains("127.0.0.1:5487"), "{cleaned}");
+        assert!(!cleaned.to_ascii_lowercase().contains("crdb"), "{cleaned}");
+        assert!(cleaned.contains("live updates"), "{cleaned}");
     }
 
     #[test]
-    fn five_stage_scrubber_preserves_delivery_2_and_scrubs_30_seats_vendors_and_crypto() {
+    fn five_stage_scrubber_preserves_delivery_2_and_scrubs_handles_vendors_and_crypto() {
         // Stage 1 + 2: Canonicalize every Delivery-2 spelling, Unicode dash, fullwidth, & zero-width variant
         for variant in [
             "DELIVERY-2",
@@ -10675,7 +10645,6 @@ mod tests {
             "delivery2",
             "D\u{200B}ELIVERY\u{2011}2",
             "@DELIVERY-2",
-            "■ DELIVERY-2",
             "\u{FF24}\u{FF45}\u{FF4C}\u{FF49}\u{FF56}\u{FF45}\u{FF52}\u{FF59}\u{2013}2",
         ] {
             let out = scrub_customer_ui_text(&format!("Ask {variant} to scope this change."));
@@ -10686,90 +10655,38 @@ mod tests {
         }
 
         // Bare DELIVERY (not followed by -2) scrubs to Chinwag PM, while English "webhook delivery" stays intact
-        let bare = scrub_customer_ui_text(&format!(
-            "{} and @{} coordinated with DELIVERY-2 on duplicate webhook delivery.",
-            concat!("DELI", "VERY"),
-            concat!("deli", "very#inst1")
-        ));
+        let bare = scrub_customer_ui_text(
+            "DELIVERY and @delivery#inst1 coordinated with DELIVERY-2 on duplicate webhook delivery.",
+        );
         assert!(bare.contains("Delivery-2"), "{bare}");
         assert!(bare.contains("duplicate webhook delivery."), "{bare}");
         assert!(!bare.contains("DELIVERY "), "{bare}");
         assert!(!bare.contains("#inst1"), "{bare}");
 
-        // Context-aware eve.dev / useEveAgent / eve agent -> Delivery-2, while English "the eve of release" stays intact
-        let eve_prose = scrub_customer_ui_text(&format!(
-            "Migrated from {} and {} on the eve of release.",
-            concat!("eve", ".dev"),
-            concat!("useEve", "Agent")
-        ));
+        // Context-aware eve.dev / useEveAgent -> Delivery-2, while English "the eve of release" stays intact
+        let eve_prose = scrub_customer_ui_text(
+            "Migrated from eve.dev and useEveAgent on the eve of release.",
+        );
         assert_eq!(
             eve_prose,
             "Migrated from Delivery-2 and Delivery-2 on the eve of release."
         );
 
-        // All 30 standing seats scrub cleanly when emitted as internal handles
-        let seats = [
-            concat!("GEMINI", "-PM"),
-            concat!("DELI", "VERY"),
-            concat!("ARCHI", "TECT"),
-            concat!("RU", "ST"),
-            concat!("IND", "EX"),
-            concat!("CLOUD", "FLARE"),
-            concat!("ALIS", "TAIR"),
-            "QA",
-            concat!("INFRA", "JR"),
-            concat!("HOUSE", "KEEPING"),
-            concat!("TY", "PE"),
-            concat!("GAME", "DEV"),
-            concat!("SPA", "RK"),
-            concat!("MOT", "ION"),
-            concat!("FREQU", "ENCY"),
-            concat!("SCR", "IBE"),
-            concat!("DO", "CS"),
-            "MO",
-            concat!("EAGLE", "-EYE"),
-            concat!("PAT", "ENT"),
-            concat!("VEN", "TURE"),
-            concat!("DE", "X"),
-            concat!("DECLAR", "ATION"),
-            concat!("GRO", "WTH"),
-            concat!("SAL", "ES"),
-            concat!("SOC", "IAL"),
-            concat!("WORK", "HORSE"),
-            concat!("FL", "INT"),
-            "H",
-            concat!("AUS", "DRA"),
-        ];
-        assert_eq!(seats.len(), 30);
-        for seat in seats {
-            let scrubbed = scrub_customer_ui_text(&format!("Routed via {seat} today."));
-            assert_ne!(
-                scrubbed,
-                format!("Routed via {seat} today."),
-                "internal seat `{seat}` must be scrubbed"
-            );
+        // Arbitrary customer qualified handles scrub structurally without hardcoded org lists
+        for (handle, expected) in [
+            ("BUILD#inst1", "Coding Agent"),
+            ("ORG-PM#thread9", "Chinwag PM"),
+            ("AUDIT#qa4", "Independent Reviewer"),
+            ("QA-1#pool2", "Independent Reviewer"),
+            ("DEV-2#pool7", "Coding Agent"),
+        ] {
+            let scrubbed = scrub_customer_ui_text(&format!("Routed via {handle} today."));
+            assert_eq!(scrubbed, format!("Routed via {expected} today."));
         }
 
-        // Cloud/model vendors and crypto/protocol jargon rewrite to plain English
-        let jargon = format!(
-            "{} + {} + {} + {} + {} + {} + {} + {} + {} + {} + {} + {} + {} + {} + {}",
-            concat!("Ver", "cel"),
-            concat!("Cloud", "flare"),
-            concat!("Mer", "cury 3"),
-            concat!("Cl", "ef"),
-            concat!("Clair", "ic"),
-            concat!("Fl", "ue"),
-            concat!("Ne", "on"),
-            concat!("Up", "stash"),
-            concat!("Cl", "erk"),
-            concat!("CR", "DT"),
-            concat!("state.cr", "db"),
-            concat!("Ed25", "519"),
-            concat!("X25519ML", "KEM768"),
-            concat!("LE", "ANN"),
-            concat!("DO", "RA"),
-        );
-        let rewritten = scrub_customer_ui_text(&jargon);
+        // Cloud vendors and crypto/protocol jargon rewrite to plain English
+        let jargon = "Vercel + Cloudflare + Neon + Upstash + Clerk + CRDT + state.crdb + Ed25519 + X25519MLKEM768 + LEANN + DORA";
+        let rewritten = scrub_customer_ui_text(jargon);
         assert!(rewritten.contains("cloud gateway"), "{rewritten}");
         assert!(rewritten.contains("sync"), "{rewritten}");
         assert!(rewritten.contains("workspace history"), "{rewritten}");
@@ -10800,7 +10717,7 @@ mod tests {
         fs::create_dir_all(repo.join(".chinwag")).unwrap();
         fs::write(
             repo.join(".chinwag/slack.json"),
-            r#"{"verified":true,"workspace":"emun-labs"}"#,
+            r#"{"verified":true,"workspace":"acme-corp"}"#,
         )
         .unwrap();
         let with_slack = build_delivery2_state_json(&repo, 5487);
@@ -10961,7 +10878,8 @@ mod tests {
 
     #[test]
     fn human_sender_guard_rejects_non_human_seats() {
-        let valid_human = concat!("Bri", "an");
+        let auth = UiSecurityContext::for_port(5487, false);
+        let valid_human = auth.console_human_actor();
         assert!(admit_human_ui_sender(valid_human, "ui-abcdef0123456789").is_ok());
 
         for non_human in [
@@ -11432,8 +11350,7 @@ mod tests {
     #[test]
     fn p009_ui_send_and_wake_holds_before_publication_or_worker_creation() {
         let (_temp, selection) = selected_fixture();
-        let body =
-            br##"{"sender":"Brian","room":"#test","body":"controlled refusal","wake":true}"##;
+        let body = br##"{"room":"#test","body":"controlled refusal","wake":true}"##;
         let response = selected_authenticated_request(
             Arc::clone(&selection),
             "POST",
@@ -11836,11 +11753,10 @@ mod tests {
         // preserves U+FE58 (FLINT-2), preserves "retrieve agent" / "achieve agent" / "believe.dev" (ALISTAIR-3),
         // and strips bidi/format chars + Math Script/Double-Struck + dotted/underscore vendor/seat tokens!
         let preserved = scrub_customer_ui_text(
-            "Ask DELIVERY-2, @DELIVERY-2#inst9, ■ DELIVERY-2#1, DELIVERY_2, and delivery 2 to retrieve agent logs, achieve agent parity on believe.dev, and check x Delivery-2 y \u{FE58}",
+            "Ask DELIVERY-2, @DELIVERY-2#inst9, DELIVERY_2, and delivery 2 to retrieve agent logs, achieve agent parity on believe.dev, and check x Delivery-2 y \u{FE58}",
         );
         assert!(
-            preserved
-                .starts_with("Ask Delivery-2, Delivery-2, Delivery-2, Delivery-2, and Delivery-2"),
+            preserved.starts_with("Ask Delivery-2, Delivery-2, Delivery-2, and Delivery-2"),
             "unexpected Delivery-2 mask normalization: '{preserved}'"
         );
         assert!(!preserved.contains("#inst9"));
@@ -11852,20 +11768,20 @@ mod tests {
 
         let hostile_jargon = format!(
             "{} {} {} {} {} {} {} {}",
-            "WORK\u{202C}HORSE",
-            "GEMINI-\u{2066}PM\u{2069}",
+            "BUILD\u{202C}#inst7",
+            "ORG-\u{2066}PM#t1\u{2069}",
             "Ver\u{202A}cel",
             "𝕍𝕖𝕣𝕔𝕖𝕝",
             "ℂℝ𝔻𝕋",
             "vercel.com/index.leann",
-            "crdt_sync/hpke_seal/WORKHORSE_1",
+            "crdt_sync/hpke_seal/DEV-1#z",
             "DELIVERY-1"
         );
         let scrubbed = scrub_customer_ui_text(&hostile_jargon);
         let lower = scrubbed.to_ascii_lowercase();
         for forbidden in [
-            "workhorse",
-            "gemini-pm",
+            "build#inst7",
+            "org-pm#t1",
             "vercel",
             "crdt",
             "leann",

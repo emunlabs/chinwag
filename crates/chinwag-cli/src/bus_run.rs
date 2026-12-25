@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Multi-party `iroh` QUIC messaging bus (`ALPN: chinwag/bus/1`) +
-//! `■ PRODUCT` Utilization Governor & `■ DELIVERY` Work-Stream Router.
+//! Utilization Governor & Work-Stream Router.
 //!
 //! Includes Phase 1.1 & Phase 1.2 Hardening (`TASK-08`..`TASK-18`):
 //! - `BUS-HARDEN-01` & `BUS-HARDEN-04`: Detached `Ed25519` message signatures (`pubkey_ed25519`,
@@ -846,11 +846,10 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Returns local wall-clock timestamp with explicit timezone offset and zone name
-/// (e.g. `2026-10-29T18:15:12-0500 CDT`).
+/// Returns an RFC 3339 UTC timestamp (e.g. `2026-10-29T23:15:12Z`).
 fn iso_now() -> String {
     let output = Command::new("/bin/date")
-        .args(["+%Y-%m-%dT%H:%M:%S%z %Z"])
+        .args(["-u", "+%Y-%m-%dT%H:%M:%SZ"])
         .output();
     if let Ok(out) = output
         && out.status.success()
@@ -1764,16 +1763,17 @@ fn format_local_wall_clock(ts_iso: &str) -> String {
             && &hms[3..5] < "60"
             && &hms[6..8] < "60"
     }) {
-        if ts_iso.ends_with('Z')
-            && let Ok(utc_hr) = hms[0..2].parse::<u32>()
-        {
-            let local_hr = (utc_hr + 24 - 5) % 24;
-            return format!("{:02}:{} CDT", local_hr, &hms[3..8]);
+        let rest = ts_iso.get(19..).unwrap_or("").trim();
+        if rest.is_empty() || rest.eq_ignore_ascii_case("Z") {
+            return format!("{hms}Z");
+        }
+        if rest.starts_with('+') || rest.starts_with('-') {
+            return format!("{hms}{rest}");
         }
         if let Some(zone) = ts_iso.split_whitespace().nth(1) {
             return format!("{hms} {zone}");
         }
-        return format!("{hms} CDT");
+        return format!("{hms}Z");
     }
     ts_iso.to_string()
 }
@@ -1820,8 +1820,69 @@ fn format_bus_line(m: &BusMessage) -> String {
     )
 }
 
-/// Dynamically parses `[IN_PROGRESS]` and `[READY]` tasks (`(seat, task_id, prompt)`) from `TASKS.md`
-/// (`TASK-18` / `CHWG-DYNAMIC-TASKS-PARSER-01`).
+fn is_generic_markdown_task_id(token: &str) -> bool {
+    let trimmed = token.trim();
+    if trimmed.starts_with('[') || trimmed.ends_with(']') {
+        return false;
+    }
+    let Some((prefix, rest)) = trimmed.split_once('-') else {
+        return false;
+    };
+    !prefix.is_empty()
+        && prefix.len() <= 16
+        && prefix.bytes().all(|b| b.is_ascii_uppercase())
+        && !rest.is_empty()
+        && rest.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+}
+
+fn normalize_markdown_owner_token(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_matches('`')
+        .trim_matches('*')
+        .trim_start_matches(['@', '■', '◆', '●', '⚡'])
+        .trim();
+    let head = cleaned.split_whitespace().next().unwrap_or("");
+    let seat = head
+        .trim_start_matches(['@', '■', '◆', '●', '⚡'])
+        .split_once('#')
+        .map(|(s, _)| s)
+        .unwrap_or(head)
+        .trim_end_matches([',', ';', ':', ')']);
+    if !seat.is_empty()
+        && seat.len() <= 64
+        && seat.as_bytes()[0].is_ascii_alphabetic()
+        && seat
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        Some(seat.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+fn extract_owner_seat_from_markdown_line(line: &str) -> Option<String> {
+    let after = line.strip_prefix("- **Owner:**")?.trim();
+    let mut parts = after.split('`');
+    let _before = parts.next();
+    if let Some(quoted) = parts.next()
+        && let Some(seat) = normalize_markdown_owner_token(quoted)
+    {
+        return Some(seat);
+    }
+    for tok in after.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | '/')) {
+        if let Some(seat) = normalize_markdown_owner_token(tok) {
+            return Some(seat);
+        }
+    }
+    None
+}
+
+/// Dynamically parses `[IN_PROGRESS]` and `[READY]` tasks (`(seat, task_id, prompt)`) from `TASKS.md`.
 pub fn parse_active_tasks_from_markdown(repo_root: &Path) -> Vec<(String, String, String)> {
     let tasks_path = repo_root.join("TASKS.md");
     let Ok(raw) = fs::read_to_string(&tasks_path) else {
@@ -1861,10 +1922,9 @@ pub fn parse_active_tasks_from_markdown(repo_root: &Path) -> Vec<(String, String
             );
             let is_active = trimmed.contains("`[IN_PROGRESS]`") || trimmed.contains("`[READY]`");
             if is_active {
-                // Extract `TASK-XX` token
                 for part in trimmed.split('`') {
-                    if part.starts_with("TASK-") {
-                        current_task_id = Some(part.to_string());
+                    if is_generic_markdown_task_id(part) {
+                        current_task_id = Some(part.trim().to_string());
                         break;
                     }
                 }
@@ -1874,13 +1934,7 @@ pub fn parse_active_tasks_from_markdown(repo_root: &Path) -> Vec<(String, String
         }
         if current_task_id.is_some() {
             if trimmed.starts_with("- **Owner:**") {
-                let upper = trimmed.to_uppercase();
-                for candidate in ["TYPE", "RUST", "ARCHITECT", "FLINT", "ALISTAIR", "QA"] {
-                    if upper.contains(candidate) {
-                        current_seat = Some(candidate.to_string());
-                        break;
-                    }
-                }
+                current_seat = extract_owner_seat_from_markdown_line(trimmed);
             } else if trimmed.starts_with("- **Scope:**")
                 || trimmed.starts_with("- **Files:**")
                 || trimmed.starts_with("1.")
@@ -2814,8 +2868,192 @@ async fn drive_daemon_room(
     }
 }
 
-fn daemon_release_sync_enabled(no_release_sync: bool) -> bool {
-    !no_release_sync
+fn release_auto_sync_configured() -> bool {
+    let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let path = PathBuf::from(home).join(".chinwag").join("release.toml");
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(doc) = toml::from_str::<toml::Value>(&raw) else {
+        return false;
+    };
+    doc.get("auto_sync")
+        .and_then(toml::Value::as_bool)
+        .or_else(|| {
+            doc.get("release")
+                .and_then(toml::Value::as_table)
+                .and_then(|t| t.get("auto_sync"))
+                .and_then(toml::Value::as_bool)
+        })
+        .unwrap_or(false)
+}
+
+fn daemon_release_sync_enabled_with(
+    no_release_sync: bool,
+    enable_release_sync: bool,
+    env_opt_in: bool,
+    config_opt_in: bool,
+) -> bool {
+    if no_release_sync {
+        return false;
+    }
+    enable_release_sync || env_opt_in || config_opt_in
+}
+
+fn daemon_release_sync_enabled(no_release_sync: bool, enable_release_sync: bool) -> bool {
+    let env_opt_in = std::env::var("CHINWAG_RELEASE_AUTO_SYNC")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    daemon_release_sync_enabled_with(
+        no_release_sync,
+        enable_release_sync,
+        env_opt_in,
+        release_auto_sync_configured(),
+    )
+}
+
+fn configured_operator_actor_from_identity_toml() -> Option<String> {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+    let path = PathBuf::from(home).join(".chinwag").join("identity.toml");
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(&path).ok()?;
+    let doc = toml::from_str::<toml::Value>(&raw).ok()?;
+    for key in ["actor", "operator", "seat", "human_actor"] {
+        if let Some(val) = doc
+            .get(key)
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(val.to_string());
+        }
+    }
+    if let Some(tbl) = doc.get("identity").and_then(toml::Value::as_table) {
+        for key in ["actor", "operator", "seat", "human_actor"] {
+            if let Some(val) = tbl
+                .get(key)
+                .and_then(toml::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn configured_collision_arbiter(repo_root: &Path) -> Option<String> {
+    let env_arb = std::env::var("CHINWAG_COLLISION_ARBITER")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let raw = env_arb.or_else(|| {
+        let bus_toml = repo_root.join(".chinwag").join("bus.toml");
+        let meta = fs::symlink_metadata(&bus_toml).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        let text = fs::read_to_string(&bus_toml).ok()?;
+        let doc = toml::from_str::<toml::Value>(&text).ok()?;
+        doc.get("collision_arbiter")
+            .and_then(toml::Value::as_str)
+            .or_else(|| {
+                doc.get("collisions")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|t| t.get("arbiter"))
+                    .and_then(toml::Value::as_str)
+            })
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })?;
+    let trimmed = raw.trim().trim_start_matches('@').trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(format!("@{trimmed}"))
+    }
+}
+
+fn load_dynamic_roster_seats(repo_root: &Path) -> Option<Vec<(String, String)>> {
+    let mut candidate_roster_paths = Vec::new();
+    if let Ok(env_path) = std::env::var("CHINWAG_PQC_ROSTER")
+        && !env_path.trim().is_empty()
+    {
+        candidate_roster_paths.push(PathBuf::from(env_path.trim()));
+    }
+    candidate_roster_paths.push(repo_root.join(".chinwag").join("offline-roster.json"));
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        candidate_roster_paths.push(
+            PathBuf::from(home)
+                .join(".chinwag")
+                .join("offline-roster.json"),
+        );
+    }
+
+    for path in candidate_roster_paths {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read(&path) else {
+            continue;
+        };
+        if let Ok(bundle) = serde_json::from_slice::<chinwag_pqc::trust::OfflineRosterBundleV2>(&raw)
+        {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut seats = Vec::new();
+            for entry in bundle.entries {
+                let seat_upper = entry.seat.trim().to_ascii_uppercase();
+                if seat_upper.is_empty() || !seen.insert(seat_upper.clone()) {
+                    continue;
+                }
+                let role_desc = if entry.role.trim().is_empty() {
+                    entry.alg.clone()
+                } else {
+                    format!("{} ({})", entry.role.trim(), entry.alg.trim())
+                };
+                seats.push((seat_upper, role_desc));
+            }
+            return Some(seats);
+        }
+    }
+
+    let fleet_toml = repo_root.join(".chinwag").join("fleet.toml");
+    if let Ok(meta) = fs::symlink_metadata(&fleet_toml)
+        && !meta.file_type().is_symlink()
+        && meta.is_file()
+        && let Ok(raw) = fs::read_to_string(&fleet_toml)
+        && let Ok(doc) = toml::from_str::<toml::Value>(&raw)
+        && let Some(seats_tbl) = doc.get("seats").and_then(toml::Value::as_table)
+    {
+        let mut seats = Vec::new();
+        for (seat_name, cfg) in seats_tbl {
+            let model = cfg
+                .get("model")
+                .and_then(toml::Value::as_str)
+                .or_else(|| cfg.get("provider").and_then(toml::Value::as_str))
+                .or_else(|| cfg.get("role").and_then(toml::Value::as_str))
+                .unwrap_or("configured");
+            seats.push((seat_name.trim().to_ascii_uppercase(), model.to_string()));
+        }
+        return Some(seats);
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -4198,7 +4436,7 @@ fn print_bus_help(stdout: &mut dyn Write) -> u8 {
   chinwag bus recovery sop --json
   chinwag bus network-status [--repo <path>] --json
   chinwag bus receipt --id <ORIGINAL-ID> --digest <SHA256> [--repo <path>] --json
-  chinwag bus daemon [--port <44330>] [--repo <path>] [--no-governors] [--no-release-sync]
+  chinwag bus daemon [--port <44330>] [--repo <path>] [--no-governors] [--enable-release-sync | --no-release-sync]
   chinwag bus daemon --bus-security-policy <dual-transition|strict-pqc-only> --pqc-root-pin <ABS_JSON>
     --pqc-roster <ABS_JSON> --pqc-kem-seed <ABS_0600_FILE> [--pqc-relay-k2-pub <ABS_B64URL_FILE>]
     [--pqc-kem-suite <xwing-0x647a|ml-kem-768>] [--pqc-sign-seed <ABS_0600_FILE>] [--pqc-peer-kem-dir <ABS_DIR>]
@@ -4444,6 +4682,7 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
     let mut relay_only = false;
     let mut no_governors = false;
     let mut no_release_sync = false;
+    let mut enable_release_sync = false;
     let mut repo_arg: Option<String> = None;
     let mut from_arg: Option<String> = None;
     let mut instance_arg: Option<String> = None;
@@ -4563,6 +4802,14 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
                     return 2;
                 }
                 no_release_sync = true;
+                i += 1;
+            }
+            "--enable-release-sync" => {
+                if enable_release_sync {
+                    let _ = writeln!(stderr, "chinwag bus: duplicate_enable_release_sync_flag");
+                    return 2;
+                }
+                enable_release_sync = true;
                 i += 1;
             }
             "--repo" => {
@@ -4709,8 +4956,12 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
             }
         }
     };
-    if (no_governors || no_release_sync) && sub != "daemon" {
+    if (no_governors || no_release_sync || enable_release_sync) && sub != "daemon" {
         let _ = writeln!(stderr, "chinwag bus: invalid_arguments");
+        return 2;
+    }
+    if no_release_sync && enable_release_sync {
+        let _ = writeln!(stderr, "chinwag bus: conflicting_release_sync_flags");
         return 2;
     }
     // Identity allocation is independent of repository/task authority.
@@ -4778,7 +5029,7 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
             let ticket_id = task_arg
                 .clone()
                 .or_else(|| positionals.first().cloned())
-                .unwrap_or_else(|| "CHWG-0000".to_string());
+                .unwrap_or_else(|| "unassigned".to_string());
             let worktree = worktree_arg.unwrap_or_else(|| {
                 std::env::current_dir()
                     .unwrap_or_else(|_| repo_root.clone())
@@ -4900,12 +5151,19 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
                 &sender,
                 &surface_globs,
             );
+            let arbiter = configured_collision_arbiter(&repo_root);
             let mut collision_warnings = Vec::new();
             for col in &collisions {
-                let warn_to = if col.other_owner.contains('#') {
-                    format!("@{},@ARCHITECT", col.other_owner)
-                } else {
-                    "@ARCHITECT".to_string()
+                let warn_to = match (
+                    col.other_owner.contains('#'),
+                    !col.other_owner.trim().is_empty(),
+                    arbiter.as_deref(),
+                ) {
+                    (true, _, Some(arb)) => Some(format!("@{},{}", col.other_owner, arb)),
+                    (true, _, None) => Some(format!("@{}", col.other_owner)),
+                    (false, _, Some(arb)) => Some(arb.to_string()),
+                    (false, true, None) => Some(format!("@{}", col.other_owner.trim())),
+                    (false, false, None) => None,
                 };
                 let warn_body = format!(
                     "[SURFACE COLLISION WARNING] {sender} ({ticket_id}) and {} ({}) both have 03_IN_FLIGHT work touching overlapping surfaces: {}",
@@ -4917,7 +5175,7 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
                     &repo_root,
                     &sender,
                     "#eng",
-                    Some(warn_to),
+                    warn_to,
                     Some(ticket_id.clone()),
                     &warn_body,
                 ) {
@@ -5228,7 +5486,7 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
                 port_arg,
                 network_selection,
                 no_governors,
-                daemon_release_sync_enabled(no_release_sync),
+                daemon_release_sync_enabled(no_release_sync, enable_release_sync),
                 stdout,
                 async {
                     let _ = tokio::signal::ctrl_c().await;
@@ -5422,9 +5680,22 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
             0
         }
         "inbox" => {
-            let target_raw = for_arg
+            let Some(target_raw) = for_arg
                 .or_else(|| positionals.first().cloned())
-                .unwrap_or_else(|| "Brian".to_string());
+                .or_else(|| {
+                    std::env::var("CHINWAG_ACTOR")
+                        .ok()
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                })
+                .or_else(configured_operator_actor_from_identity_toml)
+            else {
+                let _ = writeln!(
+                    stderr,
+                    "chinwag bus inbox: --for <ACTOR> is required (or set CHINWAG_ACTOR or ~/.chinwag/identity.toml)"
+                );
+                return 2;
+            };
             let target = ActorAddress::parse(&target_raw).and_then(|target| {
                 if let Some(instance) = instance_arg.as_deref() {
                     target.with_instance(instance)
@@ -5477,67 +5748,30 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
         "roster" | "top" => {
             let all = read_all_messages(&repo_root, &journal_trust(stderr));
             let active_tasks = parse_active_tasks_from_markdown(&repo_root);
-            let seats = [
-                ("RUST", "Codex - GPT-6.1-SOL Ultra"),
-                ("ARCHITECT", "Codex - GPT-6.1-SOL Ultra"),
-                ("GAMEDEV", "Codex - GPT-6.1-SOL Ultra"),
-                ("WORKHORSE", "Codex - GPT-6.1-SOL Max (Node 2)"),
-                ("FLINT", "Recursive Flint MLX 262k (Node 2)"),
-                ("H", "Codex - GPT-6.1-SOL Ultra (Node 3)"),
-                ("AUSDRA", "Codex - GPT-6.1-SOL Ultra (Node 3)"),
-                ("TYPE", "Codex - GPT-6.1-SOL High"),
-                (
-                    "DEV-1",
-                    "DeepSeek V4.1 Flash 1017 (Workers AI, Ephemeral Dev 1)",
-                ),
-                (
-                    "DEV-2",
-                    "DeepSeek V4.1 Flash 1017 (Workers AI, Ephemeral Dev 2)",
-                ),
-                (
-                    "DEV-3",
-                    "DeepSeek V4.1 Flash 1017 (Workers AI, Ephemeral Dev 3)",
-                ),
-                (
-                    "DEV-4",
-                    "DeepSeek V4.1 Flash 1017 (Workers AI, Ephemeral Dev 4)",
-                ),
-                (
-                    "DEV-5",
-                    "DeepSeek V4.1 Flash 1017 (Workers AI, Ephemeral Dev 5)",
-                ),
-                (
-                    "QA-1",
-                    "DeepSeek V4.1 Flash 1017 (Workers AI, Ephemeral QA 1)",
-                ),
-                (
-                    "QA-2",
-                    "DeepSeek V4.1 Flash 1017 (Workers AI, Ephemeral QA 2)",
-                ),
-                (
-                    "QA-3",
-                    "DeepSeek V4.1 Flash 1017 (Workers AI, Ephemeral QA 3)",
-                ),
-                (
-                    "QA-4",
-                    "DeepSeek V4.1 Flash 1017 (Workers AI, Ephemeral QA 4)",
-                ),
-                (
-                    "QA-5",
-                    "DeepSeek V4.1 Flash 1017 (Workers AI, Ephemeral QA 5)",
-                ),
-                ("ALISTAIR", "Gemini 4 Argon High"),
-                ("EAGLE-EYE", "Gemini 4 Argon High"),
-                ("PATENT", "Gemini 4 Argon High"),
-                ("QA", "Gemini 4 Argon High"),
-                ("GEMINI-PM", "Gemini 4 Argon High"),
-                ("DELIVERY", "Gemini 4 Argon High"),
-                ("BRIAN", "Principal Founder & CEO"),
-                ("NIC", "Co-Founder & CCO"),
-            ];
+            let Some(seats) = load_dynamic_roster_seats(&repo_root) else {
+                if is_json {
+                    let out = json!({
+                        "ok": true,
+                        "command": "chinwag bus roster",
+                        "roster_loaded": false,
+                        "seats": []
+                    });
+                    let _ = writeln!(
+                        stdout,
+                        "{}",
+                        serde_json::to_string_pretty(&out).unwrap_or_default()
+                    );
+                } else {
+                    let _ = writeln!(
+                        stdout,
+                        "No roster loaded (configure ~/.chinwag/offline-roster.json or .chinwag/fleet.toml)."
+                    );
+                }
+                return 0;
+            };
 
             let mut rows = Vec::new();
-            for (seat, engine) in seats {
+            for (seat, engine) in &seats {
                 let worker_active = is_seat_worker_active(&repo_root, seat);
                 let assigned_task = active_tasks
                     .iter()
@@ -5560,10 +5794,6 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
                     .unwrap_or_else(|| "-".to_string());
                 let status = if worker_active {
                     "PROCESS_OBSERVED"
-                } else if seat == "PRODUCT" {
-                    "RECONCILIATION_ONLY"
-                } else if seat == "DELIVERY" {
-                    "ADMISSION_HELD"
                 } else {
                     "STANDBY"
                 };
@@ -5573,7 +5803,7 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
                     "status": status,
                     "assigned_task": assigned_task,
                     "message_count": msg_count,
-                    "last_receipt_cdt": last_ts,
+                    "last_receipt": last_ts,
                     "last_task_id": last_tid
                 }));
             }
@@ -5582,6 +5812,7 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
                 let out = json!({
                     "ok": true,
                     "command": "chinwag bus roster",
+                    "roster_loaded": true,
                     "seats": rows
                 });
                 let _ = writeln!(
@@ -5592,20 +5823,26 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
             } else {
                 let _ = writeln!(
                     stdout,
-                    "📊 Chinwag 10-Seat Swarm Utilization Roster (INV-UTIL-01 · Central Time CDT):\n  \
-                     {:<11} {:<24} {:<12} {:<10} {:<6} {:<14} LAST_TASK",
-                    "SEAT", "ENGINE", "STATE", "ASSIGNED", "MSGS", "LAST_RECEIPT"
+                    "Chinwag Bus Utilization Roster ({} seats):\n  \
+                     {:<14} {:<28} {:<16} {:<12} {:<6} {:<14} LAST_TASK",
+                    rows.len(),
+                    "SEAT",
+                    "ROLE / ENGINE",
+                    "STATE",
+                    "ASSIGNED",
+                    "MSGS",
+                    "LAST_RECEIPT"
                 );
                 for r in &rows {
                     let _ = writeln!(
                         stdout,
-                        "  ■ {:<9} {:<24} {:<12} {:<10} {:<6} {:<14} {}",
+                        "  {:<14} {:<28} {:<16} {:<12} {:<6} {:<14} {}",
                         r["seat"].as_str().unwrap_or(""),
                         r["engine"].as_str().unwrap_or(""),
                         r["status"].as_str().unwrap_or(""),
                         r["assigned_task"].as_str().unwrap_or(""),
                         r["message_count"].as_u64().unwrap_or(0),
-                        r["last_receipt_cdt"].as_str().unwrap_or(""),
+                        r["last_receipt"].as_str().unwrap_or(""),
                         r["last_task_id"].as_str().unwrap_or("")
                     );
                 }
@@ -5647,13 +5884,13 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
                 let _ = writeln!(
                     stdout,
                     "🟢 Chinwag iroh Multi-Party Bus: ONLINE (PID {})\n\
-                     • Hub EndpointId:     {}\n\
-                     • Bound QUIC Sockets: {}\n\
-                     • Active ALPNs:       {}\n\
-                     • ■ PRODUCT Governor: {}\n\
-                     • ■ DELIVERY Router:  {}\n\
-                     • Room Message Count: {} total (#mgmt: {}, #eng: {}, #qa: {}, ✓ed25519: {})\n\
-                     • Canonical Board:    {}",
+                     • Hub EndpointId:       {}\n\
+                     • Bound QUIC Sockets:   {}\n\
+                     • Active ALPNs:         {}\n\
+                     • Utilization Governor: {}\n\
+                     • Work-Stream Router:   {}\n\
+                     • Room Message Count:   {} total (#mgmt: {}, #eng: {}, #qa: {}, ✓ed25519: {})\n\
+                     • Canonical Board:      {}",
                     d.pid,
                     d.endpoint_id,
                     d.bound_sockets.join(", "),
@@ -5699,13 +5936,13 @@ fn print_release_help(stdout: &mut dyn Write) -> u8 {
     let _ = writeln!(
         stdout,
         r#"Usage:
-  chinwag release publish --binary <chinwag|chinwag-ci> --source <PATH> [--repo <PATH>] [--from <INFRAJR#INSTANCE>] [--rollback] [--json]
+  chinwag release publish --binary <chinwag|chinwag-ci> --source <PATH> [--repo <PATH>] [--from <RELEASE_SIGNER#INSTANCE>] [--rollback] [--json]
   chinwag release sync [--repo <PATH>] [--json]
   chinwag release status [--json]
 
 Symmetric Bus Release Auto-Installer:
-  publish  Verifies codesign & --version, hashes SHA-256 + BLAKE3, uploads content-addressed R2 blob, installs locally, and broadcasts signed RELEASE_BUILT on #all.
-  sync     Replays verified INFRAJR RELEASE_BUILT manifests from the local bus journal against content-addressed R2 blobs with pre-exec SHA-256 + BLAKE3 verification.
+  publish  Verifies codesign & --version, hashes SHA-256 + BLAKE3, uploads content-addressed artifact blob, installs locally, and broadcasts signed RELEASE_BUILT on #all.
+  sync     Replays verified RELEASE_BUILT manifests from the local bus journal against content-addressed artifact blobs with pre-exec SHA-256 + BLAKE3 verification.
   status   Reports local ~/.local/bin/{{chinwag,chinwag-ci}} digests and ~/.chinwag/release_sync_state.json monotonic watermarks."#
     );
     0
@@ -5836,7 +6073,7 @@ pub fn run_release_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn
             else {
                 let _ = writeln!(
                     stderr,
-                    "Usage: chinwag release publish --binary <chinwag|chinwag-ci> --source <PATH> [--repo <PATH>] [--from <INFRAJR#INSTANCE>] [--rollback] [--json]"
+                    "Usage: chinwag release publish --binary <chinwag|chinwag-ci> --source <PATH> [--repo <PATH>] [--from <RELEASE_SIGNER#INSTANCE>] [--rollback] [--json]"
                 );
                 return 2;
             };
@@ -6394,14 +6631,52 @@ mod tests {
     }
 
     #[test]
-    fn local_wall_clock_converts_legacy_utc_and_preserves_cdt() {
+    fn wall_clock_preserves_rfc3339_utc_and_explicit_offsets() {
         assert_eq!(
             format_local_wall_clock("2026-10-29T23:04:04Z"),
-            "18:04:04 CDT"
+            "23:04:04Z"
         );
         assert_eq!(
-            format_local_wall_clock("2026-10-29T18:06:12-0500 CDT"),
-            "18:06:12 CDT"
+            format_local_wall_clock("2026-10-29T18:06:12-05:00"),
+            "18:06:12-05:00"
+        );
+        assert_eq!(
+            format_local_wall_clock("2026-10-29T14:22:00+02:00"),
+            "14:22:00+02:00"
+        );
+    }
+
+    #[test]
+    fn tasks_parser_accepts_arbitrary_customer_seats_and_prefixes() {
+        let temp = tempfile::tempdir().unwrap();
+        let sample = "# TASKS\n\
+            ### `[IN_PROGRESS]` `ACME-0042` — Ship generic billing adapter\n\
+            - **Owner:** `@BUILD`\n\
+            - **Scope:** Implement customer billing hook.\n\
+            ### `[READY]` `OPS-7` — Audit storage rotation\n\
+            - **Owner:** `AUDIT` (`Review Seat`)\n";
+        fs::write(temp.path().join("TASKS.md"), sample).unwrap();
+        let parsed = parse_active_tasks_from_markdown(temp.path());
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].0, "BUILD");
+        assert_eq!(parsed[0].1, "ACME-0042");
+        assert_eq!(parsed[1].0, "AUDIT");
+        assert_eq!(parsed[1].1, "OPS-7");
+    }
+
+    #[test]
+    fn collision_arbiter_loads_from_bus_toml_and_defaults_to_none() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(configured_collision_arbiter(temp.path()), None);
+        fs::create_dir_all(temp.path().join(".chinwag")).unwrap();
+        fs::write(
+            temp.path().join(".chinwag/bus.toml"),
+            "collision_arbiter = \"ARBITER\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            configured_collision_arbiter(temp.path()).as_deref(),
+            Some("@ARBITER")
         );
     }
 
@@ -8394,8 +8669,11 @@ mod tests {
             "unexpected duplicate flag diagnostic: {}",
             String::from_utf8_lossy(&err)
         );
-        assert!(daemon_release_sync_enabled(false));
-        assert!(!daemon_release_sync_enabled(true));
+        assert!(!daemon_release_sync_enabled_with(false, false, false, false));
+        assert!(daemon_release_sync_enabled_with(false, true, false, false));
+        assert!(daemon_release_sync_enabled_with(false, false, true, false));
+        assert!(daemon_release_sync_enabled_with(false, false, false, true));
+        assert!(!daemon_release_sync_enabled_with(true, true, true, true));
 
         // Canonical re-exec arg builder preserves both `--no-governors` and `--no-release-sync`.
         let canonical = Path::new("/tmp/canonical-repo");
