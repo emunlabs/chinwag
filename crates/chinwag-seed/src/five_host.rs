@@ -1,7 +1,17 @@
 //! Explicit operator-only host for the five existing tools. Config validation
 //! opens no room and starts no export. The host drains its send owner before
 //! claim shutdown, including on construction or serving errors. Process death
-//! cannot promise cleanup; private paths do not sandbox Cargo build scripts.
+//! cannot promise cleanup. Private paths do not sandbox Cargo build scripts.
+//!
+//! The v4 host takes a `claim` object containing `allowed_files` (exact
+//! workspace-relative paths) and `room`. Standalone claim/edit commands take
+//! that object as a private file. The v4 receiver takes just the `room` field
+//! alongside its own transfer settings.
+//!
+//! A room specifies an HTTPS `origin`, a `coordinator` public key, a `seats`
+//! array of { `name`, `public_key` } entries and the selected `local` and
+//! `peer` names. Keys are Ed25519 endpoint IDs in hex. The sender signs as
+//! `local`. The receiver selects that sender as its `peer` and vice versa.
 
 use crate::{
     bundle::GitCandidate,
@@ -16,13 +26,14 @@ use crate::{
     workspace::Workspace,
 };
 use chinwag_swarm::{
-    lan::LanInterfaces,
-    room::{CLAIM_FILE, ClaimOperatorConfig, ClaimService},
+    relay_policy::RelayPolicy,
+    room::{ClaimOperatorConfig, ClaimService},
 };
 use iroh::EndpointId;
 use rmcp::ServiceExt;
 use serde::Deserialize;
 use std::{
+    collections::BTreeMap,
     net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -30,8 +41,6 @@ use std::{
 use tokio::sync::Mutex;
 
 const CONFIG_LIMIT: usize = 16 * 1024;
-const BUILDER: &str = "df7676a8680f06f1cddb51a793be9a07a0d022638cb25ebe681dd42328867931";
-const ARCHITECT: &str = "63e44fbb5054e0730793b2be61daf203b912c7cc5777f86ebbfe5f73b096c3d0";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -55,6 +64,113 @@ pub enum Error {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Seat {
+    name: String,
+    public_key: EndpointId,
+}
+
+/// Operator-selected endpoints for one transfer within an admitted room.
+/// Seat names are exact, and a list preserves duplicate entries for rejection.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RoomConfig {
+    seats: Vec<Seat>,
+    local: String,
+    peer: String,
+    pub(crate) coordinator: EndpointId,
+    pub(crate) origin: String,
+}
+
+impl RoomConfig {
+    pub(crate) fn pins(&self) -> Result<(EndpointId, EndpointId), Error> {
+        let mut seats = BTreeMap::new();
+        for seat in &self.seats {
+            if seat.name.is_empty()
+                || seat
+                    .name
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+                || seats.insert(&seat.name, seat.public_key).is_some()
+            {
+                return Err(Error::Configuration);
+            }
+        }
+        let local = *seats.get(&self.local).ok_or(Error::Configuration)?;
+        let peer = *seats.get(&self.peer).ok_or(Error::Configuration)?;
+        ClaimOperatorConfig::validate_room(
+            &seats.into_values().collect::<Vec<_>>(),
+            local,
+            peer,
+            self.coordinator,
+            &self.origin,
+        )
+        .map_err(|_| Error::Configuration)?;
+        Ok((local, peer))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaimScope {
+    room: RoomConfig,
+    allowed_files: Vec<String>,
+}
+
+impl ClaimScope {
+    fn into_config(
+        self,
+        key_path: PathBuf,
+        journal_directory: PathBuf,
+        lan_ipv4: Ipv4Addr,
+        policy: Arc<RelayPolicy>,
+    ) -> Result<ClaimOperatorConfig, Error> {
+        let (local, peer) = self.room.pins()?;
+        let mut config = ClaimOperatorConfig {
+            key_path,
+            journal_directory,
+            lan_ipv4,
+            policy,
+            local,
+            peer,
+            admitted: self
+                .room
+                .seats
+                .into_iter()
+                .map(|seat| seat.public_key)
+                .collect(),
+            coordinator: self.room.coordinator,
+            origin: self.room.origin,
+            allowed_files: self.allowed_files,
+        };
+        config.validate().map_err(|_| Error::Configuration)?;
+        Ok(config)
+    }
+}
+
+/// Standalone claim and edit commands use the same private JSON object as
+/// the five-tool host's `claim` field. Neither mode accepts pins over MCP.
+pub fn claim_config(
+    path: &Path,
+    key: PathBuf,
+    journal: PathBuf,
+    lan: Ipv4Addr,
+) -> Result<ClaimOperatorConfig, Error> {
+    let scope: ClaimScope = read_config(path)?;
+    scope.into_config(key, journal, lan, Arc::new(RelayPolicy::Disabled))
+}
+
+fn read_config<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Error> {
+    let path = canonical(path).map_err(|_| Error::Configuration)?;
+    let bytes = bounded_read(
+        &mut private_file(&path).map_err(|_| Error::Configuration)?,
+        CONFIG_LIMIT,
+    )
+    .map_err(|_| Error::Configuration)?;
+    serde_json::from_slice(&bytes).map_err(|_| Error::Configuration)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Config {
     schema: String,
     relay: crate::relay_config::RelaySelection,
@@ -73,8 +189,7 @@ struct Config {
     oid: String,
     tree: String,
     trace_directory: PathBuf,
-    builder: String,
-    peer: String,
+    claim: ClaimScope,
 }
 
 struct Selected {
@@ -84,34 +199,16 @@ struct Selected {
     cache: PathBuf,
     target: PathBuf,
     run: String,
-    peer: EndpointId,
     trace_directory: PathBuf,
 }
 
-fn select(path: &Path) -> Result<Selected, Error> {
-    let config_path = canonical(path).map_err(|_| Error::Configuration)?;
-    let bytes = bounded_read(
-        &mut private_file(&config_path).map_err(|_| Error::Configuration)?,
-        CONFIG_LIMIT,
-    )
-    .map_err(|_| Error::Configuration)?;
-    let config: Config = serde_json::from_slice(&bytes).map_err(|_| Error::Configuration)?;
-    if config.schema != "chinwag-five-tool-host/v3"
-        || config.builder != BUILDER
-        || config.peer != ARCHITECT
-    {
+fn select(config_path: &Path) -> Result<Selected, Error> {
+    let config: Config = read_config(config_path)?;
+    if config.schema != "chinwag-five-tool-host/v4" {
         return Err(Error::Configuration);
     }
     let policy = config.relay.resolve().map_err(|_| Error::Configuration)?;
     run_id(&config.run).map_err(|_| Error::Configuration)?;
-    let builder: EndpointId = config.builder.parse().map_err(|_| Error::Configuration)?;
-    let peer: EndpointId = config.peer.parse().map_err(|_| Error::Configuration)?;
-    if builder == peer {
-        return Err(Error::Configuration);
-    }
-    let candidate = GitCandidate::new(&config.oid, &config.tree, *builder.as_bytes())
-        .map_err(|_| Error::Configuration)?;
-    LanInterfaces::new(vec![config.lan_ipv4]).map_err(|_| Error::Configuration)?;
     for path in [
         &config.workspace,
         &config.key,
@@ -143,7 +240,7 @@ fn select(path: &Path) -> Result<Selected, Error> {
             }
         }
         for protected in [
-            &config_path,
+            config_path,
             &config.key,
             &config.builder_signers,
             &config.toolchain,
@@ -173,13 +270,13 @@ fn select(path: &Path) -> Result<Selected, Error> {
     ] {
         private_empty_directory(directory).map_err(|_| Error::Configuration)?;
     }
+    let claim = config
+        .claim
+        .into_config(config.key, config.journal, config.lan_ipv4, policy)?;
+    let candidate = GitCandidate::new(&config.oid, &config.tree, *claim.local.as_bytes())
+        .map_err(|_| Error::Configuration)?;
     Ok(Selected {
-        claim: ClaimOperatorConfig {
-            key_path: config.key,
-            journal_directory: config.journal,
-            lan_ipv4: config.lan_ipv4,
-            policy,
-        },
+        claim,
         export: ExportOperatorConfig {
             source: config.workspace,
             export: config.export,
@@ -192,7 +289,6 @@ fn select(path: &Path) -> Result<Selected, Error> {
         cache: config.cache,
         target: config.target,
         run: config.run,
-        peer,
         trace_directory: config.trace_directory,
     })
 }
@@ -205,14 +301,15 @@ pub async fn serve(path: &Path) -> Result<(), Error> {
     let workspace = Workspace::open(&selected.export.source).map_err(|_| Error::Workspace)?;
     let verify = VerifyServer::open(
         &selected.export.source,
-        vec![CLAIM_FILE.into()],
+        selected.claim.allowed_files.clone(),
         &selected.toolchain,
         &selected.cache,
         &selected.target,
     )
     .map_err(|_| Error::Cargo)?;
+    let peer = selected.claim.peer;
     let claim = ClaimService::open(selected.claim).map_err(|_| Error::Claim)?;
-    let pins_match = claim.matches_bundle_pins(selected.export.candidate.builder(), selected.peer);
+    let pins_match = claim.matches_bundle_pins(selected.export.candidate.builder(), peer);
     let state = Arc::new(Mutex::new(EditState::new(claim, workspace)));
     let mut retained_send: Option<SendServer> = None;
     let primary = async {
@@ -224,7 +321,7 @@ pub async fn serve(path: &Path) -> Result<(), Error> {
             selected.export,
             state.clone(),
             selected.run,
-            selected.peer,
+            peer,
             selected.trace_directory,
         )
         .map_err(|_| Error::Construction)?;
@@ -256,6 +353,25 @@ pub async fn serve(path: &Path) -> Result<(), Error> {
         eprintln!("chinwag-seed: five-tool send drain also failed; preserve the original attempt");
     }
     primary.and(drain)
+}
+
+#[cfg(test)]
+pub(crate) fn customer_room(local: &str, peer: &str) -> serde_json::Value {
+    use serde_json::json;
+    let key = |seed| {
+        iroh::SecretKey::from_bytes(&[seed; 32])
+            .public()
+            .to_string()
+    };
+    json!({
+        "origin": "https://rooms.acme-corp.example:8443/",
+        "coordinator": key(4), "local": local, "peer": peer,
+        "seats": [
+            {"name":"ALICE", "public_key":key(1)},
+            {"name":"BOB", "public_key":key(2)},
+            {"name":"CAROL", "public_key":key(3)}
+        ]
+    })
 }
 
 #[cfg(test)]
@@ -297,14 +413,17 @@ mod tests {
             fs::write(root.join("signers"), b"not an allowed-signers file").unwrap();
             let path = root.join("host.json");
             let json = json!({
-                "schema":"chinwag-five-tool-host/v3", "relay":{"mode":"disabled"}, "workspace":root.join("workspace"),
+                "schema":"chinwag-five-tool-host/v4", "relay":{"mode":"disabled"}, "workspace":root.join("workspace"),
                 "key":root.join("key"), "journal":root.join("journal"), "lan_ipv4":"192.0.2.10",
                 "toolchain":root.join("toolchain"), "cache":root.join("cache"),
                 "target":root.join("workspace/target/proof"), "export":root.join("export"),
                 "staging":root.join("staging"), "empty_templates":root.join("templates"),
                 "trace_directory":root.join("trace"),
                 "builder_signers":root.join("signers"), "run":"11".repeat(32),
-                "oid":"22".repeat(20), "tree":"33".repeat(20), "builder":BUILDER, "peer":ARCHITECT,
+                "oid":"22".repeat(20), "tree":"33".repeat(20), "claim":{
+                    "room":customer_room("CAROL", "ALICE"),
+                    "allowed_files":["src/widgets.rs", "docs/guide.md"]
+                },
             });
             Self {
                 _temp: temp,
@@ -336,9 +455,21 @@ mod tests {
         assert_eq!(selected.export.source, f.root.join("workspace"));
         assert_eq!(
             selected.export.candidate.builder(),
-            *BUILDER.parse::<EndpointId>().unwrap().as_bytes()
+            *iroh::SecretKey::from_bytes(&[3; 32]).public().as_bytes()
         );
-        assert_eq!(selected.peer, ARCHITECT.parse::<EndpointId>().unwrap());
+        assert_eq!(
+            selected.claim.peer,
+            iroh::SecretKey::from_bytes(&[1; 32]).public()
+        );
+        assert_eq!(selected.claim.admitted.len(), 3);
+        assert_eq!(
+            selected.claim.origin,
+            "https://rooms.acme-corp.example:8443/"
+        );
+        assert_eq!(
+            selected.claim.allowed_files,
+            ["docs/guide.md", "src/widgets.rs"]
+        );
         f.assert_no_start();
         println!(
             "five_host_config fixed_root_pins=true invalid_key_not_loaded=true no_export_or_claim_started=true validator_only=true"
@@ -369,8 +500,7 @@ mod tests {
             ("extra", json!(true)),
             ("schema", json!("chinwag-five-tool-host/v1")),
             ("run", json!("AA".repeat(32))),
-            ("builder", json!(ARCHITECT)),
-            ("peer", json!(BUILDER)),
+            ("claim", json!({})),
             ("oid", json!("bad")),
             ("lan_ipv4", json!("0.0.0.0")),
         ] {
@@ -383,10 +513,55 @@ mod tests {
         let original = fs::read_to_string(&f.path).unwrap();
         fs::write(
             &f.path,
-            original.replacen('{', "{\"schema\":\"chinwag-five-tool-host/v3\",", 1),
+            original.replacen('{', "{\"schema\":\"chinwag-five-tool-host/v4\",", 1),
         )
         .unwrap();
         assert!(select(&f.path).is_err());
+        f.assert_no_start();
+    }
+
+    #[test]
+    fn standalone_and_host_select_any_distinct_admitted_seats_and_reject_ambiguous_scope() {
+        let f = Fixture::new();
+        let mut value = f.json.clone();
+        value["claim"]["room"] = customer_room("BOB", "CAROL");
+        f.write(&value);
+        let host = select(&f.path).unwrap();
+        f.write(&value["claim"]);
+        let standalone = claim_config(
+            &f.path,
+            host.claim.key_path,
+            host.claim.journal_directory,
+            host.claim.lan_ipv4,
+        )
+        .unwrap();
+        assert_eq!(
+            standalone.local,
+            iroh::SecretKey::from_bytes(&[2; 32]).public()
+        );
+        assert_eq!(
+            standalone.peer,
+            iroh::SecretKey::from_bytes(&[3; 32]).public()
+        );
+        assert_eq!(standalone.allowed_files, host.claim.allowed_files);
+        assert_eq!(standalone.coordinator, host.claim.coordinator);
+        for (pointer, replacement) in [
+            ("/room/local", json!("UNKNOWN")),
+            ("/room/peer", json!("CAROL")),
+            ("/room/origin", json!("http://acme-corp.example/")),
+            ("/room/seats/1/name", json!("ALICE")),
+            (
+                "/room/seats/1/public_key",
+                f.json["claim"]["room"]["seats"][0]["public_key"].clone(),
+            ),
+            ("/allowed_files", json!(["../secret"])),
+            ("/allowed_files", json!([])),
+        ] {
+            let mut value = f.json.clone();
+            *value["claim"].pointer_mut(pointer).unwrap() = replacement;
+            f.write(&value);
+            assert!(select(&f.path).is_err(), "{pointer}");
+        }
         f.assert_no_start();
     }
 
