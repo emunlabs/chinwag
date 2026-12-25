@@ -10,7 +10,7 @@ use crate::{
     relay_policy::RelayPolicy,
 };
 use chinwag_claim::{
-    ClaimRequestUnsigned, Pr, SignedClaimRequest, encode_hex,
+    ClaimPolicy, ClaimRequestUnsigned, Pr, SignedClaimRequest, encode_hex,
     reply::{FreshReply, PreparedClaim},
 };
 use ed25519_dalek::VerifyingKey;
@@ -18,6 +18,7 @@ use iroh::{Endpoint, EndpointId, address_lookup::memory::MemoryLookup};
 use rand::{TryRngCore, rngs::OsRng};
 use serde::Serialize;
 use std::{
+    collections::BTreeSet,
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     sync::Arc,
@@ -30,14 +31,35 @@ mod lease;
 mod peer_transport;
 pub use peer_transport::PeerError;
 
-pub use lease::{LeaseError, WriteWitness};
+pub use lease::LeaseError;
 
-const ORIGIN: &str = "https://bootstrap.chinwag.sh/";
-const COORDINATOR: &str = "366eb665b85888a6b5f265d340b29d0623c6c92c96e6c0746c7b4554b5949919";
-const A: &str = "63e44fbb5054e0730793b2be61daf203b912c7cc5777f86ebbfe5f73b096c3d0";
-const B: &str = "df7676a8680f06f1cddb51a793be9a07a0d022638cb25ebe681dd42328867931";
-pub const CLAIM_FILE: &str = "crates/chinwag-seed/src/main.rs";
-const FILE: &str = CLAIM_FILE;
+/// Logical slot used by the private lease clock/session check. This is never
+/// used to select a workspace path. See ClaimService::allowed_files.
+pub const CLAIM_FILE: &str = "PR-01";
+
+/// A live lease narrowed to the exact file authorized for this write attempt.
+pub struct WriteWitness<'a> {
+    lease: lease::WriteWitness<'a>,
+    file: &'a str,
+}
+
+impl WriteWitness<'_> {
+    pub fn validate(&self, path: &Path) -> Result<(), LeaseError> {
+        self.lease.validate(self.slot(path)?)
+    }
+
+    #[cfg(test)]
+    fn validate_at(&self, path: &Path, wall: u64, now: Instant) -> Result<(), LeaseError> {
+        self.lease.validate_at(self.slot(path)?, wall, now)
+    }
+
+    fn slot(&self, path: &Path) -> Result<&'static Path, LeaseError> {
+        if path.as_os_str() != self.file {
+            return Err(LeaseError::Path);
+        }
+        Ok(Path::new(CLAIM_FILE))
+    }
+}
 
 /// Supplied by the process operator, never by tool arguments.
 pub struct ClaimOperatorConfig {
@@ -45,6 +67,13 @@ pub struct ClaimOperatorConfig {
     pub journal_directory: PathBuf,
     pub lan_ipv4: Ipv4Addr,
     pub policy: Arc<RelayPolicy>,
+    /// Full roster including the local seat. Each transport pins one selected peer.
+    pub admitted: Vec<EndpointId>,
+    pub local: EndpointId,
+    pub peer: EndpointId,
+    pub coordinator: EndpointId,
+    pub origin: String,
+    pub allowed_files: Vec<String>,
 }
 
 /// Reports are observations, never a lease or file-write capability.
@@ -88,6 +117,7 @@ pub struct ClaimService {
     identity: Identity,
     client: RoomClient,
     peer: EndpointId,
+    allowed_files: Vec<String>,
     lan: Ipv4Addr,
     /// Pinned coordinator key bytes. Receipt checks use this, not a caller argument.
     coordinator: [u8; 32],
@@ -106,41 +136,87 @@ pub struct ClaimService {
     test_observed: Option<String>,
 }
 
-fn genesis_opposite(own_public_hex: &str) -> Result<EndpointId, ClaimTaskError> {
-    match own_public_hex {
-        A => B,
-        B => A,
-        _ => return Err(ClaimTaskError::Identity),
+impl ClaimOperatorConfig {
+    /// Shared admission check for claim and receive operators, before any
+    /// journal, guard, or network activity.
+    pub fn validate_room(
+        admitted: &[EndpointId],
+        local: EndpointId,
+        peer: EndpointId,
+        coordinator: EndpointId,
+        origin: &str,
+    ) -> Result<(), ClaimTaskError> {
+        super::clean_origin(origin).map_err(|_| ClaimTaskError::Configuration)?;
+        let seats: BTreeSet<_> = admitted.iter().copied().collect();
+        if seats.len() < 2
+            || seats.len() != admitted.len()
+            || local == peer
+            || !seats.contains(&local)
+            || !seats.contains(&peer)
+            || seats.contains(&coordinator)
+            || seats.iter().chain([&coordinator]).any(|key| {
+                !VerifyingKey::from_bytes(key.as_bytes()).is_ok_and(|key| !key.is_weak())
+            })
+        {
+            return Err(ClaimTaskError::Configuration);
+        }
+        Ok(())
     }
-    .parse()
-    .map_err(|_| ClaimTaskError::Configuration)
+
+    /// Canonical order is part of the signed claim. Never deduplicate invalid input.
+    pub fn validate(&mut self) -> Result<(), ClaimTaskError> {
+        Self::validate_room(
+            &self.admitted,
+            self.local,
+            self.peer,
+            self.coordinator,
+            &self.origin,
+        )?;
+        LanInterfaces::new(vec![self.lan_ipv4]).map_err(|_| ClaimTaskError::Configuration)?;
+        self.allowed_files.sort();
+        let mut policy = ClaimPolicy::default();
+        for file in &self.allowed_files {
+            policy
+                .allow(Pr::Pr01, file)
+                .map_err(|_| ClaimTaskError::Configuration)?;
+        }
+        policy
+            .authorize(Pr::Pr01, &self.allowed_files)
+            .map_err(|_| ClaimTaskError::Configuration)
+    }
 }
 
 impl ClaimService {
     /// No sockets are opened here. Corrupt stored originals fail before any
     /// room startup, and valid occupied slots are read without a new room.
-    pub fn open(config: ClaimOperatorConfig) -> Result<Self, ClaimTaskError> {
+    pub fn open(mut config: ClaimOperatorConfig) -> Result<Self, ClaimTaskError> {
+        config.validate()?;
         let identity = Identity::from_ssh_signing_file(&config.key_path)
             .map_err(|_| ClaimTaskError::Identity)?;
-        let actor = encode_hex(&identity.ssh_public_bytes());
-        let peer = genesis_opposite(&actor)?;
-        let coordinator: EndpointId = COORDINATOR
-            .parse()
-            .map_err(|_| ClaimTaskError::Configuration)?;
-        let coordinator_bytes = *coordinator.as_bytes();
-        let binding = AttemptBinding::new(ORIGIN, identity.ssh_public_bytes(), coordinator_bytes)?;
+        if identity.endpoint_id() != config.local {
+            return Err(ClaimTaskError::Identity);
+        }
+        let coordinator_bytes = *config.coordinator.as_bytes();
+        let binding = AttemptBinding::new(
+            &config.origin,
+            identity.ssh_public_bytes(),
+            coordinator_bytes,
+        )?;
         let journal = AttemptJournal::open(&config.journal_directory, binding)?;
         if let Some(attempt) = journal.load()? {
+            if attempt.prepared().signed().request.files != config.allowed_files {
+                return Err(ClaimTaskError::Configuration);
+            }
             journal.stored_outcome(&attempt)?;
         }
-        LanInterfaces::new(vec![config.lan_ipv4]).map_err(|_| ClaimTaskError::Configuration)?;
-        let client = RoomClient::new(ORIGIN, coordinator, config.policy)
+        let client = RoomClient::new(&config.origin, config.coordinator, config.policy)
             .map_err(|_| ClaimTaskError::Configuration)?;
         Ok(Self {
             journal,
             identity,
             client,
-            peer,
+            peer: config.peer,
+            allowed_files: config.allowed_files,
             lan: config.lan_ipv4,
             coordinator: coordinator_bytes,
             endpoint: None,
@@ -205,9 +281,21 @@ impl ClaimService {
         self.submit_empty(Some(&session)).await
     }
 
+    pub fn allowed_files(&self) -> &[String] {
+        &self.allowed_files
+    }
+
     /// Borrow the current process lease for one path check. Does not clear it.
     pub fn authorize_local_write(&self, path: &Path) -> Result<WriteWitness<'_>, LeaseError> {
-        let witness = WriteWitness::from_service(self);
+        let file = self
+            .allowed_files
+            .iter()
+            .find(|file| path.as_os_str() == file.as_str())
+            .ok_or(LeaseError::Path)?;
+        let witness = WriteWitness {
+            lease: lease::WriteWitness::from_service(self),
+            file,
+        };
         witness.validate(path)?;
         Ok(witness)
     }
@@ -319,7 +407,7 @@ impl ClaimService {
                 session: session.to_owned(),
                 nonce: random_id()?,
                 pr: Pr::Pr01,
-                files: vec![FILE.into()],
+                files: self.allowed_files.clone(),
                 expected_revision: 0,
                 issued,
                 expiry: issued.checked_add(60).ok_or(ClaimTaskError::Prepare)?,
@@ -379,7 +467,7 @@ impl ClaimService {
         if request.pr != Pr::Pr01 || receipt.pr != Pr::Pr01 {
             return;
         }
-        if !sole_claim_file(&request.files) || !sole_claim_file(&receipt.files) {
+        if request.files != self.allowed_files || receipt.files != self.allowed_files {
             return;
         }
         if request.session != observed_session || receipt.session != observed_session {
@@ -448,10 +536,6 @@ impl ClaimService {
         }
         self.endpoint = None;
     }
-}
-
-fn sole_claim_file(files: &[String]) -> bool {
-    files.len() == 1 && files[0] == CLAIM_FILE
 }
 
 fn random_id() -> Result<String, ClaimTaskError> {

@@ -1,5 +1,5 @@
-//! Operator-only Architect receive phase. No claim service, agent dispatch,
-//! retry, or seal. Do not run beside an Architect claim endpoint. A private
+//! Operator-only bundle receive phase. No claim service, agent dispatch,
+//! retry, or seal. Do not run beside a claim endpoint for the same seat. A private
 //! control file only ends the network phase; it cannot prove sender acceptance.
 //! Deadlines are cooperative and do not preempt synchronous filesystem work.
 
@@ -38,10 +38,6 @@ use std::{
 };
 use tokio::time::{Instant, sleep_until, timeout_at};
 
-const BUILDER: &str = "df7676a8680f06f1cddb51a793be9a07a0d022638cb25ebe681dd42328867931";
-const ARCHITECT: &str = "63e44fbb5054e0730793b2be61daf203b912c7cc5777f86ebbfe5f73b096c3d0";
-const COORDINATOR: &str = "366eb665b85888a6b5f265d340b29d0623c6c92c96e6c0746c7b4554b5949919";
-const ORIGIN: &str = "https://bootstrap.chinwag.sh";
 const CONFIG_LIMIT: usize = 16 * 1024;
 const MARKER: &str = "receiver-attempt.json";
 const CONTROL: &str = "finish-network";
@@ -51,7 +47,7 @@ const FINISH: &[u8] = b"finish-network\n";
 pub enum Error {
     #[error("receiver operator configuration rejected")]
     Configuration,
-    #[error("receiver own identity is unavailable or not the Architect")]
+    #[error("receiver own identity is unavailable or does not match the selected seat")]
     Identity,
     #[error("receiver original guard unavailable; preserve it, do not retry")]
     Guard,
@@ -74,6 +70,7 @@ pub enum Error {
 struct Config {
     schema: String,
     relay: crate::relay_config::RelaySelection,
+    room: crate::five_host::RoomConfig,
     own_key: PathBuf,
     lan_ipv4: Ipv4Addr,
     run: String,
@@ -93,6 +90,7 @@ struct Config {
 struct Selected {
     config: Config,
     candidate: GitCandidate,
+    local: EndpointId,
     peer: EndpointId,
     policy: Arc<RelayPolicy>,
 }
@@ -105,12 +103,12 @@ fn select(path: &Path) -> Result<Selected, Error> {
     )
     .map_err(|_| Error::Configuration)?;
     let config: Config = serde_json::from_slice(&bytes).map_err(|_| Error::Configuration)?;
-    if config.schema != "chinwag-architect-receive/v3" {
+    if config.schema != "chinwag-receiver/v4" {
         return Err(Error::Configuration);
     }
     let policy = config.relay.resolve().map_err(|_| Error::Configuration)?;
     run_id(&config.run).map_err(|_| Error::Configuration)?;
-    let peer: EndpointId = BUILDER.parse().map_err(|_| Error::Configuration)?;
+    let (local, peer) = config.room.pins().map_err(|_| Error::Configuration)?;
     let candidate = GitCandidate::new(&config.oid, &config.tree, *peer.as_bytes())
         .map_err(|_| Error::Configuration)?;
     LanInterfaces::new(vec![config.lan_ipv4]).map_err(|_| Error::Configuration)?;
@@ -160,6 +158,7 @@ fn select(path: &Path) -> Result<Selected, Error> {
     Ok(Selected {
         config,
         candidate,
+        local,
         peer,
         policy,
     })
@@ -169,6 +168,7 @@ fn select(path: &Path) -> Result<Selected, Error> {
 #[serde(deny_unknown_fields)]
 struct Marker {
     schema: String,
+    peer: EndpointId,
     run: String,
     oid: String,
     tree: String,
@@ -176,19 +176,20 @@ struct Marker {
 impl Marker {
     fn new(selected: &Selected) -> Self {
         Self {
-            schema: "chinwag-architect-original/v1".into(),
+            schema: "chinwag-receiver-original/v2".into(),
+            peer: selected.peer,
             run: selected.config.run.clone(),
             oid: selected.candidate.oid().into(),
             tree: selected.candidate.tree().into(),
         }
     }
     fn validate(&self) -> Result<(), Error> {
-        if self.schema != "chinwag-architect-original/v1" {
+        if self.schema != "chinwag-receiver-original/v2" {
             return Err(Error::Guard);
         }
         run_id(&self.run).map_err(|_| Error::Guard)?;
-        let peer: EndpointId = BUILDER.parse().map_err(|_| Error::Guard)?;
-        GitCandidate::new(&self.oid, &self.tree, *peer.as_bytes()).map_err(|_| Error::Guard)?;
+        GitCandidate::new(&self.oid, &self.tree, *self.peer.as_bytes())
+            .map_err(|_| Error::Guard)?;
         Ok(())
     }
 }
@@ -381,8 +382,8 @@ async fn network(
     let (plane, room, saved) = (&mut live.plane, &mut live.room, &mut live.saved);
     let book = MemoryLookup::new();
     let client = RoomClient::new(
-        ORIGIN,
-        COORDINATOR.parse().map_err(|_| Error::Configuration)?,
+        &config.room.origin,
+        config.room.coordinator,
         Arc::clone(&selected.policy),
     )
     .map_err(|_| Error::Configuration)?;
@@ -566,11 +567,7 @@ pub async fn receive(path: &Path) -> Result<(), Error> {
     let selected = select(path)?;
     let identity =
         Identity::from_ssh_signing_file(&selected.config.own_key).map_err(|_| Error::Identity)?;
-    if identity.endpoint_id()
-        != ARCHITECT
-            .parse::<EndpointId>()
-            .map_err(|_| Error::Configuration)?
-    {
+    if identity.endpoint_id() != selected.local {
         return Err(Error::Identity);
     }
     let guard = Guard::arm(&selected)?;
@@ -621,7 +618,7 @@ pub async fn receive(path: &Path) -> Result<(), Error> {
         (Ok(_), Err(error)) => Err(error),
         (Ok(observed), Ok(())) => offline(&selected, &guard, observed, &mut phase).await,
     };
-    let note = json!({"schema":"chinwag-architect-finish/v1","run":selected.config.run,
+    let note = json!({"schema":"chinwag-receiver-finish/v1","run":selected.config.run,
         "phase":phase,"local_result":if result.is_ok() { "received_git_and_Cargo_checked" } else { "failed_preserve_original" },
         "owned_plane_shutdown_observed":if plane_returned { Some(cleanup_ok) } else { None },
         "room_close_attempted":room_close_attempted,"error":result.as_ref().err().map(ToString::to_string),
