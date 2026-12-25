@@ -957,7 +957,7 @@ mod tests {
             workflow_commit: [3; 20],
             run_id: 100,
             run_attempt: 1,
-            initiating_instance: "WORKHORSE#test-instance-1234".into(),
+            initiating_instance: "BUILD-1#test-instance-1234".into(),
             intent_digest: [4; 32],
             command_profile_sha256: [5; 32],
             delivery_profile_sha256: [6; 32],

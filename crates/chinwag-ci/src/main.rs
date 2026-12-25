@@ -89,10 +89,10 @@ async fn async_main(args: Vec<std::ffi::OsString>) {
                 .map_err(|_| ()),
             None => Err(()),
         },
-        [_, action, config] if action == "serve-studio" => {
+        [_, action, config] if action == "serve-archive-acu" => {
             owner_result(
                 chinwag_ci::owner_supervisor::run(
-                    chinwag_ci::owner_supervisor::OwnerKind::Studio,
+                    chinwag_ci::owner_supervisor::OwnerKind::ArchiveAcu,
                     config.as_ref(),
                 )
                 .await,
@@ -102,8 +102,8 @@ async fn async_main(args: Vec<std::ffi::OsString>) {
         [_, action, config] if action == "__ci-owned-root" => {
             runtime_result(chinwag_ci::runtime::serve_root(config.as_ref()).await).await
         }
-        [_, action, config] if action == "__ci-owned-studio" => {
-            chinwag_ci::runtime::serve_studio(config.as_ref())
+        [_, action, config] if action == "__ci-owned-archive-acu" => {
+            chinwag_ci::runtime::serve_archive_acu(config.as_ref())
                 .await
                 .map_err(|_| ())
         }
@@ -133,7 +133,7 @@ async fn async_main(args: Vec<std::ffi::OsString>) {
         }
         _ => {
             eprintln!(
-                "usage: chinwag-ci --version|-V; owner-init|owner-verify CONFIG PUBLIC; policy-sign CONFIG PUBLIC SPEC OUTPUT; serve-root|serve-studio|runner|agent-init CONFIG; agent-read PIPE_DIRECTORY SCOPE_SHA256"
+                "usage: chinwag-ci --version|-V; owner-init|owner-verify CONFIG PUBLIC; policy-sign CONFIG PUBLIC SPEC OUTPUT; serve-root|serve-archive-acu|runner|agent-init CONFIG; agent-read PIPE_DIRECTORY SCOPE_SHA256"
             );
             std::process::exit(2)
         }

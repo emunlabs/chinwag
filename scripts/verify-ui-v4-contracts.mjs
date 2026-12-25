@@ -31,13 +31,8 @@ const forbiddenSubstrings = [
   "bbs" + "+",
   "cp-" + "omp",
   "a." + "509",
-  "gemini" + "-pm",
-  "work" + "horse",
-  "alis" + "tair",
-  "eagle" + "-eye",
-  "house" + "keeping",
-  "infra" + "jr",
-  "mac " + "studio",
+  ...JSON.parse(fs.readFileSync(path.join(repoRoot, "ADR/adr-registry.toml"), "utf8")
+    .match(/^ui_denied_terms = (\[.*\])$/m)[1]),
   "prod_",
   "price_1",
 ];
@@ -850,7 +845,7 @@ assert.equal(
   "Memory card must render Saved: 1-line notice",
 );
 
-// 1. Cold/unverified bootstrap fails closed (`authorized: false`, `"Needs sign-in · pauses at 0 Cr"`) on github, linear, and slack (`ALISTAIR-R3-1`)
+// 1. Cold/unverified bootstrap fails closed (`authorized: false`, `"Needs sign-in · pauses at 0 Cr"`) on github, linear, and slack (`review-R3-1`)
 for (const sid of ["github", "linear", "slack"]) {
   const coldSurf = T.state.data.delivery2.sync_radar.surfaces.find((s) => s.id === sid);
   assert.ok(coldSurf, `cold bootstrap must include ${sid}`);
@@ -1071,7 +1066,7 @@ T.applyRouteFromLocation();
 assert.equal(docEl.getAttribute("data-rail"), "expanded", "Closing overlay review sheet must restore expanded rail");
 stubWindow.innerWidth = 1440;
 
-// Suite J: Round-2 Tribunal Regression Ratchets (ALISTAIR-1/4 + ARCHITECT-1/3/4/5/6/9/10/11/12)
+// Suite J: Round-2 Tribunal Regression Ratchets (review-1/4 + ARCHITECT-1/3/4/5/6/9/10/11/12)
 // J1: Outbound URL allowlist neutralizes javascript: and external OAuth phishing links
 assert.equal(T.safeChinwagOutboundUrl("javascript:alert(1)"), "https://chinwag.sh/open");
 assert.equal(T.safeChinwagOutboundUrl("https://evil.example/oauth-phish"), "https://chinwag.sh/open");
@@ -1681,7 +1676,7 @@ for (const fn of finishWaveB) fn();
 await pCollapse;
 assert.equal(mRail.dataset.railAnimating, undefined, "Active animation B finishing clears dataset.railAnimating");
 
-// K5: Open-redirect query/fragment schemes + WHATWG backslash/userinfo/encoded-slash tricks are neutralized (`ALISTAIR-R3-3`)
+// K5: Open-redirect query/fragment schemes + WHATWG backslash/userinfo/encoded-slash tricks are neutralized (`review-R3-3`)
 for (const badUrl of [
   "https://chinwag.sh/open?next=https://evil.example/phish",
   "https://chinwag.sh/pricing?redirect=//evil.example",

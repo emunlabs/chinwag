@@ -81,6 +81,8 @@ pub struct AgentConfiguration {
     pub parent_instance: String,
     pub parent_public_key: [u8; 32],
     pub repository: String,
+    pub room: String,
+    pub task_id: String,
     pub source_commit: String,
     pub source_tree: String,
     pub workflow_ref: String,
@@ -95,6 +97,41 @@ pub struct AgentConfiguration {
     pub reader_executable: PathBuf,
     pub reader_executable_sha256: [u8; 32],
 }
+fn scope_label(label: &str) -> bool {
+    (1..=128).contains(&label.len())
+        && label.as_bytes()[0].is_ascii_alphanumeric()
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+fn configured_workflow(repository: &str, workflow: &str) -> bool {
+    intent::valid_repository(repository)
+        && intent::valid_workflow(workflow, repository)
+        && workflow.starts_with(&format!(
+            "{repository}/.github/workflows/chinwag-core-ci-and-merge.yml@refs/heads/"
+        ))
+}
+
+#[cfg(test)]
+#[test]
+fn customer_workflow_is_bound_to_the_configured_repository_and_branch() {
+    let good = "acme/widget/.github/workflows/chinwag-core-ci-and-merge.yml@refs/heads/review/42";
+    assert!(scope_label("ACME-42"));
+    assert!(!scope_label(""));
+    assert!(!scope_label("bad/task"));
+    assert!(configured_workflow("acme/widget", good));
+    assert!(!configured_workflow("other/widget", good));
+    for bad in ["acme/..", "acme/widget/other", "/widget", "bad repo/widget"] {
+        assert!(!configured_workflow(bad, &good.replace("acme/widget", bad)));
+    }
+    for bad in ["", "../main", "main.lock", "/main"] {
+        assert!(!configured_workflow(
+            "acme/widget",
+            &good.replace("review/42", bad)
+        ));
+    }
+}
+
 impl AgentConfiguration {
     fn digest(&self) -> Result<[u8; 32], IdleAgentError> {
         Ok(hash(&json(self)?))
@@ -104,7 +141,9 @@ impl AgentConfiguration {
         if self.version != 1
             || !intent::qualified_instance(&self.parent_instance)
             || self.parent_public_key == [0; 32]
-            || self.repository != "emunlabs/chinwag"
+            || !configured_workflow(&self.repository, &self.workflow_ref)
+            || !self.room.strip_prefix('#').is_some_and(scope_label)
+            || !scope_label(&self.task_id)
             || !intent::canonical_hex(&self.source_commit, 20)
             || !intent::canonical_hex(&self.source_tree, 20)
             || !intent::canonical_hex(&self.nonce, 32)
@@ -113,9 +152,6 @@ impl AgentConfiguration {
             || self.generation == 0
             || self.expires_unix <= now
             || self.expires_unix > now + 3600
-            || !self.workflow_ref.starts_with(
-                "emunlabs/chinwag/.github/workflows/chinwag-core-ci-and-merge.yml@refs/heads/",
-            )
         {
             return Err(IdleAgentError::Refused);
         }
@@ -451,8 +487,8 @@ fn binding(
         || idle.actual_output_tokens == 0
         || q.plan.scope.instance != idle.initiating_instance
         || q.plan.scope.public_key != c.parent_public_key
-        || q.plan.scope.task_id != "CHWG-CI-IDLE-WAKE"
-        || q.plan.scope.room != "#eng"
+        || q.plan.scope.task_id != c.task_id
+        || q.plan.scope.room != c.room
         || r.initiating_instance != idle.initiating_instance
         || r.spec.recipient_instance != idle.initiating_instance
         || r.spec.repository != c.repository
