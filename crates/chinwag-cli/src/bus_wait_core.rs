@@ -75,12 +75,12 @@ pub struct Cursor {
     pub completed_recent_digests: Vec<Witness>,
     pub completed_deliveries: Vec<Completed>,
 }
-impl WaitTrust<'_> {
-    pub fn accepts(self, message: &BusMessage, now: u64) -> bool {
+impl WaitTrust {
+    pub fn accepts(&self, message: &BusMessage, now: u64) -> bool {
         match self {
             Self::Legacy(_) => verify_original(message).is_ok(),
             Self::Pqc(trust, policy) => {
-                crate::bus_v4::verify_bus_message_policy(message, &trust.roster, policy, now)
+                crate::bus_v4::verify_bus_message_policy(message, &trust.roster, *policy, now)
                     .is_ok()
             }
         }

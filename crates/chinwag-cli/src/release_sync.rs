@@ -3122,7 +3122,7 @@ struct ReleaseSigner {
 impl ReleaseSigner {
     // Check custody, roster membership and signed installation receipts before
     // staging, uploading, or replacing any artifact.
-    fn configured(repo: &Path, git_commit: &str) -> Result<Option<Self>, ReleaseSyncError> {
+    fn configured(repo: &Path) -> Result<Option<Self>, ReleaseSyncError> {
         let Some(policy) = release_policy()? else {
             return Ok(None);
         };
@@ -3150,8 +3150,11 @@ impl ReleaseSigner {
                 .map_err(|_| missing("CHINWAG_RELEASE_COHORT"))?;
             let required_host_seats: BTreeMap<String, String> =
                 serde_json::from_str(&cohort).map_err(|_| missing("CHINWAG_RELEASE_COHORT"))?;
+            // Receipts prove the cohort already runs a PQC-capable release.
+            // The new artifact cannot have installation receipts yet.
             let gate = ReleaseTransitionGate {
-                target_release_sha: git_commit.into(),
+                target_release_sha: std::env::var("CHINWAG_RELEASE_TRANSITION_SHA")
+                    .map_err(|_| missing("CHINWAG_RELEASE_TRANSITION_SHA"))?,
                 required_host_seats,
             };
             let journal = crate::bus_wait_journal::snapshot(repo)
@@ -3257,7 +3260,9 @@ fn verify_release_built_message_with_roots(
         .verify_strict(payload.as_bytes(), &signature)
         .map_err(|_| ReleaseSyncError::SignatureInvalid)?;
 
-    if let Some(policy) = release_policy()?
+    let policy =
+        release_policy()?.or_else(|| PqcTrust::configured().then_some(BusV4Policy::DualTransition));
+    if let Some(policy) = policy
         && (policy == BusV4Policy::StrictPqcOnly
             || msg.sig_version.is_some()
             || msg.sender_key_id_mldsa65.is_some()
@@ -3867,7 +3872,7 @@ fn publish_release_inner(
         None => resolve_git_commit_and_epoch(req.repo_root)?,
     };
 
-    let pqc = ReleaseSigner::configured(req.repo_root, &git_commit)?;
+    let pqc = ReleaseSigner::configured(req.repo_root)?;
 
     // Fast pre-flight monotonic check under the cross-process lock before staging/uploading.
     {
@@ -5189,10 +5194,55 @@ mod tests {
     }
 
     #[test]
+    fn trust_only_receiver_rejects_invalid_v4_without_enabling_publication() {
+        use crate::bus_v4::{PolicyCases, emit_dual_signed_release_built, run_policy_cases};
+        let Some(dir) = run_policy_cases(PolicyCases::Receiver) else {
+            return;
+        };
+        assert!(PqcTrust::configured());
+        assert!(release_policy().unwrap().is_none());
+        assert!(ReleaseSigner::configured(&dir).unwrap().is_none());
+        let key = iroh::SecretKey::generate();
+        let table = [("INFRAJR", *key.public().as_bytes())];
+        let roots = ReleaseTrustRoots {
+            seat_pubkeys: &table,
+            allowed_signers: ALLOWED_RELEASE_SIGNERS,
+        };
+        let seed = MlDsa65Seed::load_from_0600_file_nofollow(&dir.join("bus.seed")).unwrap();
+        let mut msg = emit_dual_signed_release_built(
+            1,
+            now_unix_secs(),
+            "fixture",
+            "INFRAJR#fixture",
+            "studio",
+            "525acf5de04899824bf55fffcab561247ba94e1c",
+            &key,
+            &seed,
+        )
+        .unwrap();
+        verify_release_built_message_with_roots(&msg, &roots).unwrap();
+        let sig = msg.signature_mldsa65_b64url.as_mut().unwrap();
+        let replacement = if sig.starts_with('A') { "B" } else { "A" };
+        sig.replace_range(..1, replacement);
+        assert_eq!(
+            verify_release_built_message_with_roots(&msg, &roots),
+            Err(ReleaseSyncError::SignatureInvalid)
+        );
+        msg.signature_mldsa65_b64url = None;
+        assert_eq!(
+            verify_release_built_message_with_roots(&msg, &roots),
+            Err(ReleaseSyncError::SignatureInvalid)
+        );
+        msg.sender_key_id_mldsa65 = None;
+        msg.sig_version = None;
+        verify_release_built_message_with_roots(&msg, &roots).unwrap();
+    }
+
+    #[test]
     fn real_publisher_preserves_legacy_manifest_and_enforces_release_policy() {
         use crate::bus_v4::{BUS_SIG_V4_DOMAIN, run_policy_cases, sign_bus_message_v4};
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-        let Some(dir) = run_policy_cases("CHINWAG_RELEASE_SIG_POLICY") else {
+        let Some(dir) = run_policy_cases(crate::bus_v4::PolicyCases::Publisher) else {
             return;
         };
         let strict = release_policy().unwrap() == Some(BusV4Policy::StrictPqcOnly);
@@ -5209,7 +5259,7 @@ mod tests {
         };
         let store = InMemoryArtifactStore::new();
         let actor = "INFRAJR#5b7a79c5635207d8287ece79686f4ec2";
-        let commit = "525acf5de04899824bf55fffcab561247ba94e1c";
+        let commit = "e3066b482cece10f1f60e539b80c1daef743b9fc";
         let request = || PublishReleaseRequest {
             home_dir: &home,
             repo_root: &repo,
@@ -5237,24 +5287,41 @@ mod tests {
         seed.write_new_0600_file_nofollow(&home.join("publisher.seed"))
             .unwrap();
         if strict {
+            let Ok(transition) = std::env::var("CHINWAG_RELEASE_TRANSITION_SHA") else {
+                assert_eq!(
+                    held(),
+                    ReleaseSyncError::SigningIdentityUnavailable("CHINWAG_RELEASE_TRANSITION_SHA")
+                );
+                assert!(store.blobs.lock().unwrap().is_empty());
+                return;
+            };
+            assert_ne!(transition, commit);
             assert_eq!(
                 held(),
                 ReleaseSyncError::SigningIdentityUnavailable("strict_pqc cohort not ready")
             );
-            let mut receipt = sign_structured_bus_message(
-                &ActorAddress::parse(actor).unwrap(),
-                "#all",
-                None,
-                format!("event=RELEASE_INSTALLED\nhost=studio\nrelease_sha={commit}"),
-                &key,
+            let write_receipt = |installed: &str| {
+                let mut receipt = sign_structured_bus_message(
+                    &ActorAddress::parse(actor).unwrap(),
+                    "#all",
+                    None,
+                    format!("event=RELEASE_INSTALLED\nhost=studio\nrelease_sha={installed}"),
+                    &key,
+                );
+                receipt.seq = 1;
+                sign_bus_message_v4(&mut receipt, &seed).unwrap();
+                fs::write(
+                    repo.join(".chinwag/bus/messages.jsonl"),
+                    format!("{}\n", serde_json::to_string(&receipt).unwrap()),
+                )
+                .unwrap();
+            };
+            write_receipt(commit);
+            assert_eq!(
+                held(),
+                ReleaseSyncError::SigningIdentityUnavailable("strict_pqc cohort not ready")
             );
-            receipt.seq = 1;
-            sign_bus_message_v4(&mut receipt, &seed).unwrap();
-            fs::write(
-                repo.join(".chinwag/bus/messages.jsonl"),
-                format!("{}\n", serde_json::to_string(&receipt).unwrap()),
-            )
-            .unwrap();
+            write_receipt(&transition);
         }
         assert!(store.blobs.lock().unwrap().is_empty());
         let mut wire = vec![];
@@ -5269,6 +5336,7 @@ mod tests {
             Some(&key),
         )
         .unwrap();
+        assert_eq!(outcome.manifest.git_commit, commit);
         assert_eq!(
             wire,
             serde_json::to_vec(&outcome.release_built_message).unwrap()
@@ -5329,7 +5397,7 @@ mod tests {
             outcome.manifest
         );
         let mut bad = message.clone();
-        bad.body = bad.body.replacen("525acf5d", "425acf5d", 1);
+        bad.body = bad.body.replacen("e3066b48", "f3066b48", 1);
         assert_eq!(
             verify_release_built_message_with_roots(&bad, &roots),
             Err(ReleaseSyncError::SignatureInvalid)

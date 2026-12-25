@@ -117,11 +117,29 @@ duckdb_api! {
     duckdb_free: unsafe extern "C" fn(*mut c_void),
 }
 
+// Never give dyld a leaf name that it could resolve in the working directory.
+fn duckdb_candidates() -> impl Iterator<Item = PathBuf> {
+    let adjacent = std::env::current_exe()
+        .ok()
+        .filter(|exe| exe.is_absolute())
+        .map(|exe| exe.with_file_name("libduckdb.dylib"));
+    let candidates = [
+        "/opt/homebrew/opt/duckdb/lib/libduckdb.dylib",
+        "/opt/homebrew/lib/libduckdb.dylib",
+        "/usr/local/opt/duckdb/lib/libduckdb.dylib",
+        "/usr/local/lib/libduckdb.dylib",
+        #[cfg(not(target_vendor = "apple"))]
+        "libduckdb.so",
+    ];
+    adjacent.into_iter().chain(candidates.map(PathBuf::from))
+}
+
 fn load_duckdb() -> Result<DuckDbApi, String> {
     if let Some(path) = std::env::var_os("CHINWAG_DUCKDB_LIB") {
-        // A bare relative name must not trigger the loader's fallback search.
-        let path = std::path::absolute(path)
-            .map_err(|e| format!("cannot resolve CHINWAG_DUCKDB_LIB: {e}"))?;
+        let path = PathBuf::from(path);
+        if !path.is_absolute() {
+            return Err("CHINWAG_DUCKDB_LIB must be an absolute path".into());
+        }
         if !path.is_file() {
             return Err(format!(
                 "CHINWAG_DUCKDB_LIB must point to a DuckDB library file: {}",
@@ -131,20 +149,8 @@ fn load_duckdb() -> Result<DuckDbApi, String> {
         return DuckDbApi::load(&path)
             .map_err(|e| format!("cannot load CHINWAG_DUCKDB_LIB {}: {e}", path.display()));
     }
-    let adjacent = std::env::current_exe()
-        .ok()
-        .map(|exe| exe.with_file_name("libduckdb.dylib"));
-    let candidates = [
-        "/opt/homebrew/opt/duckdb/lib/libduckdb.dylib",
-        "/opt/homebrew/lib/libduckdb.dylib",
-        "/usr/local/opt/duckdb/lib/libduckdb.dylib",
-        "/usr/local/lib/libduckdb.dylib",
-        "libduckdb.dylib",
-        #[cfg(not(target_vendor = "apple"))]
-        "libduckdb.so",
-    ];
     let mut errors = Vec::new();
-    for path in adjacent.into_iter().chain(candidates.map(PathBuf::from)) {
+    for path in duckdb_candidates() {
         match DuckDbApi::load(&path) {
             Ok(api) => return Ok(api),
             Err(error) => errors.push(format!("{}: {error}", path.display())),
@@ -285,4 +291,67 @@ fn missing_override_fails_closed_even_with_system_duckdb() {
             .unwrap()
             .success()
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn apple_candidates_and_override_never_search_the_working_directory() {
+    use std::{fs, process::Command};
+    const CHILD: &str = "CHINWAG_TEST_DUCKDB_CHILD";
+    if let Ok(case) = std::env::var(CHILD) {
+        let candidates = duckdb_candidates().collect::<Vec<_>>();
+        assert!(!candidates.is_empty() && candidates.iter().all(|p| p.is_absolute()));
+        let result = load_duckdb();
+        match case.as_str() {
+            "relative" => assert_eq!(
+                result.err().as_deref(),
+                Some("CHINWAG_DUCKDB_LIB must be an absolute path")
+            ),
+            "absolute" => assert!(result.err().unwrap().contains("duckdb_open")),
+            "default" => (), // A system installation is optional.
+            _ => unreachable!(),
+        }
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("duckdb-decoy-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let decoy = dir.join("libduckdb.dylib");
+    // An empty dylib is loadable but exports no DuckDB functions. Trace the
+    // actual load, even if symbol lookup immediately closes the handle.
+    assert!(
+        Command::new("cc")
+            .args(["-dynamiclib", "-x", "c", "/dev/null", "-o"])
+            .arg(&decoy)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for case in ["absolute", "relative", "default"] {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .current_dir(&dir)
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, case)
+            .env("DYLD_PRINT_LIBRARIES", "1")
+            .env_remove("CHINWAG_DUCKDB_LIB");
+        if case == "relative" {
+            child.env("CHINWAG_DUCKDB_LIB", "libduckdb.dylib");
+        } else if case == "absolute" {
+            child.env("CHINWAG_DUCKDB_LIB", &decoy);
+        }
+        let output = child.output().unwrap();
+        let trace = String::from_utf8_lossy(&output.stderr);
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && log.contains("1 passed"),
+            "{case}: {log} {trace}"
+        );
+        assert_eq!(
+            trace.contains(decoy.to_str().unwrap()),
+            case == "absolute",
+            "{case}: {trace}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
