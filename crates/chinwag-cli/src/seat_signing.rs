@@ -28,11 +28,156 @@
 //! No git hooks are involved. The commit trailer is requested through the seat
 //! brief plus the `CHINWAG_AGENT` environment variable.
 
+use crate::agent_instance::read_config_file;
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
-/// Brian's GitHub noreply address. Per-agent commits use it so GitHub can tie
-/// the signing keys uploaded under `spector-in-london` to the commit.
-pub const SIGNING_EMAIL: &str = "2736922+spector-in-london@users.noreply.github.com";
+/// Why no commit email could be chosen. There is no built-in default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SigningEmailError {
+    Unconfigured,
+    Invalid(&'static str),
+    ConfigRefused(&'static str),
+}
+
+impl fmt::Display for SigningEmailError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unconfigured => f.write_str(
+                "signing_email_unconfigured: set signing_email in ~/.chinwag/identity.toml or \
+                 under [seats.<SEAT>] in .chinwag/fleet.toml, or list git user.email with this \
+                 seat's key in .chinwag/allowed_signers",
+            ),
+            Self::Invalid(source) => write!(f, "signing_email_invalid: {source}"),
+            Self::ConfigRefused(source) => write!(f, "signing_email_config_refused: {source}"),
+        }
+    }
+}
+
+const IDENTITY_SOURCE: &str = "~/.chinwag/identity.toml";
+const FLEET_SOURCE: &str = ".chinwag/fleet.toml";
+
+fn valid_email(email: &str) -> bool {
+    email.len() <= 254
+        && email
+            .split_once('@')
+            .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty())
+        && email.matches('@').count() == 1
+        && !email.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '<' | '>' | ',')
+        })
+}
+
+fn read_table(
+    path: &Path,
+    operator_owned: bool,
+    source: &'static str,
+) -> Result<Option<toml::Table>, SigningEmailError> {
+    read_config_file(path, operator_owned)
+        .map_err(|_| SigningEmailError::ConfigRefused(source))?
+        .map(|raw| toml::from_str(&raw).map_err(|_| SigningEmailError::ConfigRefused(source)))
+        .transpose()
+}
+
+/// A present `signing_email` must be usable; a bad one never falls through to
+/// the next source.
+fn configured_email(
+    table: Option<&toml::Table>,
+    source: &'static str,
+) -> Result<Option<String>, SigningEmailError> {
+    let Some(value) = table.and_then(|table| table.get("signing_email")) else {
+        return Ok(None);
+    };
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|email| valid_email(email))
+        .map(|email| Some(email.to_owned()))
+        .ok_or(SigningEmailError::Invalid(source))
+}
+
+/// Commit email for `seat`: the seat's entry in `.chinwag/fleet.toml`, then the
+/// operator's `~/.chinwag/identity.toml`, then a git `user.email` that
+/// `.chinwag/allowed_signers` already lists with this seat's public key.
+pub fn resolve_signing_email(
+    seat: &str,
+    home: &Path,
+    repo_root: &Path,
+) -> Result<String, SigningEmailError> {
+    let slug = seat_slug(seat).ok_or(SigningEmailError::Unconfigured)?;
+    let fleet = read_table(&repo_root.join(".chinwag/fleet.toml"), false, FLEET_SOURCE)?;
+    let seat_entry = fleet
+        .as_ref()
+        .and_then(|doc| doc.get("seats")?.as_table())
+        .and_then(|seats| {
+            seats
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(&slug))
+        })
+        .and_then(|(_, entry)| entry.as_table());
+    if let Some(email) = configured_email(seat_entry, FLEET_SOURCE)? {
+        return Ok(email);
+    }
+
+    let identity = read_table(&home.join(".chinwag/identity.toml"), true, IDENTITY_SOURCE)?;
+    let nested = identity
+        .as_ref()
+        .and_then(|doc| doc.get("identity")?.as_table());
+    for table in [identity.as_ref(), nested] {
+        if let Some(email) = configured_email(table, IDENTITY_SOURCE)? {
+            return Ok(email);
+        }
+    }
+
+    git_user_email(home, repo_root)
+        .filter(|email| valid_email(email))
+        .filter(|email| allowed_signers_lists(repo_root, email, &key_paths(home, &slug).0))
+        .ok_or(SigningEmailError::Unconfigured)
+}
+
+/// Reads git's configured email from files only: the cleared environment keeps
+/// inherited `GIT_CONFIG_*` entries from supplying it.
+fn git_user_email(home: &Path, repo_root: &Path) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["config", "--get", "user.email"])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH")?)
+        .env("HOME", home)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8(output.stdout).ok())?
+        .map(|email| email.trim().to_owned())
+}
+
+/// True when one `allowed_signers` line names `email` exactly and carries the
+/// key in `public_key`.
+fn allowed_signers_lists(repo_root: &Path, email: &str, public_key: &Path) -> bool {
+    let read = |path: &Path| read_config_file(path, false).ok().flatten();
+    let (Some(signers), Some(public)) = (
+        read(&repo_root.join(".chinwag/allowed_signers")),
+        read(public_key),
+    ) else {
+        return false;
+    };
+    let key: Vec<&str> = public.split_whitespace().take(2).collect();
+    key.len() == 2
+        && signers.lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            let principals = fields.next().unwrap_or_default();
+            let rest: Vec<&str> = fields.collect();
+            !principals.starts_with('#')
+                && principals.split(',').any(|principal| principal == email)
+                && rest.windows(2).any(|pair| pair == key)
+        })
+}
 
 /// Number of `GIT_CONFIG_*` entries this module appends.
 const ENTRY_COUNT: u64 = 6;
@@ -90,9 +235,9 @@ fn key_paths(home: &Path, slug: &str) -> (PathBuf, PathBuf) {
 /// `GIT_CONFIG_KEY_i`/`VALUE_i` entries stay untouched; new entries start at
 /// index `existing_count` and `GIT_CONFIG_COUNT` is raised accordingly.
 ///
-/// Never panics and never reads key contents: it only checks that the key
-/// files exist. Missing keys, a bad seat name or an unparsable existing count
-/// produce no environment and a warning.
+/// Never panics and never reads the private key: it only checks that the file
+/// exists. Missing keys, a bad seat name, an unparsable existing count or an
+/// unresolved signing email produce no environment and a warning.
 #[must_use]
 pub fn build(
     seat: &str,
@@ -127,11 +272,18 @@ pub fn build(
         },
     };
 
+    let email = match resolve_signing_email(seat, home, repo_root) {
+        Ok(email) => email,
+        Err(error) => {
+            return SeatSigning::skipped(format!("{error}; commit signing not injected"));
+        }
+    };
+
     let seat_upper = seat.to_ascii_uppercase();
     let allowed_signers = repo_root.join(".chinwag").join("allowed_signers");
     let entries: [(&str, String); ENTRY_COUNT as usize] = [
         ("user.name", format!("{seat_upper} (agent)")),
-        ("user.email", SIGNING_EMAIL.to_owned()),
+        ("user.email", email),
         ("user.signingkey", public_key.to_string_lossy().into_owned()),
         ("gpg.format", "ssh".to_owned()),
         ("commit.gpgsign", "true".to_owned()),
@@ -192,7 +344,13 @@ mod tests {
                 std::process::id()
             ));
             fs::create_dir_all(root.join(".chinwag/signing")).expect("create fixture home");
-            Self(root)
+            let home = Self(root);
+            home.write("identity.toml", "signing_email = \"alice@acme.example\"\n");
+            home
+        }
+
+        fn write(&self, name: &str, content: &str) {
+            fs::write(self.0.join(".chinwag").join(name), content).expect("write config");
         }
 
         fn add_seat_keys(&self, slug: &str) {
@@ -237,7 +395,7 @@ mod tests {
         assert_eq!(signing.warning, None);
         let expected = [
             ("user.name", "ENG (agent)".to_owned()),
-            ("user.email", SIGNING_EMAIL.to_owned()),
+            ("user.email", "alice@acme.example".to_owned()),
             (
                 "user.signingkey",
                 home.0
@@ -341,6 +499,95 @@ mod tests {
         assert!(!signing.is_active());
         assert!(signing.warning.is_some());
         assert!(!build("../../etc/passwd", &home.0, &home.0, None).is_active());
+    }
+
+    #[test]
+    fn unconfigured_email_fails_closed() {
+        let home = Home::new();
+        home.add_seat_keys("eng");
+        let email = || resolve_signing_email("ENG", &home.0, &home.0);
+        assert_eq!(email().as_deref(), Ok("alice@acme.example"));
+
+        home.write(
+            "identity.toml",
+            "seat = \"Alice\"\nemail = \"private@acme.example\"\n",
+        );
+        assert_eq!(email(), Err(SigningEmailError::Unconfigured));
+        let signing = build("ENG", &home.0, &home.0, None);
+        assert!(!signing.is_active());
+        assert!(
+            signing
+                .warning
+                .is_some_and(|w| w.starts_with("signing_email_unconfigured"))
+        );
+    }
+
+    #[test]
+    fn seat_entry_wins_and_bad_values_do_not_fall_through() {
+        let home = Home::new();
+        let email = || resolve_signing_email("ENG", &home.0, &home.0);
+        home.write(
+            "fleet.toml",
+            "[seats.eng]\nsigning_email = \"eng@acme.example\"\n",
+        );
+        assert_eq!(email().as_deref(), Ok("eng@acme.example"));
+        for bad in [
+            "",
+            "no-at-sign",
+            "a@b@c",
+            "a b@acme.example",
+            "@acme.example",
+        ] {
+            home.write(
+                "fleet.toml",
+                &format!("[seats.ENG]\nsigning_email = \"{bad}\"\n"),
+            );
+            assert_eq!(
+                email(),
+                Err(SigningEmailError::Invalid(FLEET_SOURCE)),
+                "{bad:?}"
+            );
+        }
+        home.write("fleet.toml", "not toml");
+        assert_eq!(email(), Err(SigningEmailError::ConfigRefused(FLEET_SOURCE)));
+    }
+
+    #[test]
+    fn git_email_needs_a_matching_allowed_signer() {
+        let home = Home::new();
+        home.add_seat_keys("eng");
+        fs::remove_file(home.0.join(".chinwag/identity.toml")).expect("remove identity");
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "alice@acme.example"][..],
+        ] {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&home.0)
+                .args(args)
+                .status()
+                .expect("run git");
+            assert!(status.success());
+        }
+        let email = || resolve_signing_email("ENG", &home.0, &home.0);
+        for unlisted in [
+            "",
+            "alice@acme.example ssh-ed25519 OTHERKEY\n",
+            "bob@acme.example ssh-ed25519 AAAA\n",
+            "# alice@acme.example ssh-ed25519 AAAA\n",
+        ] {
+            home.write("allowed_signers", unlisted);
+            assert_eq!(
+                email(),
+                Err(SigningEmailError::Unconfigured),
+                "{unlisted:?}"
+            );
+        }
+        home.write(
+            "allowed_signers",
+            "alice@acme.example namespaces=\"git\" ssh-ed25519 AAAA ENG\n",
+        );
+        assert_eq!(email().as_deref(), Ok("alice@acme.example"));
     }
 
     #[test]
