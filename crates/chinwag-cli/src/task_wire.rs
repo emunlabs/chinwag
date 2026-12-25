@@ -1497,7 +1497,8 @@ mod tests {
             transcript.sender_full_actor_address = invalid.to_owned();
             assert!(transcript.validate(PROFILES).is_err(), "{invalid}");
         }
-        assert!(canonical_actor("Brian").is_ok());
+        // Under ADR-014 / GEN-01, bare personal names without a signed human role must NOT bypass instance rules.
+        assert!(canonical_actor("ALICE#ui-session-1").is_ok());
         assert!(canonical_actor("RUST#opaque.Case-1").is_ok());
     }
 

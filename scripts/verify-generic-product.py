@@ -715,6 +715,22 @@ def load_forbidden_keys(keys_path: Path) -> list[tuple[str, bytes]]:
         except (binascii.Error, ValueError):
             continue
 
+    # 1b. Companion PQC allowed_signers_pqc lines (`<principal> <ml-dsa-65|slh-dsa-sha2-192s> <unpadded-b64url>`)
+    pqc_re = re.compile(
+        r"^(\S+)\s+(ml-dsa-65|slh-dsa-sha2-192s)\s+([A-Za-z0-9_-]{40,})",
+        re.MULTILINE,
+    )
+    for m in pqc_re.finditer(text):
+        label, alg, b64u = m.group(1), m.group(2), m.group(3)
+        pad = "=" * ((4 - (len(b64u) % 4)) % 4)
+        try:
+            raw = base64.urlsafe_b64decode(b64u + pad)
+            if len(raw) >= 32 and raw not in seen:
+                seen.add(raw)
+                keys.append((f"{label}:{alg}", raw))
+        except (binascii.Error, ValueError):
+            continue
+
     # 2. Rust literal 32-byte arrays (`[0xaa, 0xbb, ...]` or decimal `[12, 34, ...]`)
     rust_arr_re = re.compile(
         r"""(?:["']([A-Z0-9_-]{2,40})["'][^\[\]]{0,60})?\[\s*((?:(?:0x[0-9a-fA-F]{1,2}|\d{1,3})\s*,\s*){31}(?:0x[0-9a-fA-F]{1,2}|\d{1,3})\s*,?)\s*\]""",

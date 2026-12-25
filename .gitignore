@@ -4,3 +4,7 @@
 .chinwag/private/
 *.key
 *.pem
+
+crates/chinwag-snapshot-session/target/
+**/__pycache__/
+*.pyc

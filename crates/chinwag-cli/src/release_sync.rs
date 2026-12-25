@@ -8827,12 +8827,25 @@ mod tests {
         fs::write(&stale_decoy, b"stale-decoy-bytes").unwrap();
         fs::set_permissions(&stale_decoy, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let wrapper_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
             .parent()
             .unwrap()
-            .join("scripts/chinwag-release-publish");
+            .to_path_buf();
+        fs::create_dir_all(mini_repo.join("scripts")).unwrap();
+        fs::create_dir_all(mini_repo.join("ADR")).unwrap();
+        fs::copy(
+            repo_root.join("scripts/verify-generic-product.py"),
+            mini_repo.join("scripts/verify-generic-product.py"),
+        )
+        .unwrap();
+        fs::copy(
+            repo_root.join("ADR/adr-registry.toml"),
+            mini_repo.join("ADR/adr-registry.toml"),
+        )
+        .unwrap();
+        let wrapper_script = repo_root.join("scripts/chinwag-release-publish");
         let host_triple = CURRENT_TARGET_TRIPLE;
 
         let mut cmd = Command::new("/bin/bash");

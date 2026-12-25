@@ -22,8 +22,11 @@
 //! carries a conflicting local identity and the inherited environment already
 //! has a `GIT_CONFIG_COUNT` entry.
 
-use chinwag_cli::seat_signing::{SIGNING_EMAIL, SeatSigning, build};
+use chinwag_cli::seat_signing::{SeatSigning, build};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
+
+const TEST_SIGNING_EMAIL: &str = "eng-bot@acme.example";
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -116,6 +119,16 @@ fn seat_env_signs_a_commit_with_the_seat_key_and_keeps_existing_config() {
         "eng test",
     );
 
+    // Configure customer signing email in operator identity.toml (0600)
+    let identity_path = fixture.home().join(".chinwag/identity.toml");
+    fs::write(
+        &identity_path,
+        format!("actor = \"ENG\"\nsigning_email = \"{TEST_SIGNING_EMAIL}\"\n"),
+    )
+    .expect("write identity.toml");
+    fs::set_permissions(&identity_path, fs::Permissions::from_mode(0o600))
+        .expect("chmod identity.toml");
+
     // allowed_signers: principal = the committer email, key = the seat's public key.
     let public = fs::read_to_string(fixture.home().join(".chinwag/signing/eng_ed25519.pub"))
         .expect("read public key");
@@ -123,7 +136,7 @@ fn seat_env_signs_a_commit_with_the_seat_key_and_keeps_existing_config() {
     fs::write(
         fixture.repo().join(".chinwag/allowed_signers"),
         format!(
-            "{SIGNING_EMAIL} {} chinwag ENG signing\n",
+            "{TEST_SIGNING_EMAIL} {} chinwag ENG signing\n",
             key_fields.join(" ")
         ),
     )
@@ -170,7 +183,7 @@ fn seat_env_signs_a_commit_with_the_seat_key_and_keeps_existing_config() {
     )));
     assert_eq!(
         log,
-        format!("ENG (agent)|{SIGNING_EMAIL}|ENG (agent)|{SIGNING_EMAIL}")
+        format!("ENG (agent)|{TEST_SIGNING_EMAIL}|ENG (agent)|{TEST_SIGNING_EMAIL}")
     );
 
     // The Agent trailer is present.
@@ -187,7 +200,7 @@ fn seat_env_signs_a_commit_with_the_seat_key_and_keeps_existing_config() {
     let verified = run(verify);
     let report = String::from_utf8_lossy(&verified.stderr).into_owned();
     assert!(report.contains("Good \"git\" signature"), "{report}");
-    assert!(report.contains(SIGNING_EMAIL), "{report}");
+    assert!(report.contains(TEST_SIGNING_EMAIL), "{report}");
 
     // The pre-existing GIT_CONFIG entry still applies next to ours.
     let mut abbrev = git(&fixture, &["config", "--get", "core.abbrev"]);

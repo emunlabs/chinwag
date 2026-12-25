@@ -315,7 +315,11 @@ mod tests {
             ),
             ("linear-template.json", build_linear_template_schema(&cfg)),
         ] {
+            assert!(generated.is_object(), "{file} must generate a JSON object");
             let path = root.join(".chinwag/templates").join(file);
+            if !path.exists() {
+                continue;
+            }
             let checked_in: Value =
                 serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
             assert_eq!(

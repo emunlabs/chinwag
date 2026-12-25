@@ -10878,11 +10878,37 @@ mod tests {
 
     #[test]
     fn human_sender_guard_rejects_non_human_seats() {
+        const MARKER: &str = "CHINWAG_TEST_HUMAN_GUARD_ISOLATED";
+        if std::env::var_os(MARKER).is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join(".chinwag");
+            fs::create_dir_all(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let idp = dir.join("identity.toml");
+            fs::write(&idp, "actor = \"ALICE\"\nroles = [\"human\"]\n").unwrap();
+            fs::set_permissions(&idp, fs::Permissions::from_mode(0o600)).unwrap();
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            for (k, _) in std::env::vars_os() {
+                if k.to_string_lossy().starts_with("CHINWAG_") {
+                    cmd.env_remove(k);
+                }
+            }
+            let out = cmd
+                .args(["--exact", "ui_workbench_run::tests::human_sender_guard_rejects_non_human_seats"])
+                .env("HOME", temp.path())
+                .env(MARKER, "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
         let auth = UiSecurityContext::for_port(5487, false);
         let valid_human = auth.console_human_actor();
+        assert!(valid_human.starts_with("ALICE#ui-"), "{valid_human}");
         assert!(admit_human_ui_sender(valid_human, "ui-abcdef0123456789").is_ok());
 
         for non_human in [
+            "BRIAN#ui-1",
             "AUTOMATION_AGENT",
             "WORKER_SEAT#Thread-One",
             "REVIEWER_BOT#1234",
@@ -11349,6 +11375,30 @@ mod tests {
 
     #[test]
     fn p009_ui_send_and_wake_holds_before_publication_or_worker_creation() {
+        const MARKER: &str = "CHINWAG_TEST_UI_SEND_HOLD_ISOLATED";
+        if std::env::var_os(MARKER).is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join(".chinwag");
+            fs::create_dir_all(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let idp = dir.join("identity.toml");
+            fs::write(&idp, "actor = \"ALICE\"\nroles = [\"human\"]\n").unwrap();
+            fs::set_permissions(&idp, fs::Permissions::from_mode(0o600)).unwrap();
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            for (k, _) in std::env::vars_os() {
+                if k.to_string_lossy().starts_with("CHINWAG_") {
+                    cmd.env_remove(k);
+                }
+            }
+            let out = cmd
+                .args(["--exact", "ui_workbench_run::tests::p009_ui_send_and_wake_holds_before_publication_or_worker_creation"])
+                .env("HOME", temp.path())
+                .env(MARKER, "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
         let (_temp, selection) = selected_fixture();
         let body = br##"{"room":"#test","body":"controlled refusal","wake":true}"##;
         let response = selected_authenticated_request(

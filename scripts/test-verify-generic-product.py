@@ -227,6 +227,20 @@ def main() -> int:
                 f"expected rc=78 & {expected_rule}, got rc={rc} rules={hit_rules}",
             )
 
+        # Synthetic PQC allowed_signers_pqc test (ML-DSA-65 & SLH-DSA-SHA2-192s raw + b64url)
+        pqc_slh_bytes = bytes([(i * 7 + 3) % 256 for i in range(48)])
+        pqc_slh_b64u = base64.urlsafe_b64encode(pqc_slh_bytes).rstrip(b"=").decode("ascii")
+        pqc_key_file = tmp / "allowed_signers_pqc"
+        pqc_key_file.write_text(f"ROOT slh-dsa-sha2-192s {pqc_slh_b64u} root\n", encoding="utf-8")
+        for pqc_name, payload in [
+            ("binary_pqc_raw_key_gen10", b"\x00" + pqc_slh_bytes + b"\x00"),
+            ("binary_pqc_b64u_key_gen10", b"\x00" + pqc_slh_b64u.encode("ascii") + b"\x00"),
+        ]:
+            bp = tmp / f"{pqc_name}.bin"
+            bp.write_bytes(payload)
+            rc, rep = run_gate("--binary", str(bp), "--forbidden-keys-file", str(pqc_key_file))
+            check(pqc_name, rc == 78 and any(r.startswith("GEN-10") for r in rep["by_rule"]), f"rc={rc} rules={rep['by_rule']}")
+
         # Binary negative tests: raw key bytes, hex key, b64 key, and builder path
         for enc_name, payload in [
             ("binary_raw_key_gen10", b"\x00PREFIX" + key_bytes + b"SUFFIX\x00"),
