@@ -7,7 +7,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-const INITIATOR: &str = "WORKHORSE#test-instance-1234";
+const INITIATOR: &str = "BUILD-1#test-instance-1234";
 const SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
 
 fn key() -> SigningKey {
@@ -271,8 +271,8 @@ fn invalid_expected_addresses_are_not_normalized_into_authority() {
     for invalid in [
         "ALL#instance",
         "_SEAT#instance",
-        "@WORKHORSE#test-instance-1234",
-        "WORKHORSE",
+        "@BUILD-1#test-instance-1234",
+        "BUILD-1",
     ] {
         let mut scope = expected(1001);
         scope.initiator_instance = invalid;

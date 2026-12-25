@@ -117,7 +117,7 @@ fn ck<T, E>(r: std::result::Result<T, E>) -> Result<T> {
 #[serde(deny_unknown_fields)]
 pub struct RunnerConfiguration {
     pub version: u16,
-    pub admission_origin: String,
+    pub origins: crate::profile::OriginPolicy,
     pub bootstrap_hint: [u8; 32],
     pub expected_scope: Scope,
     pub expected_oidc_subject: String,
@@ -140,21 +140,6 @@ pub struct RunnerObservation {
     pub archive_receipt: serde_json::Value,
     pub recipient_path: crate::transport::SelectedRelayWitness,
     pub archive_path: crate::transport::SelectedRelayWitness,
-}
-fn origin_ok(origin: &str) -> bool {
-    let Ok(u) = reqwest::Url::parse(origin) else {
-        return false;
-    };
-    u.scheme() == "https"
-        && u.username().is_empty()
-        && u.password().is_none()
-        && u.port_or_known_default() == Some(443)
-        && u.path() == "/"
-        && u.query().is_none()
-        && u.fragment().is_none()
-        && u.as_str() == origin
-        && u.host_str()
-            .is_some_and(|h| h.ends_with(".trycloudflare.com") || h.ends_with(".workers.dev"))
 }
 fn own_oidc_url(raw: &str, audience: &str) -> Result<reqwest::Url> {
     let mut url = ck(reqwest::Url::parse(raw))?;
@@ -243,7 +228,7 @@ async fn refresh_live_revocations(
     }
     let raw = post(
         client,
-        &config.admission_origin,
+        &config.origins.admission,
         "v1/revocations",
         &runtime::RevocationStatusRequest { nonce },
     )
@@ -286,10 +271,7 @@ async fn run_phased(path: &Path, trace: &mut Trace) -> Result<(RunnerObservation
         return Err(RuntimeError::Refused);
     }
     let config: RunnerConfiguration = ck(crate::owner_cli::read_public(path))?;
-    if config.version != 1
-        || !origin_ok(&config.admission_origin)
-        || config.bootstrap_hint == [0; 32]
-    {
+    if config.version != 1 || !config.origins.valid() || config.bootstrap_hint == [0; 32] {
         return Err(RuntimeError::Refused);
     }
     let mut identity = ck(RunnerIdentity::generate())?;
@@ -310,7 +292,7 @@ async fn run_phased(path: &Path, trace: &mut Trace) -> Result<(RunnerObservation
         token: bootstrap_token.to_string(),
     };
     trace.enter(Phase::BootstrapExchange);
-    let plan_bytes = post(&client, &config.admission_origin, "v1/bootstrap", &boot).await?;
+    let plan_bytes = post(&client, &config.origins.admission, "v1/bootstrap", &boot).await?;
     trace.enter(Phase::PlanProfiles);
     let plan: Plan = ck(serde_json::from_slice(&plan_bytes))?;
     if plan.scope != config.expected_scope
@@ -329,7 +311,7 @@ async fn run_phased(path: &Path, trace: &mut Trace) -> Result<(RunnerObservation
         delivery_digest
             .as_bytes()
             .ct_eq(intent.spec().delivery_profile_sha256.as_bytes()),
-    ) || raw_delivery.spec().admission_origin != config.admission_origin
+    ) || !config.origins.permits(raw_delivery.spec())
     {
         return Err(RuntimeError::Refused);
     }
@@ -354,7 +336,7 @@ async fn run_phased(path: &Path, trace: &mut Trace) -> Result<(RunnerObservation
     trace.enter(Phase::OwnerReadiness);
     let end = tokio::time::Instant::now() + Duration::from_secs(600);
     loop {
-        let url = format!("{}v1/ready", config.admission_origin);
+        let url = format!("{}v1/ready", config.origins.admission);
         let response = client
             .get(&url)
             .send()
@@ -385,7 +367,7 @@ async fn run_phased(path: &Path, trace: &mut Trace) -> Result<(RunnerObservation
     };
     trace.enter(Phase::ChallengeExchange);
     let challenge: ChallengeResponse = ck(serde_json::from_slice(
-        &post(&client, &config.admission_origin, "v1/challenge", &boot).await?,
+        &post(&client, &config.origins.admission, "v1/challenge", &boot).await?,
     ))?;
     trace.enter(Phase::AdmissionOidc);
     let token = own_oidc(&client, &challenge.audience).await?;
@@ -411,7 +393,7 @@ async fn run_phased(path: &Path, trace: &mut Trace) -> Result<(RunnerObservation
         signature_hex: hex::encode(signature),
     };
     trace.enter(Phase::AdmissionExchange);
-    let certificate = post(&client, &config.admission_origin, "v1/admit", &admit).await?;
+    let certificate = post(&client, &config.origins.admission, "v1/admit", &admit).await?;
     drop(admit);
     drop(token);
     drop(boot);
@@ -560,7 +542,7 @@ async fn run_phased(path: &Path, trace: &mut Trace) -> Result<(RunnerObservation
     trace.enter(Phase::DeliveryCompletion);
     let _ = post(
         &client,
-        &config.admission_origin,
+        &config.origins.admission,
         "v1/delivery-complete",
         &completion,
     )

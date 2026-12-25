@@ -137,7 +137,7 @@ pub(crate) fn qualified_instance(value: &str) -> bool {
     })
 }
 
-fn valid_workflow(value: &str, repository: &str) -> bool {
+pub(crate) fn valid_workflow(value: &str, repository: &str) -> bool {
     let Some((path, branch)) = value.split_once('@') else {
         return false;
     };
@@ -165,21 +165,22 @@ fn valid_workflow(value: &str, repository: &str) -> bool {
         && value.len() <= 1024
 }
 
+pub(crate) fn valid_repository(repository: &str) -> bool {
+    repository.split_once('/').is_some_and(|(owner, name)| {
+        [owner, name].iter().all(|part| {
+            !part.is_empty()
+                && part.len() <= 100
+                && *part != "."
+                && *part != ".."
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        })
+    })
+}
+
 fn valid_spec(spec: &IntentSpec) -> bool {
-    let repo = spec
-        .repository
-        .split_once('/')
-        .is_some_and(|(owner, name)| {
-            [owner, name].iter().all(|part| {
-                !part.is_empty()
-                    && part.len() <= 100
-                    && *part != "."
-                    && *part != ".."
-                    && part
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-            })
-        });
+    let repo = valid_repository(&spec.repository);
     spec.schema == INTENT_SCHEMA
         && repo
         && spec.repository_id > 0

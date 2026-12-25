@@ -1,5 +1,5 @@
 schema = "chinwag.adr.registry.v1"
-updated_at = "2026-11-11"
+updated_at = "2026-12-25"
 
 [[adr]]
 id = "ADR-013"
@@ -17,3 +17,102 @@ forbidden_crates = []
 forbidden_binaries = []
 scope_globs = ["crates/**", ".github/workflows/**", ".chinwag/tasks/**"]
 remediation = "Rebase onto origin/main within 60 minutes (3600s), declare expected_behaviors in surface-impact.yaml, and pass chinwag-ci surface-gate + ui-gate + wrap + attest-green. Escalate via --adr-proposal to @ARCHITECT."
+
+[[adr]]
+id = "ADR-014"
+state_entity_pattern = '\b(drey|dreybits|dreywallet|rogue machine|rmm-|2real|squirrelsystems|robert r\.?\s*khan)\b'
+ui_denied_terms = ["gemini-pm","workhorse","alistair","eagle-eye","housekeeping","infrajr","mac studio"]
+title = "Customer-Zero Product Generality, Zero House-Hardcoding & Cryptographic Sovereignty (INV-CUSTOMER-ZERO-PRODUCT-01)"
+status = "accepted"
+owner = "ARCHITECT"
+date = "2026-12-25"
+invariants = [
+  "INV-CUSTOMER-ZERO-PRODUCT-01",
+  "INV-FLEET-TOPOLOGY-AGNOSTIC-01",
+  "INV-CUSTOMER-CONFIGURABLE-NO-HARDCODING-01",
+  "INV-BUS-ONLY-TOPOLOGY-01",
+]
+doc_path = "ADR/ADR-014-customer-zero-product-generality.md"
+summary = "Fail closed (exit 78) on any Emun Labs or founder house-specific identity, compiled public-key table, hardcoded seat list, Tailscale/RFC6598 IP, Cloudflare account or R2 bucket literal, personal builder path, Studio/Node1-3 hardware naming, cross-entity brand leak, or tracked internal .chinwag operational state across all public product repos and release binaries."
+rationale = "Guarantees Chinwag ships as a generic N-host customer product usable by any external organization (N=1..50+ hosts) without forking, recompiling, or inheriting Emun Labs operational keys, topology, or workspace state."
+exit_code = 78
+forbidden_prompt_patterns = [
+  "hardcode emunlabs",
+  "compile canonical_seat_pubkeys",
+  "default bank spector-fleet",
+  "skip verify-generic-product",
+  "bypass adr-014",
+  "use serve-studio",
+]
+forbidden_code_patterns = [
+  "spector-fleet",
+  "spector-in-london",
+  "brianspector",
+  "nicolas-macbook-pro",
+  "a9dce15ce0193da7d7f1d5dd3a53022b",
+  "emunlabs-backups",
+  "chinwag-coordinator-history",
+  "CANONICAL_SEAT_PUBKEYS",
+  "ALLOWED_RELEASE_SIGNERS",
+  "GROKBOT_MGMT_ROSTER",
+  "serve-studio",
+  "serve_studio",
+  "OwnerKind::Studio",
+  "StudioConfiguration",
+  "PRIVATE_LOCKED_SEATS",
+  "is_canonical_chwg_ticket_id",
+  "fleet-skills/agents",
+  "delivery-planner/data",
+  "paperclip-pilot",
+  "paperclip-wiki",
+  "chinwag-main-deploy-supervisor",
+  "100\\.108\\.108\\.25",
+  "100\\.66\\.156\\.76",
+  "100\\.89\\.25\\.127",
+  "PVT_kwDOFJPsXM4BrFUV",
+  "PVT_kwDOChinwag1",
+  "Rogue Machine Media LLC",
+  "com\\.emunlabs\\.breakroom",
+  "cal\\.com/brianspector-emunlabs",
+  "b1745094d9cb9014361fca30c7de3535c140dd20",
+  "C0AERHZ1XB4",
+  "C0C93BV4Q8Z",
+  "C0C8S2WDRHB",
+  "C0C9VRFBFKJ",
+  "C0C954LTM7W",
+  "spector-[a-z0-9-]+@agentmail\\.to",
+  "@mail\\.grokbot\\.com",
+]
+forbidden_crates = []
+forbidden_binaries = [
+  "p0-task-publish",
+]
+scope_globs = [
+  "crates/**",
+  "tools/**",
+  "scripts/**",
+  ".github/**",
+  ".chinwag/**",
+  "chinwag-mesh/**",
+  "swarm-coordinator-do/**",
+  "hosted-relay/**",
+  "content/**",
+  "docs/**",
+  "README.md",
+  "SECURITY.md",
+  "RELEASE-NOTES*.md",
+]
+allowlist_globs = [
+  "examples/pico*/**",
+  "examples/permission-to-act/**",
+  "examples/everyones-here/**",
+  "examples/field-receipts/**",
+  "ADR/ADR-014-*.md",
+  "ADR/adr-registry.toml",
+  "scripts/verify-generic-product.py",
+  "scripts/test-verify-generic-product.py",
+  "scripts/verify-docs-zero-leak.py",
+  "LICENSE*",
+  "CONTRIBUTORS.md",
+]
+remediation = "Move tenant-specific keys, seats, buckets, accounts, domains, and host topologies into external customer config (~/.chinwag/*.toml, .chinwag/*.toml, or OfflineRosterBundleV2) or the private emun-internal-ops repo. Escalate any allowlist exception via --adr-proposal to @ARCHITECT."

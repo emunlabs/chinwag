@@ -79,8 +79,13 @@ pub(crate) fn connect(path: &Path) -> Result<DuckDb, String> {
     db.execute("SET autoinstall_known_extensions=false; SET autoload_known_extensions=false; SET memory_limit='128MB'; SET threads=1;")?;
     Ok(db)
 }
-pub fn ingest(manifest: &Manifest, input: &Path, root: &Path) -> Result<serde_json::Value, String> {
-    manifest.validate()?;
+pub fn ingest(
+    policy: &crate::ArchiveTargetPolicyV1,
+    manifest: &Manifest,
+    input: &Path,
+    root: &Path,
+) -> Result<serde_json::Value, String> {
+    manifest.validate(policy)?;
     let source = events(input)?;
     let mut canonical = String::new();
     for event in &source {
@@ -138,13 +143,13 @@ pub struct Archive {
     manifest: Manifest,
 }
 impl Archive {
-    pub fn open(root: &Path) -> Result<Self, String> {
+    pub fn open(policy: &crate::ArchiveTargetPolicyV1, root: &Path) -> Result<Self, String> {
         private_dir(root)?;
         private_dir(&root.join("objects"))?;
         private_dir(&root.join("cache"))?;
         let ds: Dataset =
             serde_json::from_slice(&read_bounded(&root.join("dataset.json"))?).map_err(error)?;
-        ds.manifest.validate()?;
+        ds.manifest.validate(policy)?;
         for h in [&ds.jsonl_sha256, &ds.parquet_sha256] {
             if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err("invalid object digest".into());
@@ -203,6 +208,7 @@ impl Archive {
 mod tests {
     use super::ingest;
     use crate::model::{Channel, Role};
+    use crate::policy::fixture::*;
     use crate::{Archive, Event, Manifest, digest};
     use std::collections::BTreeMap;
     use std::fs;
@@ -267,7 +273,7 @@ mod tests {
             let (root, manifest_path, events_path) = paths(&scratch);
             let manifest: Manifest =
                 serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-            let result = ingest(&manifest, &events_path, &root);
+            let result = ingest(&policy(), &manifest, &events_path, &root);
             if case == "missing" {
                 let error = result.expect_err("missing DuckDB must fail");
                 assert!(
@@ -279,14 +285,14 @@ mod tests {
             }
             assert_eq!(case, "present");
             result.expect("DuckDB present must ingest into the same root");
-            let archive = Archive::open(&root).unwrap();
+            let archive = Archive::open(&policy(), &root).unwrap();
             let found = archive.search("local fixture", 1).unwrap();
             assert_eq!(found["results"][0]["id"], "event-1");
             let event = archive.read_event("event-1").unwrap();
             assert_eq!(event.text, "local fixture");
             assert_eq!(event.chat_id, "fixture");
             let before = snapshot(&root);
-            let again = ingest(&manifest, &events_path, &root).unwrap_err();
+            let again = ingest(&policy(), &manifest, &events_path, &root).unwrap_err();
             assert!(again.contains("immutable"), "{again}");
             assert_eq!(snapshot(&root), before);
             return;
@@ -316,8 +322,8 @@ mod tests {
         let manifest = Manifest {
             schema: 1,
             dataset_id: "fixture".into(),
-            bucket: "chinwag-coordinator-history".into(),
-            account_id: "a9dce15ce0193da7d7f1d5dd3a53022b".into(),
+            bucket: BUCKET.into(),
+            account_id: ACCOUNT.into(),
             coordinator_chat_id: "fixture".into(),
             approved_events: BTreeMap::from([("event-1".into(), EVENT_HASH.into())]),
         };

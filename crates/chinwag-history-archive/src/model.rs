@@ -74,12 +74,13 @@ impl Event {
     }
 }
 impl Manifest {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self, policy: &crate::ArchiveTargetPolicyV1) -> Result<(), String> {
+        policy.validate()?;
         if self.schema != 1
             || !token(&self.dataset_id)
             || !token(&self.coordinator_chat_id)
-            || self.bucket != "chinwag-coordinator-history"
-            || self.account_id != "a9dce15ce0193da7d7f1d5dd3a53022b"
+            || self.bucket != policy.bucket
+            || self.account_id != policy.account_id
             || self.approved_events.len() > 10000
             || self.approved_events.iter().any(|(id, h)| {
                 !token(id) || h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit())

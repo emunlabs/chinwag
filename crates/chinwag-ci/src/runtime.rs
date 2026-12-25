@@ -286,7 +286,7 @@ pub struct RootConfiguration {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct StudioConfiguration {
+pub struct ArchiveAcuConfiguration {
     pub version: u16,
     pub listen: std::net::SocketAddr,
     pub lifetime_seconds: u64,
@@ -1207,13 +1207,13 @@ pub(crate) fn owner_outcome(http: Result<()>, receipt: Result<()>) -> Result<()>
     }
 }
 
-struct StudioState {
-    config: StudioConfiguration,
+struct ArchiveAcuState {
+    config: ArchiveAcuConfiguration,
     archive: Arc<Mutex<OwnerCustody>>,
     acu: OwnerCustody,
     ledger: Mutex<acu::ReleaseLedger>,
 }
-async fn policy_get(State(s): State<Arc<StudioState>>) -> impl IntoResponse {
+async fn policy_get(State(s): State<Arc<ArchiveAcuState>>) -> impl IntoResponse {
     http_result((|| {
         let raw = read_raw(&s.config.current_policy, 128 * 1024)?;
         checked(acu::verify_current_policy(&raw, acu_pin(&s.acu)?, now()?))?;
@@ -1268,7 +1268,7 @@ fn read_raw(path: &Path, max: usize) -> Result<Vec<u8>> {
     checked(dir.check())?;
     Ok(bytes)
 }
-async fn release(State(s): State<Arc<StudioState>>, body: Bytes) -> impl IntoResponse {
+async fn release(State(s): State<Arc<ArchiveAcuState>>, body: Bytes) -> impl IntoResponse {
     let result = (|| {
         let r: ReleaseRequest = decode(&body)?;
         Ok(r)
@@ -1298,8 +1298,8 @@ async fn release(State(s): State<Arc<StudioState>>, body: Bytes) -> impl IntoRes
     };
     http_result(result)
 }
-pub async fn serve_studio(path: &Path) -> Result<()> {
-    let config: StudioConfiguration = read(path)?;
+pub async fn serve_archive_acu(path: &Path) -> Result<()> {
+    let config: ArchiveAcuConfiguration = read(path)?;
     validate_server(
         config.version,
         config.listen,
@@ -1329,7 +1329,7 @@ pub async fn serve_studio(path: &Path) -> Result<()> {
         d.spec().acu_signer,
         d.spec().admission_signer,
     ))?;
-    let state = Arc::new(StudioState {
+    let state = Arc::new(ArchiveAcuState {
         config,
         archive,
         acu,
@@ -1696,7 +1696,7 @@ mod tests {
             transport: ed(5),
         };
         let psk_bind = sign_public_key_enrollment_descriptor(
-            "WORKHORSE",
+            "BUILD-1",
             "wh-runtime-psk-e1",
             1,
             RecipientKeyPurpose::AcuRecipientPsk,
@@ -1707,7 +1707,7 @@ mod tests {
         )
         .unwrap();
         let resp_bind = sign_public_key_enrollment_descriptor(
-            "WORKHORSE",
+            "BUILD-1",
             "wh-runtime-resp-e1",
             1,
             RecipientKeyPurpose::AcuRecipientResponseBase,
@@ -1734,7 +1734,7 @@ mod tests {
         let deliv_spec = DeliveryProfileSpec {
             version: 1,
             repository_id: 42,
-            initiating_instance: "WORKHORSE#runtime-test".into(),
+            initiating_instance: "BUILD-1#runtime-test".into(),
             recipient,
             recipient_psk_binding: Some(psk_bind),
             recipient_response_base_binding: Some(resp_bind),
@@ -1743,9 +1743,9 @@ mod tests {
             acu_gate_base: AcuGateKey::generate().unwrap().public(),
             acu_signer: ed(10),
             admission_signer: ed(11),
-            relay_origin: "https://relay-rt.trycloudflare.com/".into(),
-            admission_origin: "https://admission-rt.trycloudflare.com/".into(),
-            acu_origin: "https://acu-rt.trycloudflare.com/".into(),
+            relay_origin: "https://relay-rt.acme.example/".into(),
+            admission_origin: "https://admission-rt.acme.example/".into(),
+            acu_origin: "https://acu-rt.acme.example/".into(),
             command_profile_sha256: cmd_digest,
             original_policy_sha256: [12; 32],
             original_policy_epoch: 1,
@@ -1757,14 +1757,13 @@ mod tests {
 
         let intent_spec = IntentSpec {
             schema: "chinwag.ci-dispatch-intent.v1".into(),
-            repository: "emunlabs/chinwag".into(),
+            repository: "acme/widget".into(),
             repository_id: 42,
             source_commit: hex::encode([13; 20]),
             workflow_ref:
-                "emunlabs/chinwag/.github/workflows/chinwag-core-ci-and-merge.yml@refs/heads/main"
-                    .into(),
+                "acme/widget/.github/workflows/chinwag-core-ci-and-merge.yml@refs/heads/main".into(),
             workflow_commit: hex::encode([13; 20]),
-            recipient_instance: "WORKHORSE#runtime-test".into(),
+            recipient_instance: "BUILD-1#runtime-test".into(),
             delivery_profile_sha256: hex::encode(deliv_digest),
             command_sha256: hex::encode(cmd_digest),
             nonce: hex::encode([14; 32]),
@@ -1772,7 +1771,7 @@ mod tests {
         };
         let body = serde_json::to_string(&intent_spec).unwrap();
         let id = "bus-runtime-test";
-        let sender = "WORKHORSE#runtime-test";
+        let sender = "BUILD-1#runtime-test";
         let to = "ADMISSION#runtime-test";
         let room = "#eng";
         let task = "CHWG-0267";
@@ -1812,7 +1811,7 @@ mod tests {
             native_original: serde_json::to_string(&original).unwrap(),
             command_profile: String::from_utf8(cmd_bytes).unwrap(),
             delivery_profile: String::from_utf8(deliv_bytes).unwrap(),
-            expected_oidc_subject: "repo:emunlabs/chinwag:ref:refs/heads/main".into(),
+            expected_oidc_subject: "repo:acme/widget:ref:refs/heads/main".into(),
             bootstrap_hint: [15; 32],
         };
 
@@ -1840,7 +1839,7 @@ mod tests {
         let canonical_dir = dir.path().canonicalize().unwrap();
         let rev_path = canonical_dir.join("revocations.json");
         let rev_raw =
-            sign_revocation_statement("WORKHORSE", 1, &["wh-runtime-psk-e1".into()], t, &seat_sk)
+            sign_revocation_statement("BUILD-1", 1, &["wh-runtime-psk-e1".into()], t, &seat_sk)
                 .unwrap();
         let rev_struct: SignedRecipientKeyRevocation = serde_json::from_slice(&rev_raw).unwrap();
         write_new(&rev_path, &serde_json::to_vec(&vec![rev_struct]).unwrap()).unwrap();
@@ -1968,12 +1967,12 @@ mod tests {
         // Repeated cumulative multi-entry snapshots `[r1(t1), r2(t2)]` (`t1 < t2`) for retired
         // keys refresh idempotently across multiple runner phases without rejecting `r1(t1)`:
         let r1: SignedRecipientKeyRevocation = serde_json::from_slice(
-            &sign_revocation_statement("WORKHORSE", 1, &["wh-retired-1".into()], t - 20, &seat_sk)
+            &sign_revocation_statement("BUILD-1", 1, &["wh-retired-1".into()], t - 20, &seat_sk)
                 .unwrap(),
         )
         .unwrap();
         let r2: SignedRecipientKeyRevocation = serde_json::from_slice(
-            &sign_revocation_statement("WORKHORSE", 1, &["wh-retired-2".into()], t - 10, &seat_sk)
+            &sign_revocation_statement("BUILD-1", 1, &["wh-retired-2".into()], t - 10, &seat_sk)
                 .unwrap(),
         )
         .unwrap();
