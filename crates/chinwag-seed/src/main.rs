@@ -95,19 +95,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             })?;
         return Ok(());
     }
-    if let [command, key, journal, lan] = args.as_slice()
+    if let [command, key, journal, lan, scope] = args.as_slice()
         && command == "serve-claim-mcp"
     {
-        use chinwag_swarm::room::{ClaimOperatorConfig, ClaimService};
+        use chinwag_swarm::room::ClaimService;
         use rmcp::ServiceExt;
         use std::sync::Arc;
         use tokio::sync::Mutex;
-        let config = ClaimOperatorConfig {
-            key_path: key.into(),
-            journal_directory: journal.into(),
-            lan_ipv4: lan.parse()?,
-            policy: Arc::new(chinwag_swarm::relay_policy::RelayPolicy::Disabled),
-        };
+        let config = chinwag_seed::five_host::claim_config(
+            std::path::Path::new(scope),
+            key.into(),
+            journal.into(),
+            lan.parse()?,
+        )?;
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
@@ -128,19 +128,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             })?;
         return Ok(());
     }
-    if let [command, key, journal, lan, root] = args.as_slice()
+    if let [command, key, journal, lan, root, scope] = args.as_slice()
         && command == "serve-edit-mcp"
     {
-        use chinwag_swarm::room::{ClaimOperatorConfig, ClaimService};
+        use chinwag_swarm::room::ClaimService;
         use rmcp::ServiceExt;
         use std::{path::Path, sync::Arc};
         use tokio::sync::Mutex;
-        let config = ClaimOperatorConfig {
-            key_path: key.into(),
-            journal_directory: journal.into(),
-            lan_ipv4: lan.parse()?,
-            policy: Arc::new(chinwag_swarm::relay_policy::RelayPolicy::Disabled),
-        };
+        let config = chinwag_seed::five_host::claim_config(
+            std::path::Path::new(scope),
+            key.into(),
+            journal.into(),
+            lan.parse()?,
+        )?;
         let workspace = chinwag_seed::workspace::Workspace::open(Path::new(root))?;
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -194,9 +194,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         return Ok(());
     }
-    if let [command, oid, slot, key_file, capsule_file] = args.as_slice()
+    if let [command, repository @ .., oid, slot, key_file, capsule_file] = args.as_slice()
         && command == "inspect-file"
+        && repository.len() <= 1
     {
+        let binding = match repository.first() {
+            Some(slug) => Binding::new(slug, oid)?,
+            None => Binding::public_chinwag(oid)?,
+        };
         let slot = match slot.as_str() {
             "demo" => Slot::Demo,
             "org" => Slot::Organization,
@@ -205,12 +210,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let key = Zeroizing::new(read_bounded(key_file, 32)?);
         let key: &[u8; 32] = key.as_slice().try_into()?;
         let capsule = read_bounded(capsule_file, MAX_CAPSULE_BYTES)?;
-        let plaintext = open(&Binding::public_chinwag(oid)?, slot, key, &capsule)?;
+        let plaintext = open(&binding, slot, key, &capsule)?;
         use std::io::Write;
         std::io::stdout().lock().write_all(&plaintext)?;
         return Ok(());
     }
-    Err("usage: chinwag-seed --version | stage1-build-exec <operator-recipe.json> | stage1-exec <absolute-workspace> <expected-sha256> -- [chinwag-args...] | serve-read-mcp <workspace> <allowed-path>... | serve-verify-mcp <workspace> <toolchain-bin> <cargo-cache> <workspace-target> <allowed-path>... | serve-claim-mcp <own-key-path> <private-journal-directory> <lan-ipv4> | serve-edit-mcp <own-key-path> <new-private-journal-directory> <lan-ipv4> <workspace> | serve-five-mcp <private-operator-config.json> | receive-one-bundle <private-operator-config.json> | publish-receive-finish <private-guard-dir> <prepared-control-file> | inspect-file <source-oid> <demo|org> <raw-32-byte-key-file> <capsule-file>".into())
+    Err("usage: chinwag-seed --version | stage1-build-exec <operator-recipe.json> | stage1-exec <absolute-workspace> <expected-sha256> -- [chinwag-args...] | serve-read-mcp <workspace> <allowed-path>... | serve-verify-mcp <workspace> <toolchain-bin> <cargo-cache> <workspace-target> <allowed-path>... | serve-claim-mcp <own-key-path> <private-journal-directory> <lan-ipv4> <private-claim.json> | serve-edit-mcp <own-key-path> <new-private-journal-directory> <lan-ipv4> <workspace> <private-claim.json> | serve-five-mcp <private-operator-config.json> | receive-one-bundle <private-operator-config.json> | publish-receive-finish <private-guard-dir> <prepared-control-file> | inspect-file [<namespace/repository>] <source-oid> <demo|org> <raw-32-byte-key-file> <capsule-file>".into())
 }
 
 fn main() -> ExitCode {

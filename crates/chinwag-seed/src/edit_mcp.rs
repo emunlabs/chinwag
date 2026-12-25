@@ -1,4 +1,4 @@
-//! Explicit operator-selected claim/read/write mode, confined to one source path.
+//! Explicit operator-selected claim/read/write mode, confined to the signed file scope.
 //! A single mutex covers the owned claim service and workspace. File publication
 //! blocks that runtime and does not promise an atomic remote lease transaction.
 
@@ -8,7 +8,9 @@ use crate::{
     workspace::{ExpectedContent, MAX_FILE_BYTES, Workspace},
     write_gate::WritePermit,
 };
-use chinwag_swarm::room::{CLAIM_FILE, ClaimService, LeaseError};
+#[cfg(test)]
+use chinwag_swarm::room::CLAIM_FILE;
+use chinwag_swarm::room::{ClaimService, LeaseError};
 use rig_core::{
     message::ToolName,
     tool::{DynamicTool, ToolExecutionError, ToolOutput},
@@ -65,7 +67,12 @@ impl EditState {
                 serde_json::to_value(self.claim.claim_task().await.map_err(|_| "claim_error")?)
                     .map_err(|_| "claim_error")
             }
-            EditRequest::Read(path) => read_source(&self.workspace, &path),
+            EditRequest::Read(path) => {
+                if !self.claim.allowed_files().contains(&path) {
+                    return Err("read_path");
+                }
+                read_source(&self.workspace, &path)
+            }
             EditRequest::Write {
                 path,
                 expected,
@@ -154,7 +161,11 @@ enum EditRequest {
     },
 }
 
-fn parse_request(name: &str, value: Value) -> Result<EditRequest, &'static str> {
+fn parse_request(
+    name: &str,
+    value: Value,
+    allowed: &[String],
+) -> Result<EditRequest, &'static str> {
     match name {
         "claim_task" => {
             let _: ClaimArgs = serde_json::from_value(value).map_err(|_| "claim_args")?;
@@ -162,14 +173,14 @@ fn parse_request(name: &str, value: Value) -> Result<EditRequest, &'static str> 
         }
         "read_file" => {
             let args: ReadArgs = serde_json::from_value(value).map_err(|_| "read_args")?;
-            if args.path != CLAIM_FILE {
+            if !allowed.contains(&args.path) {
                 return Err("read_path");
             }
             Ok(EditRequest::Read(args.path))
         }
         "write_file" => {
             let args: WriteArgs = serde_json::from_value(value).map_err(|_| "write_args")?;
-            if args.path != CLAIM_FILE {
+            if !allowed.contains(&args.path) {
                 return Err("write_path");
             }
             if args.content.len() > MAX_FILE_BYTES {
@@ -214,15 +225,29 @@ pub struct EditServer {
 
 impl EditServer {
     pub fn new(state: Arc<Mutex<EditState>>) -> Result<Self, &'static str> {
-        Self::from_handler(Arc::new(move |request| {
-            let state = state.clone();
-            Box::pin(async move { state.lock().await.execute(request).await })
-        }))
+        let allowed = state
+            .try_lock()
+            .map_err(|_| "edit_busy")?
+            .claim
+            .allowed_files()
+            .to_vec();
+        Self::scoped(
+            allowed,
+            Arc::new(move |request| {
+                let state = state.clone();
+                Box::pin(async move { state.lock().await.execute(request).await })
+            }),
+        )
     }
 
-    // Private adapter seam; production captures only the one owned EditState.
+    #[cfg(test)]
     fn from_handler(handler: Handler) -> Result<Self, &'static str> {
-        let path = json!({"type":"string","enum":[CLAIM_FILE]});
+        Self::scoped(vec![CLAIM_FILE.into()], handler)
+    }
+
+    fn scoped(allowed: Vec<String>, handler: Handler) -> Result<Self, &'static str> {
+        let path = json!({"type":"string","enum":allowed});
+        let allowed = Arc::new(allowed);
         let expected = json!({"oneOf":[
             {"type":"object","properties":{"state":{"const":"absent"}},"required":["state"],"additionalProperties":false},
             {"type":"object","properties":{"state":{"const":"sha256"},"value":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"required":["state","value"],"additionalProperties":false}
@@ -231,12 +256,12 @@ impl EditServer {
             (
                 "claim_task",
                 json!({"type":"object","properties":{},"additionalProperties":false}),
-                "Submit the operator's original fixed claim once or read its stored outcome; no automatic retry.",
+                "Submit the operator's original claim once or read its stored outcome. No automatic retry.",
             ),
             (
                 "read_file",
                 json!({"type":"object","properties":{"path":path},"required":["path"],"additionalProperties":false}),
-                "Read the one operator-scoped UTF-8 source file and its SHA-256.",
+                "Read an operator-approved UTF-8 file and its SHA-256.",
             ),
             (
                 "write_file",
@@ -248,14 +273,16 @@ impl EditServer {
         let mut definitions = Vec::new();
         for (name, schema, description) in schemas {
             let handler = handler.clone();
+            let allowed = allowed.clone();
             tools.push(DynamicTool::new(
                 ToolName::new(name).map_err(|_| "edit_definition")?,
                 description,
                 schema.clone(),
                 move |arguments| {
                     let handler = handler.clone();
+                    let allowed = allowed.clone();
                     Box::pin(async move {
-                        let request = parse_request(name, arguments)
+                        let request = parse_request(name, arguments, &allowed)
                             .map_err(ToolExecutionError::invalid_args)?;
                         let value = handler(request)
                             .await
@@ -366,7 +393,7 @@ mod tests {
                 json!({"path":CLAIM_FILE,"expected":{"state":"absent"},"content":"é".repeat(MAX_FILE_BYTES/2+1)}),
             ] { assert!(server.tools[2].run(args).await.is_err()); }
             assert!(server.tools[0].run(json!({"nonce":"new"})).await.is_err());
-            assert!(server.tools[1].run(json!({"path":"./crates/chinwag-seed/src/main.rs"})).await.is_err());
+            assert!(server.tools[1].run(json!({"path":"./PR-01"})).await.is_err());
             assert_eq!(observed.load(Ordering::SeqCst),0);
             let (client_io, server_io)=tokio::io::duplex(32768);
             let task=tokio::spawn(async move {server.serve(tokio::io::split(server_io)).await.unwrap().waiting().await.unwrap();});
@@ -382,6 +409,111 @@ mod tests {
             assert_eq!(observed.load(Ordering::SeqCst),2);
             client.close().await;task.await.unwrap();
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn private_three_seat_config_drives_real_workspace_reads_without_granting_writes() {
+        use crate::five_host::{claim_config, customer_room};
+        use ssh_key::{LineEnding, PrivateKey, private::Ed25519Keypair};
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let key = root.join("key");
+        let config = root.join("claim.json");
+        let journal = root.join("journal");
+        let workspace = root.join("workspace");
+        fs::create_dir(&journal).unwrap();
+        fs::set_permissions(&journal, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir_all(workspace.join("docs")).unwrap();
+        fs::write(workspace.join("docs/guide.md"), "customer guide").unwrap();
+        fs::write(workspace.join("docs/private.md"), "outside scope").unwrap();
+        PrivateKey::from(Ed25519Keypair::from_seed(&[3; 32]))
+            .write_openssh_file(&key, LineEnding::LF)
+            .unwrap();
+        let manifest = json!({
+            "room":customer_room("CAROL", "BOB"),
+            "allowed_files":["docs/guide.md", "src/lib.rs"]
+        });
+        fs::write(&config, manifest.to_string()).unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        let operator = claim_config(&config, key, journal, "192.0.2.10".parse().unwrap()).unwrap();
+        let state = Arc::new(Mutex::new(EditState::new(
+            ClaimService::open(operator).unwrap(),
+            Workspace::open(&workspace).unwrap(),
+        )));
+        let server = EditServer::new(state.clone()).unwrap();
+        let result = server.tools[1]
+            .run(json!({"path":"docs/guide.md"}))
+            .await
+            .unwrap();
+        assert_eq!(result.as_json().unwrap()["content"], "customer guide");
+        assert!(
+            server.tools[1]
+                .run(json!({"path":"docs/private.md"}))
+                .await
+                .is_err()
+        );
+        let denied = server.tools[2]
+            .run(json!({
+                "path":"docs/guide.md", "expected":{"state":"absent"}, "content":"no"
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(denied.to_string(), "write_grant_unavailable");
+        assert_eq!(
+            fs::read_to_string(workspace.join("docs/guide.md")).unwrap(),
+            "customer guide"
+        );
+        state.lock().await.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn schema_and_dispatch_share_the_exact_customer_file_scope() {
+        let files = vec![
+            "app/views/cart.html".to_string(),
+            "docs/guide.md".to_string(),
+        ];
+        let server = EditServer::scoped(
+            files.clone(),
+            Arc::new(|request| {
+                Box::pin(async move {
+                    match request {
+                        EditRequest::Read(path) | EditRequest::Write { path, .. } => {
+                            Ok(json!(path))
+                        }
+                        EditRequest::Claim => Err("unexpected"),
+                    }
+                })
+            }),
+        )
+        .unwrap();
+        for (index, name) in [(1, "read_file"), (2, "write_file")] {
+            let tool = server.get_tool(name).unwrap();
+            assert_eq!(
+                tool.input_schema["properties"]["path"]["enum"],
+                json!(files)
+            );
+            let call = |path: &str| {
+                let args = if index == 1 {
+                    json!({"path":path})
+                } else {
+                    json!({"path":path,"expected":{"state":"absent"},"content":"approved"})
+                };
+                server.tools[index].run(args)
+            };
+            for path in &files {
+                assert_eq!(call(path).await.unwrap().as_json(), Some(&json!(path)));
+            }
+            for path in [
+                "./docs/guide.md",
+                "docs/other.md",
+                "app/../docs/guide.md",
+                ".git/config",
+            ] {
+                assert!(call(path).await.is_err());
+            }
+        }
     }
 
     #[test]

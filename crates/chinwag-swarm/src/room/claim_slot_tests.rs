@@ -1,6 +1,5 @@
 //! Synthetic identity and real loopback HTTPS checks. No real keys or trust changes.
 use super::*;
-use crate::room::clean_origin;
 use chinwag_claim::{ClaimReceiptUnsigned, SignedClaimRequest};
 use ed25519_dalek::SigningKey;
 use futures_util::{FutureExt, StreamExt};
@@ -20,6 +19,7 @@ use tokio::{
 };
 use tokio_rustls::TlsAcceptor;
 
+const FILE: &str = "acme-corp/src/orders.rs";
 const ROOT: &[u8] = include_bytes!("fixtures/test-root.der");
 const LEAF: &[u8] = include_bytes!("fixtures/test-server.der");
 const KEY: &[u8] = include_bytes!("fixtures/test-server.pkcs8.der");
@@ -117,16 +117,35 @@ impl Fixture {
         }
     }
     fn service(&self, dir: &Path) -> ClaimService {
-        let identity = Identity::test_identity([7; 32]);
-        let coordinator = EndpointId::from_bytes(coordinator().verifying_key().as_bytes()).unwrap();
-        let pinned_coordinator = *coordinator.as_bytes();
-        let binding = AttemptBinding::new(
-            &self.origin,
-            identity.ssh_public_bytes(),
-            *coordinator.as_bytes(),
-        )
-        .unwrap();
-        let journal = AttemptJournal::open(dir, binding).unwrap();
+        let keys = private_dir();
+        let config = self.config(dir, keys.path(), 7, 8);
+        self.open_service(config)
+    }
+
+    fn config(&self, dir: &Path, keys: &Path, local: u8, peer: u8) -> ClaimOperatorConfig {
+        use ssh_key::{LineEnding, PrivateKey, private::Ed25519Keypair};
+        let key_path = keys.join("signer");
+        PrivateKey::from(Ed25519Keypair::from_seed(&[local; 32]))
+            .write_openssh_file(&key_path, LineEnding::LF)
+            .unwrap();
+        let seat = |seed| Identity::test_identity([seed; 32]).endpoint_id();
+        ClaimOperatorConfig {
+            key_path,
+            journal_directory: dir.to_owned(),
+            lan_ipv4: "192.0.2.1".parse().unwrap(),
+            policy: Arc::new(RelayPolicy::Disabled),
+            local: seat(local),
+            peer: seat(peer),
+            admitted: vec![seat(7), seat(8), seat(10)],
+            coordinator: seat(9),
+            origin: self.origin.clone(),
+            allowed_files: vec![FILE.into()],
+        }
+    }
+
+    fn open_service(&self, config: ClaimOperatorConfig) -> ClaimService {
+        let mut service = ClaimService::open(config).unwrap();
+        // Trust only the loopback test certificate, preserving the selected pins.
         let mut roots = rustls::RootCertStore::empty();
         roots.add(CertificateDer::from(ROOT.to_vec())).unwrap();
         let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -136,29 +155,14 @@ impl Fixture {
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
-        ClaimService {
-            journal,
-            identity,
-            client: RoomClient::from_tls(
-                clean_origin(&self.origin).unwrap(),
-                coordinator,
-                tls,
-                Arc::new(RelayPolicy::Disabled),
-            )
-            .unwrap(),
-            peer: Identity::test_identity([8; 32]).endpoint_id(),
-            lan: "192.0.2.1".parse().unwrap(),
-            coordinator: pinned_coordinator,
-            endpoint: None,
-            room: None,
-            room_start_attempted: false,
-            peer_plane: None,
-            peer_recv_once: false,
-            peer_start_once: false,
-            lease: None,
-            test_observed: None,
-            closed: false,
-        }
+        service.client = RoomClient::from_tls(
+            service.client.base.clone(),
+            service.client.coordinator,
+            tls,
+            Arc::new(RelayPolicy::Disabled),
+        )
+        .unwrap();
+        service
     }
     async fn request_seen(&self) {
         timeout(Duration::from_secs(3), async {
@@ -390,7 +394,7 @@ async fn fresh_acceptance_leases_this_process_and_a_second_authorize_does_not_po
         }
     );
     assert!(service.lease.is_some());
-    let path = Path::new(CLAIM_FILE);
+    let path = Path::new(FILE);
     service
         .authorize_local_write(path)
         .unwrap()
@@ -403,11 +407,11 @@ async fn fresh_acceptance_leases_this_process_and_a_second_authorize_does_not_po
         .validate(path)
         .unwrap();
     assert!(matches!(
-        service.authorize_local_write(Path::new("./crates/chinwag-seed/src/main.rs")),
+        service.authorize_local_write(Path::new("./acme-corp/src/orders.rs")),
         Err(LeaseError::Path)
     ));
     assert!(matches!(
-        service.authorize_local_write(Path::new("crates/chinwag-seed/src/lib.rs")),
+        service.authorize_local_write(Path::new("acme-corp/src/other.rs")),
         Err(LeaseError::Path)
     ));
     service.test_observed = None;
@@ -433,7 +437,7 @@ async fn fresh_lease_rejects_wall_before_issue_exact_expiry_and_past_deadline() 
         serde_json::from_str(record["request_json"].as_str().unwrap()).unwrap();
     let issued = signed.request.issued;
     let expiry = signed.request.expiry;
-    let path = Path::new(CLAIM_FILE);
+    let path = Path::new(FILE);
     let witness = service.authorize_local_write(path).unwrap();
     let now = std::time::Instant::now();
     assert_eq!(
@@ -465,7 +469,7 @@ async fn refused_historical_and_unknown_do_not_install_a_lease() {
         service.submit_empty(Some(SESSION)).await.unwrap();
         assert!(service.lease.is_none());
         assert!(matches!(
-            service.authorize_local_write(Path::new(CLAIM_FILE)),
+            service.authorize_local_write(Path::new(FILE)),
             Err(LeaseError::Unavailable)
         ));
         fixture.assert_one(dir.path());
@@ -484,7 +488,7 @@ async fn reopened_verified_journal_has_no_lease() {
     assert_eq!(reopened.claim_task().await.unwrap(), report);
     assert!(reopened.lease.is_none());
     assert!(matches!(
-        reopened.authorize_local_write(Path::new(CLAIM_FILE)),
+        reopened.authorize_local_write(Path::new(FILE)),
         Err(LeaseError::Unavailable)
     ));
     assert_eq!(
@@ -505,7 +509,7 @@ async fn shutdown_clears_the_live_lease() {
     assert!(service.lease.is_none());
     assert!(service.test_observed.is_none());
     assert!(matches!(
-        service.authorize_local_write(Path::new(CLAIM_FILE)),
+        service.authorize_local_write(Path::new(FILE)),
         Err(LeaseError::Unavailable)
     ));
     assert!(matches!(
@@ -777,20 +781,84 @@ async fn peer_transport_expired_record_and_cancelled_initial_read_never_refresh(
     }).await.unwrap();
 }
 
-#[test]
-fn genesis_roles_have_only_the_exact_opposite_pin() {
-    assert_eq!(
-        genesis_opposite(A).unwrap(),
-        B.parse::<EndpointId>().unwrap()
-    );
-    assert_eq!(
-        genesis_opposite(B).unwrap(),
-        A.parse::<EndpointId>().unwrap()
-    );
-    for unknown in ["", "other", COORDINATOR] {
-        assert!(matches!(
-            genesis_opposite(unknown),
-            Err(ClaimTaskError::Identity)
+#[tokio::test]
+async fn three_customer_seats_claim_exact_files_at_the_operator_origin() {
+    const ALICE: u8 = 7;
+    const BOB: u8 = 8;
+    const CAROL: u8 = 10;
+    const OTHER: &str = "docs/guide.txt";
+    for (local, peer) in [(ALICE, CAROL), (CAROL, BOB), (BOB, ALICE)] {
+        let dir = private_dir();
+        let keys = private_dir();
+        let fixture = Fixture::new(dir.path(), Response::Signed("freshly_stored")).await;
+        let mut config = fixture.config(dir.path(), keys.path(), local, peer);
+        config.allowed_files = vec![OTHER.into(), FILE.into()];
+        let mut service = fixture.open_service(config);
+        assert!(service.matches_bundle_pins(
+            Identity::test_identity([local; 32]).ssh_public_bytes(),
+            Identity::test_identity([peer; 32]).endpoint_id()
         ));
+        service.submit_empty(Some(SESSION)).await.unwrap();
+        let attempt = service.journal.load().unwrap().unwrap();
+        assert_eq!(attempt.binding().origin(), fixture.origin);
+        assert_eq!(attempt.prepared().signed().request.files, [FILE, OTHER]);
+        let witness = service.authorize_local_write(Path::new(OTHER)).unwrap();
+        witness.validate(Path::new(OTHER)).unwrap();
+        assert_eq!(witness.validate(Path::new(FILE)), Err(LeaseError::Path));
+        service.authorize_local_write(Path::new(FILE)).unwrap();
+        assert!(matches!(
+            service.authorize_local_write(Path::new("other.txt")),
+            Err(LeaseError::Path)
+        ));
+        drop(service);
+        let changed = fixture.config(dir.path(), keys.path(), local, peer);
+        assert!(matches!(
+            ClaimService::open(changed),
+            Err(ClaimTaskError::Configuration)
+        ));
+        fixture.assert_one(dir.path());
     }
+}
+
+#[tokio::test]
+async fn invalid_rosters_paths_and_wrong_local_key_fail_before_journal_creation() {
+    let dir = private_dir();
+    let keys = private_dir();
+    let fixture = Fixture::new(dir.path(), Response::Refuse).await;
+    let mut config = fixture.config(dir.path(), keys.path(), 7, 8);
+    config.origin = "https://rooms.acme-corp.example/".into();
+    let (alice, bob, carol) = (config.local, config.peer, config.admitted[2]);
+    config.admitted = vec![alice, bob];
+    config.validate().unwrap();
+    for seats in [
+        vec![alice],
+        vec![alice, alice, bob],
+        vec![alice, carol],
+        vec![bob, carol],
+        vec![alice, bob, config.coordinator],
+    ] {
+        config.admitted = seats;
+        assert!(config.validate().is_err());
+    }
+    config.admitted = vec![alice, bob, carol];
+    config.peer = alice;
+    assert!(config.validate().is_err());
+    config.peer = bob;
+    for files in [
+        vec![],
+        vec!["../src"],
+        vec![".git/config"],
+        vec![FILE, FILE],
+        vec!["a", "A"],
+    ] {
+        config.allowed_files = files.into_iter().map(String::from).collect();
+        assert!(config.validate().is_err());
+    }
+    config.allowed_files = vec![FILE.into()];
+    config.local = carol;
+    assert!(matches!(
+        ClaimService::open(config),
+        Err(ClaimTaskError::Identity)
+    ));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
