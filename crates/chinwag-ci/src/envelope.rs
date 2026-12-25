@@ -2406,4 +2406,68 @@ mod tests {
             assert_eq!(&*recovered, historical_plaintext);
         }
     }
+
+    /// Blobs sealed by the unmodified baseline `3020a812` code path with fixed synthetic keys.
+    #[test]
+    fn c3_baseline_3020a812_chwgce01_opens_for_both_destinations() {
+        let runner = iroh::SecretKey::from_bytes(&[0xC1; 32]).public();
+        let claims = Fixture::new().claims;
+        for (blob, pins, suite) in [
+            (
+                &include_bytes!("../tests/fixtures/baseline-3020a812-chwgce01-x25519.bin")[..],
+                &include_bytes!("../tests/fixtures/baseline-3020a812-chwgce01-x25519.pins.json")[..],
+                KemSuite::X25519Legacy,
+            ),
+            (
+                &include_bytes!("../tests/fixtures/baseline-3020a812-chwgce01-xwing.bin")[..],
+                &include_bytes!("../tests/fixtures/baseline-3020a812-chwgce01-xwing.pins.json")[..],
+                KemSuite::X25519MlKem768,
+            ),
+        ] {
+            let keypair = |tag: u8| match suite {
+                KemSuite::X25519MlKem768 => derive_xwing_from_seed(&[tag; 32]),
+                KemSuite::X25519Legacy => {
+                    let (sk, pk) = X25519HkdfSha256::derive_keypair(&[tag; 32]);
+                    (
+                        KemPrivate::X25519Legacy(sk),
+                        KemPublicKey(KemPublicInner::X25519Legacy(pk.to_bytes().into())),
+                    )
+                }
+            };
+            let pins: KeyPins = serde_json::from_slice(pins).unwrap();
+            let sealed = parse_storage_blob(blob).unwrap();
+            let env = authenticate(
+                &sealed.manifest,
+                &sealed.ciphertext,
+                &claims,
+                &pins,
+                runner.as_bytes(),
+            )
+            .unwrap();
+            assert_eq!(env.suite().unwrap(), suite);
+
+            let (secret, public) = keypair(0xB1);
+            let gate = AcuGateKey { secret, public }
+                .unwrap_for_authorized_release(&env)
+                .unwrap();
+            for (role, tag, wrong) in [
+                (Destination::Recipient, 0xB2, 0xB3),
+                (Destination::Archive, 0xB3, 0xB2),
+            ] {
+                let destination = |tag| {
+                    let (secret, public) = keypair(tag);
+                    DestinationKey {
+                        secret,
+                        public,
+                        role,
+                    }
+                };
+                assert_eq!(
+                    &destination(tag).open(&env, &gate).unwrap()[..],
+                    b"CHWG-PQC-01 C3 synthetic CHWGCE01 sealed by baseline 3020a812"
+                );
+                assert!(destination(wrong).open(&env, &gate).is_err());
+            }
+        }
+    }
 }

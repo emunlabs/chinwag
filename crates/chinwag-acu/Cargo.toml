@@ -23,8 +23,8 @@ hmac = "=0.12.1"
 hpke = { version = "=0.15.1", default-features = false, features = ["alloc", "x25519", "mlkem", "chacha", "hkdfsha2"] }
 pairing = "=0.23.0"
 rand_core = { version = "=0.6.4", features = ["getrandom"] }
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
 sha2.workspace = true
 subtle = "=2.6.1"
 thiserror.workspace = true

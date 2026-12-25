@@ -12,14 +12,14 @@ description = "Ed25519 OpenSSH keys and repository-scoped Git signing config."
 chinwag-pqc = { path = "../chinwag-pqc" }
 getrandom = "=0.3.4"
 hex = "=0.4.3"
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
 sha2.workspace = true
 ssh-key = { version = "=0.6.7", default-features = false, features = ["std", "ed25519"] }
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "=1.1.5", features = ["fs", "process"] }
+rustix = { version = "=1.1.6", features = ["fs", "process"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 chinwag-host-process = { path = "../chinwag-host-process" }
