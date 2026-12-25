@@ -6,13 +6,7 @@ use serde_json::Value;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStringExt;
 
-const ALIASES: [&str; 5] = [
-    "chinwag",
-    "git-chinwag",
-    "git-emun",
-    "gh-chinwag",
-    "gh-emun",
-];
+const ALIASES: [&str; 3] = ["chinwag", "git-chinwag", "gh-chinwag"];
 const REPO: &str = "/synthetic-chinwag-parser-only/repo";
 fn arguments() -> Vec<OsString> {
     [

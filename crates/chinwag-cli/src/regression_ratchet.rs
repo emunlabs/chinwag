@@ -1335,7 +1335,7 @@ pub(crate) fn infer_head_commit(repo_root: &Path) -> String {
             return sha;
         }
     }
-    "0000000000000000000000000000000000000000".to_owned()
+    "unknown".to_owned()
 }
 
 fn run_regression_add(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {

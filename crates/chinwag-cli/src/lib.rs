@@ -15,6 +15,8 @@ mod execution_route_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod feature_cli_run;
 #[cfg(all(test, target_os = "macos"))]
+mod relay_run;
+#[cfg(all(test, target_os = "macos"))]
 mod ui_auth;
 #[cfg(all(test, target_os = "macos"))]
 mod ui_sse;

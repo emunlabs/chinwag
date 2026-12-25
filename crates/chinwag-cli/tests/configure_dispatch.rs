@@ -2,13 +2,7 @@ use chinwag_cli::{Dispatch, Exit, Rejection, dispatch};
 use std::ffi::OsStr;
 #[test]
 fn all_aliases_parse_only_the_explicit_editor_request() {
-    for alias in [
-        "chinwag",
-        "git-chinwag",
-        "git-emun",
-        "gh-chinwag",
-        "gh-emun",
-    ] {
+    for alias in ["chinwag", "git-chinwag", "gh-chinwag"] {
         for editor in ["claude-code", "cursor", "codex", "gemini"] {
             assert!(matches!(
                 dispatch(

@@ -338,7 +338,8 @@ impl BoundGitSigning {
             ("commit.gpgsign", "true".into()),
             (
                 "gpg.ssh.allowedSignersFile",
-                crate::seat_pubkey_registry::configured_allowed_signers_path_for_home(&home)
+                crate::seat_pubkey_registry::validated_external_allowed_signers_path_for_home(&home)
+                    .map_err(|_| "bound_signing_configuration_held".to_owned())?
                     .display()
                     .to_string(),
             ),

@@ -6535,9 +6535,6 @@ mod tests {
         sign_bus_message(&mut msg, &secret);
 
         // Missing external operator allowed_signers -> must fail closed (even if checkout plants one!)
-        chinwag_cli::seat_pubkey_registry::set_test_allowed_signers_file(Some(
-            temp.path().join("nonexistent-operator-signers"),
-        ));
         let ssh_pub = ssh_key::PublicKey::from(ssh_key::public::Ed25519PublicKey(
             *secret.public().as_bytes(),
         ));
@@ -6551,10 +6548,14 @@ mod tests {
             ),
         )
         .unwrap();
-        assert!(
-            !verify_detached_bus_signature(temp.path(), &mut msg),
-            "checkout-local .chinwag/allowed_signers must NEVER verify bus messages"
-        );
+        {
+            let _missing =
+                chinwag_cli::seat_pubkey_registry::install_test_missing_allowed_signers();
+            assert!(
+                !verify_detached_bus_signature(temp.path(), &mut msg),
+                "checkout-local .chinwag/allowed_signers must NEVER verify bus messages"
+            );
+        }
 
         // Populate external operator allowed_signers for ARCHITECT
         let _trust = chinwag_cli::seat_pubkey_registry::install_test_external_allowed_signers(

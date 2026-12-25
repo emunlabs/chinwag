@@ -233,6 +233,24 @@ impl Drop for TestExternalAllowedSigners {
 }
 
 #[cfg(test)]
+pub fn install_test_missing_allowed_signers() -> TestExternalAllowedSigners {
+    let dir = tempfile::tempdir().expect("create missing-signers tempdir");
+    let canonical = std::fs::canonicalize(dir.path()).expect("canonicalize tempdir");
+    let path = canonical.join("nonexistent-operator-signers");
+    let prev = {
+        let mut slot = TEST_ALLOWED_SIGNERS_OVERRIDE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.replace(path.clone())
+    };
+    TestExternalAllowedSigners {
+        _dir: dir,
+        prev,
+        path,
+    }
+}
+
+#[cfg(test)]
 pub fn install_test_external_allowed_signers(content: &str) -> TestExternalAllowedSigners {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().expect("create external operator trust tempdir");
@@ -287,6 +305,39 @@ pub fn configured_allowed_signers_path_for_home(home: &Path) -> PathBuf {
         Some(path) if !path.is_empty() => PathBuf::from(path),
         _ => home.join(".chinwag/allowed_signers"),
     }
+}
+
+/// Validates that the configured external operator `allowed_signers` path for `home`
+/// is absolute, outside any Git checkout, and not a symlink. If the file exists, it
+/// must also satisfy all `read_operator_file` checks (regular, single-link, owner-only
+/// `0600`/`0400` in a `0700` directory).
+pub fn validated_external_allowed_signers_path_for_home(
+    home: &Path,
+) -> Result<PathBuf, TrustAnchorError> {
+    let path = configured_allowed_signers_path_for_home(home);
+    if !path.is_absolute() {
+        return Err(TrustAnchorError::UnsafePath);
+    }
+    let parent = path.parent().ok_or(TrustAnchorError::UnsafePath)?;
+    let canonical_parent = match parent.canonicalize() {
+        Ok(p) => p,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => parent.to_path_buf(),
+        Err(_) => return Err(TrustAnchorError::UnsafePath),
+    };
+    if canonical_parent
+        .ancestors()
+        .any(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())
+    {
+        return Err(TrustAnchorError::InsideGitCheckout);
+    }
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {
+            let _ = read_operator_file(&path, MAX_ALLOWED_SIGNERS_BYTES)?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(TrustAnchorError::Unreadable),
+    }
+    Ok(path)
 }
 
 /// Reads and validates an external operator `allowed_signers` file (regular, `O_NOFOLLOW`,
