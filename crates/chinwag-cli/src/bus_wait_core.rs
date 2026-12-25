@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 use crate::{
     bus_federation::BusMessage,
-    bus_wait_grant::HostGrant,
+    bus_wait_grant::{HostGrant, WaitTrust},
     bus_wait_message::{classify_body, hash, verify_original},
     bus_wait_store::Witness,
 };
@@ -75,6 +75,18 @@ pub struct Cursor {
     pub completed_recent_digests: Vec<Witness>,
     pub completed_deliveries: Vec<Completed>,
 }
+impl WaitTrust<'_> {
+    pub fn accepts(self, message: &BusMessage, now: u64) -> bool {
+        match self {
+            Self::Legacy(_) => verify_original(message).is_ok(),
+            Self::Pqc(trust, policy) => {
+                crate::bus_v4::verify_bus_message_policy(message, &trust.roster, policy, now)
+                    .is_ok()
+            }
+        }
+    }
+}
+
 impl Cursor {
     pub fn new(grant: &HostGrant, grant_digest: String, backlog_policy: String) -> Self {
         Self {
@@ -306,6 +318,20 @@ impl Cursor {
     ) -> Result<bool, String> {
         self.coalesce_checked(index, rows, grant, now, |m| verify_original(m).is_ok())
     }
+    pub(crate) fn coalesce_with_v4_policy(
+        &mut self,
+        index: usize,
+        rows: &[BusMessage],
+        grant: &HostGrant,
+        roster: &chinwag_pqc::trust::VerifiedOfflineRoster,
+        policy: crate::bus_v4::BusV4Policy,
+        now: u64,
+    ) -> Result<bool, String> {
+        self.coalesce_checked(index, rows, grant, now, |message| {
+            crate::bus_v4::verify_bus_message_policy(message, roster, policy, now).is_ok()
+        })
+    }
+
     fn coalesce_checked(
         &mut self,
         index: usize,

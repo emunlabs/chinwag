@@ -36,7 +36,7 @@ pub const UNINSTALL_RECEIPT_V2_DOMAIN: &[u8] = b"chinwag.slack.uninstall.v2.mlds
 /// Cloudflare Workers single environment variable ceiling (`5 KiB` = `5,120 B`).
 pub const CLOUDFLARE_WORKER_ENV_VAR_LIMIT_BYTES: usize = 5 * 1024;
 
-/// `mldsa65:<64-lowercase-hex>` canonical key identifier (`BLAKE3` domain-separated `key_id_v1`).
+/// `mldsa65:<64-lowercase-hex>` canonical key identifier from `SHA-256("chinwag-key-id/v1\0ml-dsa-65\0" || pk)`.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MlDsa65KeyId([u8; 32]);
 
