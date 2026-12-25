@@ -21,9 +21,12 @@ use chinwag_cli::bus_network::{
 use chinwag_cli::bus_observation::{
     FederationObservation, ReceiptCache, RemotePublication, valid_receipt_query,
 };
-use chinwag_cli::bus_pqc_ingress::{BusSecurityPolicy, PqcIngress, parse_bus_security_policy};
+use chinwag_cli::bus_pqc_ingress::{
+    BusSecurityPolicy, PqcIngress, PqcIngressFiles, parse_bus_security_policy,
+};
 #[cfg(test)]
 use chinwag_cli::bus_v4::BusV4Policy;
+use chinwag_cli::bus_v4::JournalTrust;
 use chinwag_cli::bus_v4::verify_bus_message_policy_with_legacy;
 use chinwag_pqc::kem::KemPublicKey;
 #[cfg(test)]
@@ -69,6 +72,7 @@ const MAX_PQC_DAEMON_FRAME_BYTES: usize = MAX_FRAME_BYTES + 16 * 1024;
 const PQC_V3_TRANSPORT_LABEL: &str = "iroh-quic/chinwag-pqc-blind/v3";
 const PQC_RECEIPT_ONLY_SCOPE: &str = "AUTHENTICATED_RECEIPT_ONLY_NOT_APPLIED";
 const PQC_KX_REQUIRED: &str = "pqc_kx_required";
+const PQC_RELAY_K2_FLAG: &str = "--pqc-relay-k2-pub";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -673,6 +677,14 @@ pub struct DaemonState {
     pub delivery_router: String,
 }
 
+impl DaemonState {
+    /// An exact duplicate returns its original, lower sequence, so the total only moves up here.
+    fn record_journaled(&mut self, seq: u64) {
+        self.last_heartbeat = unix_now();
+        self.total_messages = self.total_messages.max(seq);
+    }
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -948,7 +960,18 @@ fn normalize_room(raw: &str) -> String {
     }
 }
 
-fn read_all_messages_unlocked(repo_root: &Path) -> Vec<BusMessage> {
+/// Resolves reader trust once per command and reports a configured but unusable roster.
+fn journal_trust(stderr: &mut dyn Write) -> JournalTrust {
+    JournalTrust::configured(unix_now()).unwrap_or_else(|reason| {
+        let _ = writeln!(
+            stderr,
+            "chinwag bus: PQC trust unavailable ({reason}); no stored message can be verified"
+        );
+        JournalTrust::Unavailable
+    })
+}
+
+fn read_all_messages_unlocked(repo_root: &Path, trust: &JournalTrust) -> Vec<BusMessage> {
     let path = messages_jsonl_path(repo_root);
     let Ok(file) = File::open(path) else {
         return Vec::new();
@@ -961,17 +984,19 @@ fn read_all_messages_unlocked(repo_root: &Path) -> Vec<BusMessage> {
             continue;
         }
         if let Ok(mut msg) = serde_json::from_str::<BusMessage>(trimmed) {
-            let _ = verify_detached_bus_signature(repo_root, &mut msg);
+            msg.sig_verified = trust.accepts(&msg, unix_now(), |m| {
+                verify_detached_bus_signature(repo_root, &mut m.clone())
+            });
             out.push(msg);
         }
     }
     out
 }
 
-fn read_all_messages(repo_root: &Path) -> Vec<BusMessage> {
+fn read_all_messages(repo_root: &Path, trust: &JournalTrust) -> Vec<BusMessage> {
     // This legacy query is observational. It must not create/chmod a lock or
     // silently acquire mutation authority merely to render a history view.
-    read_all_messages_unlocked(repo_root)
+    read_all_messages_unlocked(repo_root, trust)
 }
 
 /// Diagnostic row count only: the history reader counts every parseable message
@@ -1543,7 +1568,11 @@ fn format_bus_line(m: &BusMessage) -> String {
         m.sender_endpoint_id.clone()
     };
     let time_local = format_local_wall_clock(&m.ts_iso);
-    let sig_badge = if m.sig_verified { " ✓ed25519" } else { "" };
+    let sig_badge = match (m.sig_verified, m.signature_mldsa65_b64url.is_some()) {
+        (true, true) => " ✓ml-dsa-65",
+        (true, false) => " ✓ed25519",
+        (false, _) => "",
+    };
     let task_badge = m
         .task_id
         .as_deref()
@@ -2197,8 +2226,7 @@ fn process_release_daemon_event(
                         && let Ok((seq, _)) = ingress.publish(&receipt, tx, peer)
                         && let Ok(mut guard) = state.lock()
                     {
-                        guard.last_heartbeat = unix_now();
-                        guard.total_messages = seq;
+                        guard.record_journaled(seq);
                         let _ = write_daemon_state(repo_root, &guard);
                     }
                 }
@@ -2255,8 +2283,7 @@ fn process_release_daemon_event(
                                 && let Ok((seq, _)) = ingress.publish(&receipt, tx, peer)
                                 && let Ok(mut guard) = state.lock()
                             {
-                                guard.last_heartbeat = unix_now();
-                                guard.total_messages = seq;
+                                guard.record_journaled(seq);
                                 let _ = write_daemon_state(repo_root, &guard);
                             }
                         }
@@ -2945,6 +2972,7 @@ async fn run_daemon_loop_reexecable(
         let done_tx = release_done_tx;
         let sched_for_worker = retry_scheduler.clone();
         let gate_for_worker = release_job_gate.clone();
+        let pqc_for_worker = pqc.clone();
         release_worker_handle = Some(tokio::spawn(async move {
             let mut cleaned_stale_reexec = false;
             while let Some(job) = job_rx.recv().await {
@@ -2954,6 +2982,7 @@ async fn run_daemon_loop_reexecable(
                 let journal_clone = journal_for_worker.clone();
                 let ep_clone = ep_for_worker.clone();
                 let sched_clone = sched_for_worker.clone();
+                let pqc_clone = pqc_for_worker.clone();
                 let events = tokio::task::spawn_blocking(move || {
                     let home_dir = chinwag_cli::release_sync::resolve_home_dir()?;
                     if need_cleanup {
@@ -2969,6 +2998,7 @@ async fn run_daemon_loop_reexecable(
                             &ep_clone,
                             &sched_clone,
                             job,
+                            pqc_clone.as_deref().map(PqcIngress::release_trust),
                         ),
                     )
                 })
@@ -3301,8 +3331,7 @@ async fn run_daemon_loop_reexecable(
                         };
                         let served = context.serve(conn, |message, seq| {
                             let update = state_clone.lock().map_err(|_| ()).and_then(|mut guard| {
-                                guard.last_heartbeat = unix_now();
-                                guard.total_messages = seq;
+                                guard.record_journaled(seq);
                                 write_daemon_state(&repo_clone, &guard)
                             });
                             if update.is_err() {
@@ -3450,7 +3479,7 @@ async fn run_daemon_loop_reexecable(
                     } else { Err(()) };
                     let result = result.and_then(|(seq, subscribers)| {
                             let update = state_clone.lock().map_err(|_| ()).and_then(|mut guard| {
-                                guard.last_heartbeat = unix_now(); guard.total_messages = seq;
+                                guard.record_journaled(seq);
                                 write_daemon_state(&repo_clone, &guard)
                             });
                             if update.is_err() { let _ = state_error.try_send(()); return Err(()); }
@@ -3849,7 +3878,7 @@ fn print_bus_help(stdout: &mut dyn Write) -> u8 {
   chinwag bus receipt --id <ORIGINAL-ID> --digest <SHA256> [--repo <path>] --json
   chinwag bus daemon [--port <44330>] [--repo <path>] [--no-governors] [--no-release-sync]
   chinwag bus daemon --bus-security-policy <dual-transition|strict-pqc-only> --pqc-root-pin <ABS_JSON>
-    --pqc-roster <ABS_JSON> --pqc-kem-seed <ABS_0600_FILE>
+    --pqc-roster <ABS_JSON> --pqc-kem-seed <ABS_0600_FILE> [--pqc-relay-k2-pub <ABS_B64URL_FILE>]
   chinwag bus daemon --network-room-origin <HTTPS> --network-coordinator <PUBLIC-ID> --network-peer <PUBLIC-ID>
     --relay-origin <HTTPS> --expected-relay-origin <HTTPS> --network-configuration <ID> --network-generation <U64> [--relay-only]
   chinwag bus send --from <SEAT#INSTANCE> [--room <ROOM>] [--to <ADDRESS,...>] [--task <TASK-ID>] [--json] --message <BODY>
@@ -3998,6 +4027,7 @@ impl Drop for NativeWaitSubscription {
 /// No PQC flags keeps the legacy daemon. A partial set is refused, not treated as legacy.
 fn load_pqc_ingress(
     args: &std::collections::BTreeMap<String, String>,
+    repo_root: &Path,
 ) -> Result<Option<PqcIngress>, &'static str> {
     if args.is_empty() {
         return Ok(None);
@@ -4014,15 +4044,20 @@ fn load_pqc_ingress(
     };
     let policy = parse_bus_security_policy(get("--bus-security-policy")?)
         .ok_or("unknown_bus_security_policy")?;
-    let (root_pin, roster, kem_seed) = (
-        path("--pqc-root-pin")?,
-        path("--pqc-roster")?,
-        path("--pqc-kem-seed")?,
-    );
+    let files = PqcIngressFiles {
+        root_pin: path("--pqc-root-pin")?,
+        roster: path("--pqc-roster")?,
+        kem_seed: path("--pqc-kem-seed")?,
+        relay_k2_pub: args
+            .contains_key(PQC_RELAY_K2_FLAG)
+            .then(|| path(PQC_RELAY_K2_FLAG))
+            .transpose()?,
+        repo_root,
+    };
     let binary = std::env::current_exe()
         .ok()
         .and_then(|exe| chinwag_cli::release_sync::local_binary_sha256(&exe));
-    PqcIngress::load(policy, root_pin, roster, kem_seed, binary, unix_now()).map(Some)
+    PqcIngress::load(policy, &files, binary, unix_now()).map(Some)
 }
 
 pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
@@ -4122,7 +4157,11 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
                 }
                 i += 2;
             }
-            "--bus-security-policy" | "--pqc-root-pin" | "--pqc-roster" | "--pqc-kem-seed" => {
+            "--bus-security-policy"
+            | "--pqc-root-pin"
+            | "--pqc-roster"
+            | "--pqc-kem-seed"
+            | PQC_RELAY_K2_FLAG => {
                 let value = args.get(i + 1).filter(|value| !value.starts_with("--"));
                 let Some(value) = value.filter(|_| sub == "daemon") else {
                     let _ = writeln!(stderr, "chinwag bus: invalid_pqc_configuration");
@@ -4793,7 +4832,7 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
         }
         "worker" => scheduler_admission_required(stderr),
         "daemon" => {
-            let pqc = match load_pqc_ingress(&pqc_args) {
+            let pqc = match load_pqc_ingress(&pqc_args, &repo_root) {
                 Ok(pqc) => pqc.map(Arc::new),
                 Err(reason) => {
                     let _ = writeln!(stderr, "chinwag bus daemon HELD: {reason}");
@@ -4950,7 +4989,8 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
                 .as_deref()
                 .filter(|r| *r != "all" && *r != "#all")
                 .map(normalize_room);
-            let all = read_all_messages(&repo_root);
+            let trust = journal_trust(stderr);
+            let all = read_all_messages(&repo_root, &trust);
             let filtered: Vec<BusMessage> = all
                 .into_iter()
                 .filter(|m| {
@@ -4981,7 +5021,7 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
                 let mut last_seq = slice.last().map(|m| m.seq).unwrap_or(0);
                 loop {
                     std::thread::sleep(Duration::from_millis(450));
-                    let current = read_all_messages(&repo_root);
+                    let current = read_all_messages(&repo_root, &trust);
                     for m in current {
                         if m.seq > last_seq
                             && filter_room.as_ref().is_none_or(|r| &m.room == r)
@@ -5016,7 +5056,11 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
                     return 2;
                 }
             };
-            let all = read_all_messages(&repo_root);
+            let trust = journal_trust(stderr);
+            if matches!(trust, JournalTrust::Unavailable) {
+                return 2;
+            }
+            let all = read_all_messages(&repo_root, &trust);
             let matching: Vec<BusMessage> = all
                 .into_iter()
                 .filter(|m| {
@@ -5048,7 +5092,7 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
         }
         "wake" | "route" => scheduler_admission_required(stderr),
         "roster" | "top" => {
-            let all = read_all_messages(&repo_root);
+            let all = read_all_messages(&repo_root, &journal_trust(stderr));
             let active_tasks = parse_active_tasks_from_markdown(&repo_root);
             let seats = [
                 ("RUST", "Codex - GPT-6.1-SOL Ultra"),
@@ -5187,7 +5231,7 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
         }
         _ => {
             let daemon = read_daemon_state(&repo_root);
-            let all = read_all_messages(&repo_root);
+            let all = read_all_messages(&repo_root, &journal_trust(stderr));
             let mgmt_count = all.iter().filter(|m| m.room == "#mgmt").count();
             let eng_count = all.iter().filter(|m| m.room == "#eng").count();
             let qa_count = all.iter().filter(|m| m.room == "#qa").count();
@@ -5726,7 +5770,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let history = read_all_messages(repo.path());
+        let history = read_all_messages(repo.path(), &JournalTrust::Legacy);
         assert_eq!(history.len(), 3);
         assert!(history.iter().all(|message| !message.sig_verified));
         assert_eq!(count_parseable_journal_messages(repo.path()), history.len());
@@ -5743,18 +5787,21 @@ mod tests {
         bytes.extend_from_slice(row.as_bytes());
         fs::write(path, bytes).unwrap();
         assert_eq!(count_parseable_journal_messages(repo.path()), 1);
-        assert_eq!(read_all_messages(repo.path()).len(), 1);
+        assert_eq!(
+            read_all_messages(repo.path(), &JournalTrust::Legacy).len(),
+            1
+        );
     }
 
     #[test]
     fn diagnostic_journal_count_open_failure_matches_empty_history() {
         let repo = tempfile::tempdir().unwrap();
         assert_eq!(count_parseable_journal_messages(repo.path()), 0);
-        assert!(read_all_messages(repo.path()).is_empty());
+        assert!(read_all_messages(repo.path(), &JournalTrust::Legacy).is_empty());
         // Deterministic open failure, independent of the test user's privileges.
         fs::write(repo.path().join(".chinwag"), b"not a directory").unwrap();
         assert_eq!(count_parseable_journal_messages(repo.path()), 0);
-        assert!(read_all_messages(repo.path()).is_empty());
+        assert!(read_all_messages(repo.path(), &JournalTrust::Legacy).is_empty());
     }
 
     #[test]
@@ -5970,7 +6017,7 @@ mod tests {
             original.ts_iso = timestamp.into();
             assert!(valid_federation_original(&root, &mut original));
             assert_eq!(persist_local_publication(&root, &original).unwrap(), 1);
-            let stored = read_all_messages(&root);
+            let stored = read_all_messages(&root, &JournalTrust::Legacy);
             assert_eq!(stored.len(), 1);
             assert_eq!(format_local_wall_clock(timestamp), timestamp);
             assert!(format_bus_line(&stored[0]).contains(timestamp));
@@ -6055,7 +6102,10 @@ mod tests {
             );
             assert_eq!(result.is_ok(), !explicit);
             assert_eq!(local_called.get(), !explicit);
-            assert_eq!(read_all_messages(temp.path()).len(), usize::from(!explicit));
+            assert_eq!(
+                read_all_messages(temp.path(), &JournalTrust::Legacy).len(),
+                usize::from(!explicit)
+            );
         }
     }
 
@@ -6151,7 +6201,7 @@ mod tests {
         conflict.body.push_str("conflict");
         assert!(reopened.publish(&conflict, &tx, None).is_err());
         assert!(rx.try_recv().is_err());
-        assert_eq!(read_all_messages(&root).len(), 1);
+        assert_eq!(read_all_messages(&root, &JournalTrust::Legacy).len(), 1);
         assert!(!root.join(".chinwag/bus/bus.sqlite").exists());
     }
 
@@ -6267,7 +6317,7 @@ mod tests {
             sign_bus_message(&mut msg, &secret);
             assert!(verify_detached_bus_signature(temp.path(), &mut msg));
             assert_eq!(persist_local_publication(temp.path(), &msg).unwrap(), 1);
-            let stored = read_all_messages(temp.path());
+            let stored = read_all_messages(temp.path(), &JournalTrust::Legacy);
             assert_eq!(stored.len(), 1);
             assert!(stored[0].sig_verified);
             assert_eq!(stored[0].body, body);
@@ -6763,6 +6813,7 @@ mod tests {
                     "ep-test",
                     &Mutex::new(ReleaseDaemonScheduler::default()),
                     ReleaseDaemonJob::StartupCatchup,
+                    None,
                 );
                 sched.on_catchup_send_full();
             } else {

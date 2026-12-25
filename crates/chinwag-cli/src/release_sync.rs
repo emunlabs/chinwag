@@ -32,6 +32,7 @@ use crate::bus_v4::{
 };
 use crate::canonical_seat_pubkeys::CANONICAL_SEAT_PUBKEYS;
 use chinwag_pqc::mldsa::MlDsa65Seed;
+use chinwag_pqc::trust::VerifiedOfflineRoster;
 use chinwag_swarm::identity::Identity;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::{TryRngCore, rngs::OsRng};
@@ -941,9 +942,18 @@ impl ReleaseArtifactStore for WranglerR2ArtifactStore {
     }
 }
 
+/// ML-DSA-65 release authority taken from a root-verified roster.
+#[derive(Clone, Copy)]
+pub struct ReleasePqcTrust<'a> {
+    pub roster: &'a VerifiedOfflineRoster,
+    pub policy: BusV4Policy,
+}
+
 struct ReleaseTrustRoots<'a> {
     seat_pubkeys: &'a [(&'a str, [u8; 32])],
     allowed_signers: &'a [&'a str],
+    /// Trust the caller already verified. Without it, PQC trust comes from the environment.
+    pqc: Option<ReleasePqcTrust<'a>>,
 }
 
 impl ReleaseTrustRoots<'static> {
@@ -951,6 +961,7 @@ impl ReleaseTrustRoots<'static> {
         Self {
             seat_pubkeys: CANONICAL_SEAT_PUBKEYS,
             allowed_signers: ALLOWED_RELEASE_SIGNERS,
+            pqc: None,
         }
     }
 }
@@ -3168,19 +3179,19 @@ impl ReleaseSigner {
     fn sign(&self, legacy: BusMessage) -> Result<BusMessage, ReleaseSyncError> {
         let message = dual_sign_release_manifest(legacy, &self.seed)
             .map_err(|_| ReleaseSyncError::SignatureInvalid)?;
-        verify_release_v4(&message, &self.trust, now_unix_secs())?;
+        verify_release_v4(&message, &self.trust.roster, now_unix_secs())?;
         Ok(message)
     }
 }
 
-// Releases retain the pinned Ed25519 witness even after the cohort gate.
-// Require v4 directly, without applying the v4-only native-wait wire rule.
+// Our publisher keeps the pinned Ed25519 witness even after the cohort gate, so this
+// requires v4 without applying the strict rule that refuses Ed25519 fields.
 fn verify_release_v4(
     message: &BusMessage,
-    trust: &PqcTrust,
+    roster: &VerifiedOfflineRoster,
     now: u64,
 ) -> Result<(), ReleaseSyncError> {
-    verify_bus_message_v4_with_roster(message, &trust.roster, BusV4Policy::DualTransition, now)
+    verify_bus_message_v4_with_roster(message, roster, BusV4Policy::DualTransition, now)
         .map_err(|_| ReleaseSyncError::SignatureInvalid)
 }
 
@@ -3194,25 +3205,11 @@ pub fn verify_release_built_message(
     verify_release_built_message_with_roots(msg, &ReleaseTrustRoots::production())
 }
 
-fn verify_release_built_message_with_roots(
+fn verify_release_ed25519(
     msg: &BusMessage,
+    base_seat: &str,
     roots: &ReleaseTrustRoots<'_>,
-) -> Result<ReleaseManifestV1, ReleaseSyncError> {
-    if !is_release_built_candidate(msg) {
-        return Err(ReleaseSyncError::NotAReleaseMessage);
-    }
-    let address = ActorAddress::parse(&msg.sender)
-        .and_then(ActorAddress::require_instance)
-        .map_err(|_| ReleaseSyncError::SignatureInvalid)?;
-    if let Some(ref to) = msg.to
-        && agent_instance::parse_recipients(to).is_err()
-    {
-        return Err(ReleaseSyncError::SignatureInvalid);
-    }
-    let base_seat = address.seat();
-    if !roots.is_allowed_release_signer(base_seat) {
-        return Err(ReleaseSyncError::UnauthorizedSigner);
-    }
+) -> Result<(), ReleaseSyncError> {
     let pinned_pubkey = roots
         .lookup_pubkey(base_seat)
         .ok_or(ReleaseSyncError::UnauthorizedSigner)?;
@@ -3258,19 +3255,57 @@ fn verify_release_built_message_with_roots(
     let payload = canonical_bus_signing_payload(msg);
     verifying_key
         .verify_strict(payload.as_bytes(), &signature)
-        .map_err(|_| ReleaseSyncError::SignatureInvalid)?;
+        .map_err(|_| ReleaseSyncError::SignatureInvalid)
+}
 
-    let policy =
-        release_policy()?.or_else(|| PqcTrust::configured().then_some(BusV4Policy::DualTransition));
-    if let Some(policy) = policy
-        && (policy == BusV4Policy::StrictPqcOnly
-            || msg.sig_version.is_some()
-            || msg.sender_key_id_mldsa65.is_some()
-            || msg.signature_mldsa65_b64url.is_some())
+fn verify_release_built_message_with_roots(
+    msg: &BusMessage,
+    roots: &ReleaseTrustRoots<'_>,
+) -> Result<ReleaseManifestV1, ReleaseSyncError> {
+    if !is_release_built_candidate(msg) {
+        return Err(ReleaseSyncError::NotAReleaseMessage);
+    }
+    let address = ActorAddress::parse(&msg.sender)
+        .and_then(ActorAddress::require_instance)
+        .map_err(|_| ReleaseSyncError::SignatureInvalid)?;
+    if let Some(ref to) = msg.to
+        && agent_instance::parse_recipients(to).is_err()
     {
+        return Err(ReleaseSyncError::SignatureInvalid);
+    }
+    let base_seat = address.seat();
+    if !roots.is_allowed_release_signer(base_seat) {
+        return Err(ReleaseSyncError::UnauthorizedSigner);
+    }
+    let configured = release_policy()?;
+    let policy = if configured == Some(BusV4Policy::StrictPqcOnly) {
+        configured
+    } else {
+        roots
+            .pqc
+            .map(|pqc| pqc.policy)
+            .or(configured)
+            .or_else(|| PqcTrust::configured().then_some(BusV4Policy::DualTransition))
+    };
+    let strict = policy == Some(BusV4Policy::StrictPqcOnly);
+    let has_ed25519 = msg.pubkey_ed25519.is_some() || msg.signature_ed25519.is_some();
+    let has_v4 = msg.sig_version.is_some()
+        || msg.sender_key_id_mldsa65.is_some()
+        || msg.signature_mldsa65_b64url.is_some();
+    // Strict bus traffic carries no Ed25519 witness. One that is present must still be genuine.
+    if has_ed25519 || !strict {
+        verify_release_ed25519(msg, base_seat, roots)?;
+    }
+    if strict || (policy.is_some() && has_v4) {
         let now = now_unix_secs();
-        let trust = PqcTrust::load(now).map_err(ReleaseSyncError::SigningIdentityUnavailable)?;
-        verify_release_v4(msg, &trust, now)?;
+        match roots.pqc {
+            Some(pqc) => verify_release_v4(msg, pqc.roster, now)?,
+            None => {
+                let trust =
+                    PqcTrust::load(now).map_err(ReleaseSyncError::SigningIdentityUnavailable)?;
+                verify_release_v4(msg, &trust.roster, now)?;
+            }
+        }
     }
 
     let raw_json = msg
@@ -4717,13 +4752,17 @@ pub fn execute_release_daemon_job(
     local_iroh_endpoint: &str,
     scheduler: &Mutex<ReleaseDaemonScheduler>,
     job: ReleaseDaemonJob,
+    pqc: Option<ReleasePqcTrust<'_>>,
 ) -> Vec<ReleaseDaemonEvent> {
     execute_release_daemon_job_inner(
         home_dir,
         messages_jsonl_path,
         store,
         local_iroh_endpoint,
-        &ReleaseTrustRoots::production(),
+        &ReleaseTrustRoots {
+            pqc,
+            ..ReleaseTrustRoots::production()
+        },
         None,
         scheduler,
         job,
@@ -5194,6 +5233,101 @@ mod tests {
     }
 
     #[test]
+    fn strict_release_needs_only_a_pinned_ml_dsa_release_key() {
+        use crate::bus_v4::{BUS_SIGNING_ROLE, sign_bus_message_v4};
+        use chinwag_pqc::trust::VerifiedRoleKey;
+        let release = MlDsa65Seed::from_bytes([1; 32]).unwrap();
+        let other = MlDsa65Seed::from_bytes([2; 32]).unwrap();
+        let now = now_unix_secs();
+        let entry = |seat: &str, seed: &MlDsa65Seed| {
+            let pubkey = seed.verifying_key();
+            let key = VerifiedRoleKey {
+                seat: seat.into(),
+                role: BUS_SIGNING_ROLE.into(),
+                generation: 1,
+                key_id: pubkey.key_id(),
+                pubkey,
+                not_before_unix: now - 1,
+                not_after_unix: now + 3600,
+            };
+            (key.key_id, key)
+        };
+        let roster = VerifiedOfflineRoster {
+            roster_epoch: 1,
+            min_roster_epoch: 1,
+            expires_at_unix: now + 3600,
+            bound_release_artifact_sha256: None,
+            preauthorized_successor: None,
+            revoked_ids: Default::default(),
+            active_keys: [entry("INFRAJR", &release), entry("RUST", &other)].into(),
+        };
+        let ed = random_signing_key();
+        let table = [("INFRAJR", ed.verifying_key().to_bytes())];
+        let verify = |message: &BusMessage, policy| {
+            let roots = ReleaseTrustRoots {
+                seat_pubkeys: &table,
+                allowed_signers: ALLOWED_RELEASE_SIGNERS,
+                pqc: Some(ReleasePqcTrust {
+                    roster: &roster,
+                    policy,
+                }),
+            };
+            verify_release_built_message_with_roots(message, &roots).map(|_| ())
+        };
+        let digest = "cd".repeat(32);
+        let manifest = ReleaseManifestV1 {
+            schema: RELEASE_MANIFEST_SCHEMA.into(),
+            binary: "chinwag".into(),
+            target_triple: CURRENT_TARGET_TRIPLE.into(),
+            git_commit: "e3066b482cece10f1f60e539b80c1daef743b9fc".into(),
+            commit_epoch: 1,
+            built_at_ms: 1,
+            sha256: digest.clone(),
+            blake3: digest.clone(),
+            size_bytes: 1,
+            artifact_key: expected_artifact_key("chinwag", CURRENT_TARGET_TRIPLE, &digest),
+            rollback: false,
+        };
+        let body = format!(
+            "{RELEASE_BUILT_PREFIX}{}",
+            serde_json::to_string(&manifest).unwrap()
+        );
+        let actor = "INFRAJR#5b7a79c5635207d8287ece79686f4ec2";
+        let ed_only = sign_structured_bus_message(
+            &ActorAddress::parse(actor).unwrap(),
+            "#all",
+            None,
+            body,
+            &ed,
+        );
+        let mut dual = ed_only.clone();
+        sign_bus_message_v4(&mut dual, &release).unwrap();
+        let mut strict = dual.clone();
+        strict.pubkey_ed25519 = None;
+        strict.signature_ed25519 = None;
+
+        let refused = Err(ReleaseSyncError::SignatureInvalid);
+        assert_eq!(verify(&strict, BusV4Policy::StrictPqcOnly), Ok(()));
+        assert_eq!(verify(&ed_only, BusV4Policy::StrictPqcOnly), refused);
+        assert_eq!(verify(&ed_only, BusV4Policy::DualTransition), Ok(()));
+        // Before the strict cutover a release still needs the pinned Ed25519 key as well.
+        assert_eq!(verify(&strict, BusV4Policy::DualTransition), refused);
+        assert_eq!(verify(&dual, BusV4Policy::DualTransition), Ok(()));
+
+        let mut wrong_key = strict.clone();
+        sign_bus_message_v4(&mut wrong_key, &other).unwrap();
+        let mut unpinned = strict.clone();
+        sign_bus_message_v4(&mut unpinned, &MlDsa65Seed::from_bytes([3; 32]).unwrap()).unwrap();
+        let mut tampered = strict.clone();
+        tampered.body = tampered.body.replacen("e3066b48", "f3066b48", 1);
+        let mut bad_witness = dual.clone();
+        bad_witness.signature_ed25519 = Some("00".repeat(64));
+        for message in [wrong_key, unpinned, tampered, bad_witness] {
+            assert_eq!(verify(&message, BusV4Policy::StrictPqcOnly), refused);
+        }
+    }
+
+    #[test]
     fn trust_only_receiver_rejects_invalid_v4_without_enabling_publication() {
         use crate::bus_v4::{PolicyCases, emit_dual_signed_release_built, run_policy_cases};
         let Some(dir) = run_policy_cases(PolicyCases::Receiver) else {
@@ -5207,6 +5341,7 @@ mod tests {
         let roots = ReleaseTrustRoots {
             seat_pubkeys: &table,
             allowed_signers: ALLOWED_RELEASE_SIGNERS,
+            pqc: None,
         };
         let seed = MlDsa65Seed::load_from_0600_file_nofollow(&dir.join("bus.seed")).unwrap();
         let mut msg = emit_dual_signed_release_built(
@@ -5256,6 +5391,7 @@ mod tests {
         let roots = ReleaseTrustRoots {
             seat_pubkeys: &table,
             allowed_signers: ALLOWED_RELEASE_SIGNERS,
+            pqc: None,
         };
         let store = InMemoryArtifactStore::new();
         let actor = "INFRAJR#5b7a79c5635207d8287ece79686f4ec2";
@@ -5438,6 +5574,7 @@ mod tests {
         let roots = ReleaseTrustRoots {
             seat_pubkeys: &seat_table,
             allowed_signers: ALLOWED_RELEASE_SIGNERS,
+            pqc: None,
         };
 
         let store = InMemoryArtifactStore::new();
@@ -5637,6 +5774,7 @@ mod tests {
         let roots = ReleaseTrustRoots {
             seat_pubkeys: &seat_table,
             allowed_signers: ALLOWED_RELEASE_SIGNERS,
+            pqc: None,
         };
         let store = InMemoryArtifactStore::new();
 
@@ -5722,6 +5860,7 @@ mod tests {
         let roots = ReleaseTrustRoots {
             seat_pubkeys: &seat_table,
             allowed_signers: ALLOWED_RELEASE_SIGNERS,
+            pqc: None,
         };
         let store = InMemoryArtifactStore::new();
         let v1_bin = build_macho_test_binary(&build_dir, "tamper");
@@ -5820,6 +5959,7 @@ mod tests {
         let roots = ReleaseTrustRoots {
             seat_pubkeys: &seat_table,
             allowed_signers: ALLOWED_RELEASE_SIGNERS,
+            pqc: None,
         };
         let store = InMemoryArtifactStore::new();
 
@@ -5896,6 +6036,7 @@ mod tests {
         let roots = ReleaseTrustRoots {
             seat_pubkeys: &seat_table,
             allowed_signers: ALLOWED_RELEASE_SIGNERS,
+            pqc: None,
         };
         let store = InMemoryArtifactStore::new();
         let bin_100 = build_macho_test_binary(&build_dir, "ep100");
@@ -6141,6 +6282,7 @@ mod tests {
         let roots = ReleaseTrustRoots {
             seat_pubkeys: &seat_table,
             allowed_signers: ALLOWED_RELEASE_SIGNERS,
+            pqc: None,
         };
         let store = std::sync::Arc::new(InMemoryArtifactStore::new());
         let bin_101 = build_macho_test_binary(&build_dir, "ep101");
@@ -6192,6 +6334,7 @@ mod tests {
             let race_roots = ReleaseTrustRoots {
                 seat_pubkeys: &race_table,
                 allowed_signers: ALLOWED_RELEASE_SIGNERS,
+                pqc: None,
             };
             apply_release_built_message_inner(
                 &sub_home_race,
@@ -6276,6 +6419,7 @@ mod tests {
         let roots = ReleaseTrustRoots {
             seat_pubkeys: &seat_table,
             allowed_signers: ALLOWED_RELEASE_SIGNERS,
+            pqc: None,
         };
         assert!(
             sync_releases_from_journal_per_binary_inner(
@@ -6319,6 +6463,7 @@ mod tests {
         let roots = ReleaseTrustRoots {
             seat_pubkeys: &seat_table,
             allowed_signers: ALLOWED_RELEASE_SIGNERS,
+            pqc: None,
         };
         let store = InMemoryArtifactStore::new();
         let cw_bin = build_macho_test_binary(&build_dir, "cw");
@@ -6413,6 +6558,7 @@ mod tests {
         let roots = ReleaseTrustRoots {
             seat_pubkeys: &seat_table,
             allowed_signers: ALLOWED_RELEASE_SIGNERS,
+            pqc: None,
         };
         let store = InMemoryArtifactStore::new();
         let good_bin = build_macho_test_binary(&build_dir, "good");
@@ -6793,6 +6939,7 @@ mod tests {
         let roots = ReleaseTrustRoots {
             seat_pubkeys: &seat_table,
             allowed_signers: ALLOWED_RELEASE_SIGNERS,
+            pqc: None,
         };
         let store = PerKeyFaultStore::new();
         let actor_str = format!("INFRAJR#{}", agent_instance::new_instance_id().unwrap());
@@ -7226,6 +7373,7 @@ mod tests {
         let roots = ReleaseTrustRoots {
             seat_pubkeys: &seat_table,
             allowed_signers: ALLOWED_RELEASE_SIGNERS,
+            pqc: None,
         };
         let store = InMemoryArtifactStore::new();
         let actor_str = format!("INFRAJR#{}", agent_instance::new_instance_id().unwrap());
@@ -7408,6 +7556,7 @@ mod tests {
         let roots = ReleaseTrustRoots {
             seat_pubkeys: &seat_table,
             allowed_signers: ALLOWED_RELEASE_SIGNERS,
+            pqc: None,
         };
         let src_bin = build_macho_test_binary(&build_dir, "pipe_upload_v1");
         let actor_str = format!("INFRAJR#{}", agent_instance::new_instance_id().unwrap());
@@ -7515,6 +7664,7 @@ mod tests {
         let roots = ReleaseTrustRoots {
             seat_pubkeys: &seat_table,
             allowed_signers: ALLOWED_RELEASE_SIGNERS,
+            pqc: None,
         };
         let src_bin = build_macho_test_binary(&build_dir, "slow_r2_v1");
         let actor_str = format!("INFRAJR#{}", agent_instance::new_instance_id().unwrap());
@@ -7691,6 +7841,7 @@ mod tests {
         let roots = ReleaseTrustRoots {
             seat_pubkeys: &seat_table,
             allowed_signers: ALLOWED_RELEASE_SIGNERS,
+            pqc: None,
         };
         let store = InMemoryArtifactStore::new();
         let actor_str = format!("INFRAJR#{}", agent_instance::new_instance_id().unwrap());
@@ -7853,6 +8004,7 @@ mod tests {
         let roots = ReleaseTrustRoots {
             seat_pubkeys: &seat_table,
             allowed_signers: ALLOWED_RELEASE_SIGNERS,
+            pqc: None,
         };
         let store = InMemoryArtifactStore::new();
         let actor_str = format!("INFRAJR#{}", agent_instance::new_instance_id().unwrap());
@@ -7987,6 +8139,7 @@ mod tests {
         let roots = ReleaseTrustRoots {
             seat_pubkeys: &seat_table,
             allowed_signers: ALLOWED_RELEASE_SIGNERS,
+            pqc: None,
         };
         let store = Arc::new(InMemoryArtifactStore::new());
         let actor_str = format!("INFRAJR#{}", agent_instance::new_instance_id().unwrap());
@@ -8032,6 +8185,7 @@ mod tests {
             let local_roots = ReleaseTrustRoots {
                 seat_pubkeys: &local_table,
                 allowed_signers: ALLOWED_RELEASE_SIGNERS,
+                pqc: None,
             };
             publish_release_inner(
                 PublishReleaseRequest {
@@ -8097,6 +8251,7 @@ mod tests {
         let roots = ReleaseTrustRoots {
             seat_pubkeys: &seat_table,
             allowed_signers: ALLOWED_RELEASE_SIGNERS,
+            pqc: None,
         };
         let store = InMemoryArtifactStore::new();
         let actor_str = format!("INFRAJR#{}", agent_instance::new_instance_id().unwrap());
@@ -8247,6 +8402,7 @@ mod tests {
         let roots = ReleaseTrustRoots {
             seat_pubkeys: &seat_table,
             allowed_signers: ALLOWED_RELEASE_SIGNERS,
+            pqc: None,
         };
         let store = InMemoryArtifactStore::new();
         let actor_str = format!("INFRAJR#{}", agent_instance::new_instance_id().unwrap());

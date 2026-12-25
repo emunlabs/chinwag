@@ -134,14 +134,57 @@ impl PqcTrust {
             now,
         )
         .map_err(|_| "invalid or expired PQC roster")?;
-        if roster.bound_release_artifact_sha256 != artifact {
-            return Err("PQC roster artifact binding mismatch");
-        }
         Ok(Self {
             root,
             min_authority_epoch: pin.min_authority_epoch,
             roster,
         })
+    }
+}
+
+/// The signature trust a journal reader applies to stored rows.
+pub enum JournalTrust {
+    /// No PQC trust is configured, so the caller's Ed25519 check decides.
+    Legacy,
+    Pqc {
+        roster: Box<VerifiedOfflineRoster>,
+        policy: BusV4Policy,
+    },
+    /// PQC trust is configured but unusable. No row verifies.
+    Unavailable,
+}
+
+impl JournalTrust {
+    /// Reads the same configuration as `chinwag bus wait`, so both show the same messages.
+    pub fn configured(now_unix: u64) -> Result<Self, &'static str> {
+        let policy = BusV4Policy::configured("CHINWAG_BUS_SIG_POLICY")?;
+        if policy.is_none() && !PqcTrust::configured() {
+            return Ok(Self::Legacy);
+        }
+        Ok(Self::Pqc {
+            roster: Box::new(PqcTrust::load(now_unix)?.roster),
+            policy: policy.unwrap_or(BusV4Policy::DualTransition),
+        })
+    }
+
+    pub fn accepts(
+        &self,
+        message: &BusMessage,
+        now_unix: u64,
+        legacy_verify: impl Fn(&BusMessage) -> bool,
+    ) -> bool {
+        match self {
+            Self::Legacy => legacy_verify(message),
+            Self::Pqc { roster, policy } => verify_bus_message_policy_with_legacy(
+                message,
+                roster,
+                *policy,
+                now_unix,
+                legacy_verify,
+            )
+            .is_ok(),
+            Self::Unavailable => false,
+        }
     }
 }
 

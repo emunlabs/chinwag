@@ -336,6 +336,13 @@ impl BlindPqcTransportV3 {
         }
     }
 
+    /// Starts from replay state recorded before a restart.
+    #[must_use]
+    pub fn with_replay_window(mut self, window: ReplayWindow) -> Self {
+        self.replay_window = window;
+        self
+    }
+
     pub fn decap_count(&self) -> usize {
         self.decap_counter.load(Ordering::SeqCst)
     }
