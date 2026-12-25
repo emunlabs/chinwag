@@ -138,6 +138,13 @@ pub struct RootTrustPinFile {
     pub alg: String,
     pub root_pubkey_b64url: String,
     pub root_fingerprint_sha256: String,
+    /// Chooses how the running binary is bound to this trust.
+    ///
+    /// - `Some`: exact. Only that binary may use the pin, and the roster must name the same
+    ///   digest. Any upgrade is refused until the operator installs a new pin and roster.
+    /// - `None`: root-pinned. The root key and epoch floors still apply, but the binary may
+    ///   change. A digest inside the roster then only records the release it was issued for, and
+    ///   `ReleaseSync` signature checks decide which binaries get installed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound_release_artifact_sha256: Option<String>,
     pub min_roster_epoch: u64,

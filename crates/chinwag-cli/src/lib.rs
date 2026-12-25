@@ -39,6 +39,8 @@ pub mod bus_observation;
 #[cfg(target_os = "macos")]
 pub mod bus_pqc_ingress;
 #[cfg(target_os = "macos")]
+mod bus_pqc_replay;
+#[cfg(target_os = "macos")]
 pub mod bus_recovery;
 #[cfg(target_os = "macos")]
 pub mod bus_recovery_run;

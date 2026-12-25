@@ -19,20 +19,36 @@ const ROOM_SECRET: [u8; 32] = [0x46; 32];
 const LIMIT: Duration = Duration::from_secs(5);
 
 struct Fixture {
-    _temp: tempfile::TempDir,
+    _temp: Option<tempfile::TempDir>,
     root: PathBuf,
     template: BusMessage,
     ed25519: SecretKey,
     rust: MlDsa65Seed,
     qa: MlDsa65Seed,
+    infrajr: MlDsa65Seed,
+    owner: MlDsa65Seed,
     recipient: KemPublicKey,
     expires: u64,
+}
+
+/// The release digest the ceremony tool writes into every roster. No test binary matches it.
+const ROSTER_RELEASE: [u8; 32] = [0xab; 32];
+
+fn root_signer() -> SlhDsa192sSigningKey {
+    SlhDsa192sSigningKey::kat_keygen_internal(&[0x11; 24], &[0x22; 24], &[0x33; 24]).unwrap()
 }
 
 impl Fixture {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();
+        Self {
+            _temp: Some(temp),
+            ..Self::at(root)
+        }
+    }
+
+    fn at(root: PathBuf) -> Self {
         let template = super::tests::native_publication_fixture(&root);
         let ed25519 = actor_signing_secret_at("RUST", &root.join("fixture-signing")).unwrap();
         let rust = MlDsa65Seed::from_bytes([0x41; 32]).unwrap();
@@ -40,19 +56,11 @@ impl Fixture {
 
         let now = unix_now();
         let (issued, expires) = (now - 100, now + 3_600);
-        let signer =
-            SlhDsa192sSigningKey::kat_keygen_internal(&[0x11; 24], &[0x22; 24], &[0x33; 24])
-                .unwrap();
-        let entry = |seat: &str, seed: &MlDsa65Seed| {
-            RosterEntryV2::new(
-                seat,
-                BUS_SIGNING_ROLE,
-                1,
-                &seed.verifying_key(),
-                issued,
-                expires,
-            )
-            .unwrap()
+        let infrajr = MlDsa65Seed::from_bytes([0x43; 32]).unwrap();
+        let owner = MlDsa65Seed::from_bytes([0x45; 32]).unwrap();
+        let signer = root_signer();
+        let entry = |seat: &str, role: &str, seed: &MlDsa65Seed| {
+            RosterEntryV2::new(seat, role, 1, &seed.verifying_key(), issued, expires).unwrap()
         };
         let (_, roster) = OfflineRosterBundleV2::sign_new(
             &signer,
@@ -60,9 +68,14 @@ impl Fixture {
             1,
             issued,
             expires,
+            Some(hex::encode(ROSTER_RELEASE)),
             None,
-            None,
-            vec![entry("RUST", &rust), entry("QA", &qa)],
+            vec![
+                entry("RUST", BUS_SIGNING_ROLE, &rust),
+                entry("QA", BUS_SIGNING_ROLE, &qa),
+                entry("INFRAJR", BUS_SIGNING_ROLE, &infrajr),
+                entry("OWNER", "enrollment_authority", &owner),
+            ],
             vec![],
         )
         .unwrap();
@@ -77,12 +90,14 @@ impl Fixture {
             .unwrap()
             .public_key();
         Self {
-            _temp: temp,
+            _temp: None,
             root,
             template,
             ed25519,
             rust,
             qa,
+            infrajr,
+            owner,
             recipient,
             expires,
         }
@@ -100,10 +115,11 @@ impl Fixture {
         .into()
     }
 
-    fn message(&self, body: &str, ed25519: bool, v4: bool) -> BusMessage {
+    fn unsigned(&self, seat: &str, room: &str, to: Option<&str>, body: &str) -> BusMessage {
         let mut message = self.template.clone();
-        message.sender = "RUST#5b7a79c5635207d8287ece79686f4ec2".into();
-        message.to = None;
+        message.sender = format!("{seat}#5b7a79c5635207d8287ece79686f4ec2");
+        message.room = room.into();
+        message.to = to.map(str::to_owned);
         message.ts_unix = unix_now();
         message.body = body.into();
         message.pubkey_ed25519 = None;
@@ -113,11 +129,37 @@ impl Fixture {
             &message.room,
             &message.sender,
             &message.sender_endpoint_id,
-            None,
+            message.to.as_deref(),
             message.task_id.as_deref(),
             &message.body,
         );
         message.id = format!("bus-{}-{}", message.ts_unix, &message.digest_sha256[..8]);
+        message
+    }
+
+    /// A release notice for a platform this host is not, so a verified one is skipped without
+    /// any download.
+    fn release_notice(&self, seat: &str, seed: &MlDsa65Seed) -> BusMessage {
+        use chinwag_cli::release_sync::{
+            RELEASE_BUILT_PREFIX, RELEASE_MANIFEST_SCHEMA, expected_artifact_key,
+        };
+        let digest = "cd".repeat(32);
+        let manifest = json!({
+            "schema": RELEASE_MANIFEST_SCHEMA, "binary": "chinwag",
+            "target_triple": FOREIGN_TARGET, "git_commit": "e3066b482cece10f1f60e539b80c1daef743b9fc",
+            "commit_epoch": 1_700_000_100, "built_at_ms": 1_798_000_000_000_u64,
+            "sha256": digest, "blake3": digest, "size_bytes": 4096,
+            "artifact_key": expected_artifact_key("chinwag", FOREIGN_TARGET, &digest),
+            "rollback": false,
+        });
+        let body = format!("{RELEASE_BUILT_PREFIX}{manifest}");
+        let mut message = self.unsigned(seat, "#all", None, &body);
+        sign_bus_message_v4(&mut message, seed).unwrap();
+        message
+    }
+
+    fn message(&self, body: &str, ed25519: bool, v4: bool) -> BusMessage {
+        let mut message = self.unsigned("RUST", "#eng", None, body);
         if ed25519 {
             sign_bus_message(&mut message, &self.ed25519);
         }
@@ -170,15 +212,31 @@ impl Fixture {
         policy: &str,
         exercise: impl AsyncFnOnce(DaemonState, Arc<PqcIngress>),
     ) {
-        let pqc = Arc::new(load_pqc_ingress(&self.flags(policy)).unwrap().unwrap());
+        self.with_daemon_output(policy, false, async |state, pqc, _| {
+            exercise(state, pqc).await;
+        })
+        .await;
+    }
+
+    async fn with_daemon_output(
+        &self,
+        policy: &str,
+        release_sync: bool,
+        exercise: impl AsyncFnOnce(DaemonState, Arc<PqcIngress>, SharedOutput),
+    ) {
+        // The previous run's state would otherwise be read as this one's.
+        let _ = fs::remove_file(daemon_json_path(&self.root));
+        let pqc = load_pqc_ingress(&self.flags(policy), &self.root);
+        let pqc = Arc::new(pqc.unwrap().unwrap());
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let mut output = Vec::new();
+        let shared = SharedOutput::default();
+        let mut output = shared.clone();
         let daemon = run_daemon_loop_reexecable(
             self.root.clone(),
             0,
             None,
             true,
-            false,
+            release_sync,
             &mut output,
             async {
                 let _ = stopped.await;
@@ -188,12 +246,12 @@ impl Fixture {
         );
         let client = async {
             let state = wait_for_owned_daemon(&self.root).await.unwrap();
-            exercise(state, pqc).await;
+            exercise(state, pqc, shared.clone()).await;
             let _ = stop.send(());
         };
         let (outcome, ()) = tokio::join!(daemon, client);
         assert!(matches!(outcome, DaemonOutcome::Exit(0)));
-        assert!(String::from_utf8(output).unwrap().contains(policy));
+        assert!(shared.text().contains(policy));
     }
 
     /// Sends all six operations through the real sender functions.
@@ -252,6 +310,84 @@ impl Fixture {
         }
         assert_eq!(self.journal_rows(), rows);
     }
+}
+
+const FOREIGN_TARGET: &str = "x86_64-unknown-linux-musl";
+
+#[derive(Clone, Default)]
+struct SharedOutput(Arc<Mutex<Vec<u8>>>);
+
+impl Write for SharedOutput {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl SharedOutput {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+
+    async fn wait_for(&self, needle: &str) {
+        let found = tokio::time::timeout(LIMIT, async {
+            while !self.text().contains(needle) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        assert!(found.await.is_ok(), "missing {needle}: {}", self.text());
+    }
+}
+
+/// Reruns the calling test in a child with its own `HOME` and PQC environment. The release worker
+/// writes under `HOME`, and process-wide variables must not leak between test threads. Returns
+/// the child's repository root, or `None` in the parent once the child has passed.
+fn isolated_root() -> Option<PathBuf> {
+    const MARKER: &str = "CHINWAG_TEST_PQC_DAEMON_ROOT";
+    if let Some(root) = std::env::var_os(MARKER) {
+        return Some(root.into());
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let (home, root) = (base.join("home"), base.join("repo"));
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&root).unwrap();
+    // The CLI only selects a real Git repository.
+    let init = Command::new("/usr/bin/git")
+        .args(["init", "-q"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("CHINWAG_") {
+            child.env_remove(name);
+        }
+    }
+    let output = child
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env("HOME", &home)
+        .env(MARKER, &root)
+        .env("CHINWAG_PQC_ROOT_PIN", root.join("pin.json"))
+        .env("CHINWAG_PQC_ROSTER", root.join("roster.json"))
+        .env("CHINWAG_BUS_SIG_POLICY", "strict_pqc")
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && log.contains("1 passed"),
+        "{log} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    None
+}
+
+fn write_private(path: &Path, value: &impl Serialize) {
+    fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 fn address(state: &DaemonState) -> EndpointAddr {
@@ -480,7 +616,7 @@ fn incomplete_or_untrusted_pqc_configuration_is_held() {
     let load = |edit: &dyn Fn(&mut std::collections::BTreeMap<String, String>)| {
         let mut flags = fx.flags("strict-pqc-only");
         edit(&mut flags);
-        load_pqc_ingress(&flags).map(|pqc| pqc.is_some())
+        load_pqc_ingress(&flags, &fx.root).map(|pqc| pqc.is_some())
     };
     assert_eq!(load(&|_| {}), Ok(true));
     assert_eq!(load(&|flags| flags.clear()), Ok(false));
@@ -516,4 +652,322 @@ fn incomplete_or_untrusted_pqc_configuration_is_held() {
     pin.bound_release_artifact_sha256 = None;
     fs::write(&pin_path, serde_json::to_vec(&pin).unwrap()).unwrap();
     assert_eq!(load(&|_| {}), Err("pqc_kem_seed_custody_refused"));
+}
+
+#[tokio::test]
+async fn strict_message_survives_reopen_and_reaches_inbox_and_wait() {
+    use chinwag_pqc::trust::{CustodyMode, HostAuthorityV2, HostEnrollmentV4};
+    const ACTOR: &str = "QA#fixture";
+    let Some(root) = isolated_root() else {
+        return;
+    };
+    let fx = Fixture::at(root);
+    let repo = fx.root.to_str().unwrap();
+
+    let wait = |command: &str, flags: &[&str]| -> Value {
+        let args: Vec<String> = [command, "--repo", repo, "--for", ACTOR, "--json"]
+            .iter()
+            .chain(flags)
+            .map(|arg| (*arg).to_owned())
+            .collect();
+        let (mut out, mut err) = (vec![], vec![]);
+        // `chinwag bus wait` subscribes over the legacy ALPN, which a strict daemon refuses, so
+        // this drives the same cursor code without the wake subscription.
+        let code = chinwag_cli::bus_wait_cli::run(
+            &args,
+            &mut out,
+            &mut err,
+            |_, _| Ok(()),
+            |_, _, _, _| Ok(false),
+        );
+        assert_eq!(code, 0, "{command}: {}", String::from_utf8_lossy(&err));
+        serde_json::from_slice(&out).unwrap()
+    };
+    let inbox = || -> Vec<BusMessage> {
+        let args = ["inbox", "--repo", repo, "--for", ACTOR, "--json"].map(str::to_owned);
+        let (mut out, mut err) = (vec![], vec![]);
+        let code = run_bus_cli(&args, &mut out, &mut err);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        serde_json::from_slice(&out).unwrap()
+    };
+
+    let enrollments = fx.root.join(".chinwag/bus/enrollments");
+    chinwag_cli::bus_wait_store::PrivateStore::open(&fx.root, "enrollments", ACTOR).unwrap();
+    let authority = HostAuthorityV2::sign_new(&root_signer(), 1, vec![], vec![]).unwrap();
+    write_private(&enrollments.join("authority-state.json"), &authority);
+    let mut grant = HostEnrollmentV4 {
+        schema: String::new(),
+        grant_id: "grant-strict".into(),
+        authority_epoch: 1,
+        actor: ACTOR.into(),
+        host_kind: "codex_app_server".into(),
+        host_version: "fixture".into(),
+        host_node: None,
+        conversation_id: "fixture".into(),
+        device_pubkey_mldsa65_b64url: MlDsa65Seed::from_bytes([0x46; 32])
+            .unwrap()
+            .verifying_key()
+            .to_b64url(),
+        custody_mode: CustodyMode::SecureEnclave {
+            key_reference_id: "device".into(),
+        },
+        supports_idempotent_admission_lookup: false,
+        owner: "fixture".into(),
+        granted_capabilities: vec!["bus_wait".into(), "same_chat_wake".into()],
+        allowed_rooms: vec!["#eng".into()],
+        allowed_tasks: vec!["NATIVE-CONTROLLED".into()],
+        max_turns_quota: 3,
+        enrolled_at_unix: unix_now() - 1,
+        expires_at_unix: fx.expires,
+        issuer_key_id_sha256_hex: String::new(),
+        issuer_signature_mldsa65_b64url: String::new(),
+    };
+    grant.sign_in_place(&fx.owner).unwrap();
+    let grant_path = fx.root.join("grant.json");
+    write_private(&grant_path, &grant);
+    wait(
+        "enroll-host",
+        &[
+            "--grant-file",
+            grant_path.to_str().unwrap(),
+            "--current-tail",
+        ],
+    );
+
+    let body = r#"{"event_kind":"chat_message","reply_policy":"ReplyRequired","schema":"chinwag.bus.body.v1","text":"strict wake"}"#;
+    let mut message = fx.unsigned("RUST", "#eng", Some(ACTOR), body);
+    sign_bus_message_v4(&mut message, &fx.rust).unwrap();
+    fx.with_daemon("strict-pqc-only", async |state, _| {
+        let client = client(None).await;
+        forward_original_pqc_v3(
+            &client,
+            address(&state),
+            state.endpoint_id.parse().unwrap(),
+            &message,
+            &fx.params(ActiveOperationKind::BusForward, &fx.rust, 1),
+        )
+        .await
+        .unwrap();
+        client.close().await;
+    })
+    .await;
+
+    // The daemon has exited, so everything below comes from the journal on disk.
+    let legacy = read_all_messages(&fx.root, &JournalTrust::Legacy);
+    assert_eq!((legacy.len(), legacy[0].sig_verified), (1, false));
+    let seen = inbox();
+    assert_eq!((seen.len(), seen[0].sig_verified), (1, true));
+    assert_eq!(seen[0].id, message.id);
+    assert_eq!(seen[0].pubkey_ed25519, None);
+
+    let delivery = wait("wait", &["--timeout-secs", "1"]);
+    assert_eq!(delivery["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(delivery["messages"][0]["id"], message.id.as_str());
+
+    // A stored row's own claim to be verified counts for nothing.
+    let mut forged = fx.unsigned("RUST", "#eng", Some(ACTOR), "forged");
+    sign_bus_message_v4(&mut forged, &fx.rust).unwrap();
+    forged.signature_mldsa65_b64url = message.signature_mldsa65_b64url.clone();
+    forged.sig_verified = true;
+    forged.seq = 2;
+    let mut journal = fs::OpenOptions::new()
+        .append(true)
+        .open(messages_jsonl_path(&fx.root))
+        .unwrap();
+    writeln!(journal, "{}", serde_json::to_string(&forged).unwrap()).unwrap();
+    assert_eq!(count_parseable_journal_messages(&fx.root), 2);
+    assert_eq!(inbox().len(), 1);
+}
+
+#[tokio::test]
+async fn enabled_release_worker_verifies_strict_release_sync() {
+    let Some(root) = isolated_root() else {
+        return;
+    };
+    let fx = Fixture::at(root);
+    fx.with_daemon_output("strict-pqc-only", true, async |state, _, output| {
+        let client = client(None).await;
+        let peer: EndpointId = state.endpoint_id.parse().unwrap();
+        let release = fx.release_notice("INFRAJR", &fx.infrajr);
+        assert_eq!(release.pubkey_ed25519, None);
+
+        // Neither of these is journaled, so the worker never sees them.
+        let mut tampered = release.clone();
+        tampered.signature_mldsa65_b64url =
+            fx.message("other", false, true).signature_mldsa65_b64url;
+        let stranger = MlDsa65Seed::from_bytes([0x99; 32]).unwrap();
+        let unpinned = fx.release_notice("INFRAJR", &stranger);
+        for (sequence, message) in [(1, &tampered), (2, &unpinned)] {
+            let wire = fx.sealed(message, &fx.infrajr, sequence);
+            assert_eq!(
+                refused_frame(&client, &state, &wire).await,
+                "pqc_frame_refused"
+            );
+        }
+        assert_eq!(fx.journal_rows(), 0);
+
+        // An enrolled seat may publish this, but it is not a release authority.
+        let wrong_seat = fx.release_notice("RUST", &fx.rust);
+        for (message, origin, expected) in [
+            (&wrong_seat, &fx.rust, "native_release_sync_rejected"),
+            (&release, &fx.infrajr, "skipped_target_mismatch"),
+        ] {
+            assert!(!output.text().contains(expected));
+            forward_original_pqc_v3(
+                &client,
+                address(&state),
+                peer,
+                message,
+                &fx.params(ActiveOperationKind::ReleaseSync, origin, 3),
+            )
+            .await
+            .unwrap();
+            output.wait_for(expected).await;
+        }
+        assert!(output.text().contains(FOREIGN_TARGET));
+        assert_eq!(
+            output
+                .text()
+                .matches("native_release_sync_rejected")
+                .count(),
+            1
+        );
+        client.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn replay_is_refused_after_restart_and_duplicates_keep_the_message_total() {
+    let fx = Fixture::new();
+    let total = || {
+        let state: DaemonState =
+            serde_json::from_slice(&fs::read(daemon_json_path(&fx.root)).unwrap()).unwrap();
+        state.total_messages
+    };
+    let first = fx.message("first", false, true);
+    let replay = fx.sealed(&first, &fx.rust, 1);
+    fx.with_daemon("strict-pqc-only", async |state, _| {
+        let client = client(None).await;
+        let peer: EndpointId = state.endpoint_id.parse().unwrap();
+        let second = fx.message("second", false, true);
+        // The last send repeats the first original under a new frame sequence.
+        for (sequence, message, journal_seq) in [(1, &first, 1), (2, &second, 2), (3, &first, 1)] {
+            let (seq, _) = forward_original_pqc_v3(
+                &client,
+                address(&state),
+                peer,
+                message,
+                &fx.params(ActiveOperationKind::BusForward, &fx.rust, sequence),
+            )
+            .await
+            .unwrap();
+            assert_eq!(seq, journal_seq);
+        }
+        assert_eq!((fx.journal_rows(), total()), (2, 2));
+        client.close().await;
+    })
+    .await;
+
+    fx.with_daemon("strict-pqc-only", async |state, pqc| {
+        let client = client(None).await;
+        assert_eq!(
+            refused_frame(&client, &state, &replay).await,
+            "pqc_frame_refused"
+        );
+        assert_eq!(pqc.decap_count(), 0);
+        let next = fx.sealed(&fx.message("after restart", false, true), &fx.rust, 4);
+        assert!(pqc.open(&next, false, unix_now() * 1_000_000).is_ok());
+        client.close().await;
+    })
+    .await;
+}
+
+#[test]
+fn relay_frames_need_the_provisioned_k2_signature() {
+    let fx = Fixture::new();
+    let relay = MlDsa65Seed::from_bytes([0x61; 32]).unwrap();
+    let rogue = MlDsa65Seed::from_bytes([0x62; 32]).unwrap();
+    let key_path = fx.root.join("relay.pub");
+    let load = |key: &MlDsa65Seed| {
+        fs::write(&key_path, key.verifying_key().to_b64url() + "\n").unwrap();
+        let mut flags = fx.flags("strict-pqc-only");
+        flags.insert(PQC_RELAY_K2_FLAG.into(), key_path.to_str().unwrap().into());
+        load_pqc_ingress(&flags, &fx.root).map(Option::unwrap)
+    };
+    let mut origins = OriginKeyRingV3::new();
+    origins.enroll(fx.rust.verifying_key());
+    let relayed = |k2: &MlDsa65Seed, sequence| {
+        let operation = ActiveOperationKind::ReviewHandoff;
+        let envelope =
+            FramedOperationEnvelopeV3::new(operation, "#eng", "relayed", vec![1]).unwrap();
+        let mut params = fx.params(operation, &fx.rust, sequence);
+        params.relay_k2 = Some((&origins, k2));
+        seal_pqc_v3_wire(&envelope, &params).unwrap()
+    };
+    let now = unix_now() * 1_000_000;
+    let good = relayed(&relay, 1);
+    let direct = fx.sealed(&fx.message("no relay", false, true), &fx.rust, 1);
+
+    let unprovisioned = load_pqc_ingress(&fx.flags("strict-pqc-only"), &fx.root);
+    let unprovisioned = unprovisioned.unwrap().unwrap();
+    assert!(unprovisioned.open(&good, true, now).is_err());
+    assert_eq!(unprovisioned.decap_count(), 0);
+    drop(unprovisioned);
+
+    let pqc = load(&relay).unwrap();
+    for wire in [&relayed(&rogue, 1), &direct] {
+        assert!(pqc.open(wire, true, now).is_err());
+        assert_eq!(pqc.decap_count(), 0);
+    }
+    let opened = pqc.open(&good, true, now).unwrap();
+    assert_eq!(opened.envelope.correlation_id, "relayed");
+    assert_eq!(pqc.decap_count(), 1);
+    drop(pqc);
+
+    // An origin's own key would let that origin forge the relay's signature.
+    assert_eq!(load(&fx.rust).err(), Some("pqc_relay_k2_refused"));
+}
+
+#[test]
+fn unbound_pin_survives_an_upgrade_and_a_bound_pin_does_not() {
+    let fx = Fixture::new();
+    let upgraded = [0xcd; 32];
+    let path = |name: &str| fx.root.join(name);
+    let load = |bound: Option<[u8; 32]>, min_epoch, running| {
+        let pin = RootTrustPinFile::new(
+            &root_signer().verifying_key(),
+            bound.map(hex::encode),
+            min_epoch,
+            1,
+        )
+        .unwrap();
+        fs::write(path("pin.json"), serde_json::to_vec(&pin).unwrap()).unwrap();
+        let files = PqcIngressFiles {
+            root_pin: &path("pin.json"),
+            roster: &path("roster.json"),
+            kem_seed: &path("kem.seed"),
+            relay_k2_pub: None,
+            repo_root: &fx.root,
+        };
+        PqcIngress::load(
+            BusSecurityPolicy::StrictPqcOnly,
+            &files,
+            Some(running),
+            unix_now(),
+        )
+        .err()
+    };
+    let exact = Some(ROSTER_RELEASE);
+    assert_eq!(load(exact, 1, ROSTER_RELEASE), None);
+    assert_eq!(load(exact, 1, upgraded), Some("pqc_root_pin_refused"));
+    // The roster still names the old release, so a new pin alone is not enough.
+    assert_eq!(
+        load(Some(upgraded), 1, upgraded),
+        Some("pqc_roster_refused")
+    );
+
+    assert_eq!(load(None, 1, ROSTER_RELEASE), None);
+    assert_eq!(load(None, 1, upgraded), None);
+    assert_eq!(load(None, 2, upgraded), Some("pqc_roster_refused"));
 }
