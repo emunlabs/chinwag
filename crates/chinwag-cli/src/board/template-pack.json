@@ -394,9 +394,9 @@
     "$schema": "https://chinwag.sh/templates/github-project-v2-schema.json",
     "schema": "chinwag.github.project_v2.template.v1",
     "title": "Chinwag Engineering Velocity & Agent Fleet",
-    "org": "emunlabs",
-    "private_repo": "emunlabs/chinwag-tasks",
-    "public_repo": "emunlabs/chinwag",
+    "org": "<your-org>",
+    "private_repo": "<your-org>/<your-tasks-repo>",
+    "public_repo": "<your-org>/<your-repo>",
     "cli_bootstrap_command": "chinwag board init --github --org <your-org> --private-repo <your-org>/<your-repo> --live",
     "visibility_modes": {
       "private_default": {
@@ -1114,8 +1114,8 @@
     "$schema": "https://chinwag.sh/templates/linear-template.json",
     "schema": "chinwag.linear.template.v1",
     "team_name": "Chinwag Engineering Velocity & Agent Fleet",
-    "team_key": "CHWG",
-    "cli_bootstrap_command": "chinwag board init --linear --team CHWG --live",
+    "team_key": "<PREFIX>",
+    "cli_bootstrap_command": "chinwag board init --linear --team <PREFIX> --live",
     "visibility_modes": {
       "private_default": {
         "default": true,

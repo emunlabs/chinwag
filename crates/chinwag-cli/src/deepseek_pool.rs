@@ -16,7 +16,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! DeepSeek v4.1 Flash engine (Cloudflare Workers AI, `@cf/deepseek-ai/deepseek-v4.1-flash-1017`)
-//! for the ephemeral DEV-1..5 and QA-1..5 seats (and legacy EPHEMERAL-DEV / EPHEMERAL-QA pools).
+//! for numbered ephemeral DEV-1..5 and QA-1..5 worker pools.
 //!
 //! * Gate: the engine is only used when the token file exists (`enabled()`), so
 //!   merging this before activation changes nothing.
@@ -38,7 +38,6 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MODEL_ID: &str = "@cf/deepseek-ai/deepseek-v4.1-flash-1017";
-pub const DEFAULT_ACCOUNT_ID: &str = "a9dce15ce0193da7d7f1d5dd3a53022b";
 pub const POOL_CONCURRENCY: usize = 10;
 pub const ENGINE_LABEL: &str = "cloudflare-deepseek-v4.1-flash";
 
@@ -64,14 +63,14 @@ impl Pool {
     }
 }
 
-/// Seats routed to the DeepSeek engine:
+/// Seats routed to the ephemeral worker pool engine:
 ///
 /// * `DEV-1`..`DEV-5` -> [`Pool::Dev`], `QA-1`..`QA-5` -> [`Pool::Qa`]
-/// * legacy `EPHEMERAL-DEV`, `EPHEMERAL-DEV-3`, `EPHEMERAL-QA`, `EPHEMERAL-QA-2`, ...
+/// * generic `POOL-DEV-*` -> [`Pool::Dev`], `POOL-QA-*` -> [`Pool::Qa`]
 ///
-/// Plain `QA` (the Cleanroom Verifier seat) and anything outside 1..=5 are *not* matched.
+/// Plain `QA` and anything outside 1..=5 are *not* matched.
 pub fn pool_for_agent(agent_upper: &str) -> Option<Pool> {
-    let is_legacy = |base: &str| {
+    let is_pool = |base: &str| {
         agent_upper == base
             || agent_upper
                 .strip_prefix(base)
@@ -84,9 +83,9 @@ pub fn pool_for_agent(agent_upper: &str) -> Option<Pool> {
             .and_then(|r| r.strip_prefix('-'))
             .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5"))
     };
-    if is_seat("DEV") || is_legacy("EPHEMERAL-DEV") {
+    if is_seat("DEV") || is_pool("POOL-DEV") {
         Some(Pool::Dev)
-    } else if is_seat("QA") || is_legacy("EPHEMERAL-QA") {
+    } else if is_seat("QA") || is_pool("POOL-QA") {
         Some(Pool::Qa)
     } else {
         None
@@ -111,10 +110,10 @@ pub fn token_path() -> PathBuf {
     }
 }
 
-fn account_id() -> String {
+fn account_id() -> Result<String, String> {
     match std::env::var("CF_WORKERS_AI_ACCOUNT_ID") {
-        Ok(v) if v.len() == 32 && v.chars().all(|c| c.is_ascii_hexdigit()) => v,
-        _ => DEFAULT_ACCOUNT_ID.to_owned(),
+        Ok(v) if v.len() == 32 && v.chars().all(|c| c.is_ascii_hexdigit()) => Ok(v),
+        _ => Err("CF_WORKERS_AI_ACCOUNT_ID is not configured (32-hex account ID required)".to_owned()),
     }
 }
 
@@ -364,9 +363,9 @@ fn call_workers_ai(
         f.write_all(body.to_string().as_bytes())
             .map_err(|e| format!("body write: {e}"))?;
         drop(f);
+        let acct = account_id()?;
         let url = format!(
-            "https://api.cloudflare.com/client/v4/accounts/{}/ai/run/{MODEL_ID}",
-            account_id()
+            "https://api.cloudflare.com/client/v4/accounts/{acct}/ai/run/{MODEL_ID}"
         );
         let mut child = Command::new("/usr/bin/curl")
             .args([
@@ -480,10 +479,10 @@ mod tests {
 
     #[test]
     fn pool_matching() {
-        assert_eq!(pool_for_agent("EPHEMERAL-DEV"), Some(Pool::Dev));
-        assert_eq!(pool_for_agent("EPHEMERAL-DEV-3"), Some(Pool::Dev));
-        assert_eq!(pool_for_agent("EPHEMERAL-QA-2"), Some(Pool::Qa));
-        assert_eq!(pool_for_agent("EPHEMERAL-QA"), Some(Pool::Qa));
+        assert_eq!(pool_for_agent("POOL-DEV"), Some(Pool::Dev));
+        assert_eq!(pool_for_agent("POOL-DEV-3"), Some(Pool::Dev));
+        assert_eq!(pool_for_agent("POOL-QA-2"), Some(Pool::Qa));
+        assert_eq!(pool_for_agent("POOL-QA"), Some(Pool::Qa));
         for n in 1..=5 {
             assert_eq!(pool_for_agent(&format!("DEV-{n}")), Some(Pool::Dev));
             assert_eq!(pool_for_agent(&format!("QA-{n}")), Some(Pool::Qa));
@@ -496,10 +495,10 @@ mod tests {
         assert_eq!(pool_for_agent("QA-6"), None);
         assert_eq!(pool_for_agent("DEV-10"), None);
         assert_eq!(pool_for_agent("QA-1X"), None);
-        assert_eq!(pool_for_agent("FLINT"), None);
-        assert_eq!(pool_for_agent("TYPE"), None);
-        assert_eq!(pool_for_agent("EPHEMERAL-DEVX"), None);
-        assert_eq!(pool_for_agent("EPHEMERAL-ANALYST"), None);
+        assert_eq!(pool_for_agent("BUILD"), None);
+        assert_eq!(pool_for_agent("AUDIT"), None);
+        assert_eq!(pool_for_agent("POOL-DEVX"), None);
+        assert_eq!(pool_for_agent("POOL-ANALYST"), None);
     }
 
     #[test]
