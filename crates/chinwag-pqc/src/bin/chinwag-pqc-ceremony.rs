@@ -2,10 +2,10 @@
 // 1401 Lavaca St STE 81335, Austin, TX 78701
 // SPDX-License-Identifier: Apache-2.0
 
-//! Offline `SLH-DSA-SHA2-192s` Root Ceremony & Zero-Rebuild Roster Tool (`CHWG-PQC-01` Wave 5C).
+//! Offline `SLH-DSA-SHA2-192s` Root Ceremony & Zero-Rebuild Roster Tool (`CHWG-PQC-01`).
 //!
 //! Binds a `48 B` `SLH-DSA-SHA2-192s` `RootTrustPinFile` and `<= 2 MiB` `OfflineRosterBundleV2`
-//! directly to an exact `5B` release binary SHA-256 without recompiling any binary.
+//! directly to an exact release binary SHA-256 without recompiling any binary.
 //! Enforces atomic `O_CREAT | O_EXCL | O_NOFOLLOW` `0600` private-key custody (`sync_all()`),
 //! zeroized root-key reads (`0600`, `nlink == 1`, owner UID, `O_NOFOLLOW`), non-downgrading
 //! epoch floors, and universal live-signing-directory refusal unless `--allow-live-cutover` is
@@ -33,9 +33,17 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 fn usage_string() -> &'static str {
     "Usage:\n  \
-     chinwag-pqc-ceremony init-root --out-dir <DIR> --release-sha256 <64HEX> [--epoch <N>=1] [--valid-days <D>=365] [--seat <SEAT>:<ROLE> ...] [--allow-live-cutover]\n  \
+     chinwag-pqc-ceremony init-root --out-dir <DIR> --release-sha256 <64HEX> [--epoch <N>=1] --seat <SEAT>:<ROLE> [--seat <SEAT>:<ROLE> ...] [--valid-days <D>=365] [--allow-live-cutover]\n  \
      chinwag-pqc-ceremony verify-roster --pin <PIN_JSON> --roster <ROSTER_JSON> --release-sha256 <64HEX> [--min-epoch <N>] [--allow-live-cutover]\n  \
-     chinwag-pqc-ceremony rotate-roster --root-sk <ROOT_SK_BIN> --prev-roster <ROSTER_JSON> --out-roster <OUT_JSON> --epoch <N> --release-sha256 <64HEX> [--revoke-kid <64HEX> ...] [--valid-days <D>=365] [--allow-live-cutover]"
+     chinwag-pqc-ceremony rotate-roster --root-sk <ROOT_SK_BIN> --prev-roster <ROSTER_JSON> --out-roster <OUT_JSON> --epoch <N> --release-sha256 <64HEX> [--revoke-kid <64HEX> ...] [--valid-days <D>=365] [--allow-live-cutover]\n\n\
+     init-root requires at least one --seat. There are no default seats. Repeat the flag to give a \
+     seat more than one role; each SEAT:ROLE pair gets its own key.\n\n\
+     Roles:\n  \
+     human              a person: may send from the local console\n  \
+     authorized_merger  may release other seats' claims after a merge\n  \
+     release_signing    signs release artifacts\n  \
+     bus_signing        signs bus messages\n\n\
+     Example: --seat ALICE:human --seat ALICE:authorized_merger --seat BUILDER:bus_signing"
 }
 
 fn now_unix() -> u64 {
@@ -46,7 +54,9 @@ fn now_unix() -> u64 {
 }
 
 fn is_valid_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 fn is_valid_ident_segment(s: &str) -> bool {
@@ -91,7 +101,7 @@ fn normalize_path_for_guard(path: &Path) -> Result<PathBuf, String> {
             break;
         }
     }
-    // Fail closed if canonicalization of the longest existing ancestor fails (closes ALISTAIR R1).
+    // Fail closed if canonicalization of the longest existing ancestor fails.
     let base = fs::canonicalize(&existing).map_err(|e| {
         format!(
             "REFUSED: failed to canonicalize ancestor {} for {}: {e}",
@@ -109,7 +119,10 @@ fn normalize_path_for_guard(path: &Path) -> Result<PathBuf, String> {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
-                return Err("REFUSED: unexpected parent-directory component after canonicalization".to_owned());
+                return Err(
+                    "REFUSED: unexpected parent-directory component after canonicalization"
+                        .to_owned(),
+                );
             }
             other => clean.push(other.as_os_str()),
         }
@@ -145,14 +158,14 @@ fn refuse_live_signing_dir(path: &Path, allow_live: bool) -> Result<(), String> 
     // Check raw lexical form AND resolved/canonicalized form so symlinked targets cannot bypass.
     if path_targets_live_signing(path) {
         return Err(
-            "REFUSED: target path touches live ~/.chinwag/signing or owner_ed25519; pass --allow-live-cutover explicitly only at Wave 5C."
+            "REFUSED: target path touches live ~/.chinwag/signing or owner_ed25519; pass --allow-live-cutover explicitly only for an approved live cutover."
                 .to_owned(),
         );
     }
     let norm = normalize_path_for_guard(path)?;
     if path_targets_live_signing(&norm) {
         return Err(
-            "REFUSED: resolved target path touches live ~/.chinwag/signing or owner_ed25519; pass --allow-live-cutover explicitly only at Wave 5C."
+            "REFUSED: resolved target path touches live ~/.chinwag/signing or owner_ed25519; pass --allow-live-cutover explicitly only for an approved live cutover."
                 .to_owned(),
         );
     }
@@ -274,6 +287,12 @@ fn cmd_init_root(args: &[String]) -> Result<String, String> {
     }
 
     // Validate EVERY input strictly BEFORE creating any directories or writing any key material!
+    if seats.is_empty() {
+        return Err(format!(
+            "ERR: init-root requires at least one --seat <SEAT>:<ROLE>\n{}",
+            usage_string()
+        ));
+    }
     let out_dir = out_dir.ok_or_else(|| usage_string().to_owned())?;
     let release_sha = release_sha256.ok_or_else(|| usage_string().to_owned())?;
     if !is_valid_sha256_hex(&release_sha) {
@@ -284,10 +303,6 @@ fn cmd_init_root(args: &[String]) -> Result<String, String> {
     }
     if valid_days == 0 {
         return Err("ERR: --valid-days must be >= 1".to_owned());
-    }
-    if seats.is_empty() {
-        seats.push(("GEMINI-PM".to_owned(), "bus_signing".to_owned()));
-        seats.push(("WORKHORSE".to_owned(), "bus_signing".to_owned()));
     }
     let mut unique_seats: BTreeSet<(String, String)> = BTreeSet::new();
     let mut unique_seed_filenames: BTreeSet<String> = BTreeSet::new();
@@ -300,7 +315,11 @@ fn cmd_init_root(args: &[String]) -> Result<String, String> {
         if !unique_seats.insert((seat.clone(), role.clone())) {
             return Err(format!("ERR: duplicate --seat '{seat}:{role}'"));
         }
-        let seed_filename = format!("{}_{}.seed", seat.to_ascii_lowercase(), role.to_ascii_lowercase());
+        let seed_filename = format!(
+            "{}_{}.seed",
+            seat.to_ascii_lowercase(),
+            role.to_ascii_lowercase()
+        );
         if !unique_seed_filenames.insert(seed_filename.clone()) {
             return Err(format!(
                 "ERR: colliding seed filename '{seed_filename}' across --seat flags"
@@ -350,9 +369,13 @@ fn cmd_init_root(args: &[String]) -> Result<String, String> {
     let mut generated_seeds: Vec<(String, MlDsa65Seed)> = Vec::with_capacity(seats.len());
     let mut entries = Vec::with_capacity(seats.len());
     for (seat, role) in &seats {
-        let seed =
-            MlDsa65Seed::generate().map_err(|e| format!("ML-DSA-65 seed generation failed: {e}"))?;
-        let seed_filename = format!("{}_{}.seed", seat.to_ascii_lowercase(), role.to_ascii_lowercase());
+        let seed = MlDsa65Seed::generate()
+            .map_err(|e| format!("ML-DSA-65 seed generation failed: {e}"))?;
+        let seed_filename = format!(
+            "{}_{}.seed",
+            seat.to_ascii_lowercase(),
+            role.to_ascii_lowercase()
+        );
         entries.push(
             RosterEntryV2::new(seat, role, 1, &seed.verifying_key(), issued, expires)
                 .map_err(|e| format!("build roster entry failed: {e}"))?,
@@ -377,7 +400,7 @@ fn cmd_init_root(args: &[String]) -> Result<String, String> {
     )
     .map_err(|e| format!("sign OfflineRosterBundleV2 failed: {e}"))?;
 
-    // Self-verify immediately against the newly generated 48 B pin & exact 5B SHA-256!
+    // Self-verify immediately against the newly generated 48 B pin & exact release SHA-256!
     let verified = OfflineRosterBundleV2::verify_bytes(
         &roster_bytes,
         &root_a_pk,
@@ -684,6 +707,9 @@ fn dispatch(args: &[String]) -> Result<String, String> {
     if args.is_empty() {
         return Err(usage_string().to_owned());
     }
+    if args[0] == "help" || args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        return Ok(usage_string().to_owned());
+    }
     match args[0].as_str() {
         "init-root" => cmd_init_root(&args[1..]),
         "verify-roster" => cmd_verify_roster(&args[1..]),
@@ -692,16 +718,22 @@ fn dispatch(args: &[String]) -> Result<String, String> {
     }
 }
 
+fn exit_code(result: &Result<String, String>) -> i32 {
+    match result {
+        Ok(_) => 0,
+        Err(msg) if msg.starts_with("REFUSED:") => 3,
+        Err(_) => 2,
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match dispatch(&args) {
+    let result = dispatch(&args);
+    match &result {
         Ok(line) => println!("{line}"),
-        Err(msg) => {
-            eprintln!("{msg}");
-            let code = if msg.starts_with("REFUSED:") { 3 } else { 2 };
-            std::process::exit(code);
-        }
+        Err(msg) => eprintln!("{msg}"),
     }
+    std::process::exit(exit_code(&result));
 }
 
 #[cfg(test)]
@@ -730,9 +762,9 @@ mod tests {
             "--valid-days",
             "30",
             "--seat",
-            "GEMINI-PM:bus_signing",
+            "ALICE:human",
             "--seat",
-            "WORKHORSE:bus_signing",
+            "PRIYA:authorized_merger",
         ]))
         .unwrap();
         assert!(out1.contains("CEREMONY_INIT_OK"));
@@ -746,7 +778,7 @@ mod tests {
             0o600
         );
 
-        // Epoch >= 2 must also initialize & self-verify cleanly (closes ALISTAIR NEW-M2)!
+        // Epoch >= 2 must also initialize & self-verify cleanly!
         let dir2 = tmp.path().join("ep2");
         let out2 = dispatch(&s(&[
             "init-root",
@@ -758,6 +790,8 @@ mod tests {
             "2",
             "--valid-days",
             "30",
+            "--seat",
+            "ALICE:human",
         ]))
         .unwrap();
         assert!(out2.contains("epoch=2 min_epoch=2"));
@@ -798,7 +832,9 @@ mod tests {
             "--prev-roster",
             dir2.join("offline-roster-epoch2.json").to_str().unwrap(),
             "--out-roster",
-            dir2.join("offline-roster-epoch2-dup.json").to_str().unwrap(),
+            dir2.join("offline-roster-epoch2-dup.json")
+                .to_str()
+                .unwrap(),
             "--epoch",
             "2",
             "--release-sha256",
@@ -843,25 +879,112 @@ mod tests {
     }
 
     #[test]
+    fn init_root_without_a_seat_exits_2_and_creates_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("ceremony");
+        let base = [
+            "init-root",
+            "--out-dir",
+            out.to_str().unwrap(),
+            "--release-sha256",
+            TEST_SHA,
+        ];
+        for seat_args in [
+            &[][..],
+            &["--seat"],
+            &["--seat", ""],
+            &["--seat", ":"],
+            &["--seat", ":human"],
+        ] {
+            let result = dispatch(&s(&[&base[..], seat_args].concat()));
+            assert_eq!(exit_code(&result), 2, "{seat_args:?}: {result:?}");
+            assert_eq!(
+                fs::read_dir(tmp.path()).unwrap().count(),
+                0,
+                "{seat_args:?}"
+            );
+        }
+        assert!(
+            dispatch(&s(&base))
+                .unwrap_err()
+                .contains("requires at least one --seat")
+        );
+    }
+
+    #[test]
+    fn help_succeeds_and_lists_the_roles() {
+        for args in [&["--help"][..], &["init-root", "--help"]] {
+            let help = dispatch(&s(args)).unwrap();
+            for role in [
+                "human",
+                "authorized_merger",
+                "release_signing",
+                "bus_signing",
+            ] {
+                assert!(help.contains(role), "{role}");
+            }
+            assert!(!help.contains("Wave"));
+        }
+    }
+
+    #[test]
     fn ceremony_refuses_bad_inputs_symlinks_loose_sk_and_live_signing_paths() {
         let tmp = tempfile::tempdir().unwrap();
 
         // Pre-write validation catches --epoch 0, --valid-days 0, path-traversal --seat, duplicate --seat
         // WITHOUT creating the output directory!
         for bad_args in [
-            vec!["init-root", "--out-dir", "x", "--release-sha256", TEST_SHA, "--epoch", "0"],
-            vec!["init-root", "--out-dir", "x", "--release-sha256", TEST_SHA, "--valid-days", "0"],
-            vec!["init-root", "--out-dir", "x", "--release-sha256", TEST_SHA, "--seat", "../evil:bus"],
             vec![
-                "init-root", "--out-dir", "x", "--release-sha256", TEST_SHA,
-                "--seat", "RUST:bus", "--seat", "RUST:bus",
+                "init-root",
+                "--out-dir",
+                "x",
+                "--release-sha256",
+                TEST_SHA,
+                "--epoch",
+                "0",
+                "--seat",
+                "ALICE:human",
+            ],
+            vec![
+                "init-root",
+                "--out-dir",
+                "x",
+                "--release-sha256",
+                TEST_SHA,
+                "--valid-days",
+                "0",
+                "--seat",
+                "ALICE:human",
+            ],
+            vec![
+                "init-root",
+                "--out-dir",
+                "x",
+                "--release-sha256",
+                TEST_SHA,
+                "--seat",
+                "../evil:bus",
+            ],
+            vec![
+                "init-root",
+                "--out-dir",
+                "x",
+                "--release-sha256",
+                TEST_SHA,
+                "--seat",
+                "RUST:bus",
+                "--seat",
+                "RUST:bus",
             ],
         ] {
             let target = tmp.path().join(format!("bad_{}", bad_args.len()));
             let mut v = s(&bad_args);
             v[2] = target.to_str().unwrap().to_owned();
             assert!(dispatch(&v).is_err());
-            assert!(!target.exists(), "invalid args must fail before writing any files");
+            assert!(
+                !target.exists(),
+                "invalid args must fail before writing any files"
+            );
         }
 
         // Universal live ~/.chinwag/signing refusal across ALL 3 subcommands (including // and symlinks!)
@@ -872,7 +995,10 @@ mod tests {
 
         assert!(refuse_live_signing_dir(&fake_live.join("out"), false).is_err());
         assert!(refuse_live_signing_dir(&symlink_to_live.join("out"), false).is_err());
-        assert!(refuse_live_signing_dir(&symlink_to_live.join("missing").join("..").join("x"), false).is_err());
+        assert!(
+            refuse_live_signing_dir(&symlink_to_live.join("missing").join("..").join("x"), false)
+                .is_err()
+        );
         assert!(refuse_live_signing_dir(Path::new("/tmp//.chinwag//signing/x"), false).is_err());
         assert!(refuse_live_signing_dir(Path::new("/tmp/owner_ed25519"), false).is_err());
         assert!(refuse_live_signing_dir(&fake_live.join("out"), true).is_ok());
@@ -888,6 +1014,8 @@ mod tests {
                 sym_out.to_str().unwrap(),
                 "--release-sha256",
                 TEST_SHA,
+                "--seat",
+                "ALICE:human",
             ]))
             .is_err()
         );
@@ -918,6 +1046,8 @@ mod tests {
             dir.to_str().unwrap(),
             "--release-sha256",
             TEST_SHA,
+            "--seat",
+            "ALICE:human",
         ]))
         .unwrap();
 

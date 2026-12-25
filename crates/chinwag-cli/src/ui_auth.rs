@@ -22,6 +22,7 @@
 //!   - Layer 5: `Cross-Origin-Resource-Policy: same-origin`, `Cross-Origin-Opener-Policy: same-origin`,
 //!     `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and strict zero-CDN CSP.
 
+use chinwag_cli::agent_instance::operator_human_seat;
 use rand::RngCore;
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, fsync, openat, renameat, statat, unlinkat};
 use serde_json::json;
@@ -98,6 +99,15 @@ pub enum AuthDecision {
     },
 }
 
+/// Console sender shown when no human operator is configured. It holds no role,
+/// so sends that default to it are refused.
+const UNCONFIGURED_CONSOLE_SEAT: &str = "UNCONFIGURED-OPERATOR";
+
+fn console_actor(human_seat: Option<&str>, instance: &str) -> String {
+    let seat = human_seat.unwrap_or(UNCONFIGURED_CONSOLE_SEAT);
+    format!("{seat}#ui-{instance}")
+}
+
 pub struct UiSecurityContext {
     port: u16,
     csrf_token_hex: String,
@@ -120,7 +130,7 @@ impl UiSecurityContext {
     pub fn from_csrf_token(port: u16, csrf_token_hex: String) -> Self {
         let cookie_value_hex = csprng_hex(UI_SESSION_COOKIE_BYTES);
         let short_inst = &csrf_token_hex[..16.min(csrf_token_hex.len())];
-        let console_human_actor = format!("Brian#ui-{short_inst}");
+        let console_human_actor = console_actor(operator_human_seat().as_deref(), short_inst);
         Self {
             port,
             csrf_token_hex,
@@ -655,6 +665,12 @@ mod tests {
         let valid_req = b"POST /api/v4/inbox/action HTTP/1.1\r\nHost: 127.0.0.1:5487\r\nContent-Length: 2\r\n\r\n{}";
         let parsed = parse_http_request_from_reader(&mut Cursor::new(&valid_req[..])).unwrap();
         assert_eq!(parsed.body, b"{}");
+    }
+
+    #[test]
+    fn console_actor_uses_the_configured_human_or_a_roleless_placeholder() {
+        assert_eq!(console_actor(Some("ALICE"), "0123"), "ALICE#ui-0123");
+        assert_eq!(console_actor(None, "0123"), "UNCONFIGURED-OPERATOR#ui-0123");
     }
 
     #[test]
