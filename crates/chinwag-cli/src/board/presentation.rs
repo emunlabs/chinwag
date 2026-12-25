@@ -1359,6 +1359,10 @@ mod tests {
     #[test]
     fn committed_public_issues_never_reference_unlisted_or_private_tasks() {
         let issues_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.chinwag/tasks/issues");
+        if !issues_dir.exists() {
+            // Under ADR-014 (GEN-07), public repositories must not track internal operational issues.
+            return;
+        }
         let mut issues = Vec::new();
         for entry in std::fs::read_dir(&issues_dir).expect("read committed issues dir") {
             let path = entry.expect("dir entry").path();
@@ -1367,7 +1371,6 @@ mod tests {
                 issues.push(AtomicTaskIssue::from_markdown(&raw).expect("parse issue markdown"));
             }
         }
-        assert!(!issues.is_empty());
         let public_ids: std::collections::BTreeSet<String> =
             issues.iter().map(|i| i.id.clone()).collect();
         for issue in &issues {

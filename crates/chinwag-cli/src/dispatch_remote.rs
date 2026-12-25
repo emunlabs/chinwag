@@ -351,19 +351,19 @@ mod tests {
     #[test]
     fn stdin_matches_local_core_fields_and_explicit_human_aliases() {
         let payload = read_payload(
-            &mut br#"{"agent":"RUST","sender":"Brian","message":"hello","item":"task"}"#.as_slice(),
+            &mut br#"{"agent":"RUST","sender":"ALICE#ui-1","message":"hello","item":"task"}"#.as_slice(),
         )
         .unwrap();
-        assert_eq!(payload.sender, "Brian");
+        assert_eq!(payload.sender, "ALICE#ui-1");
         assert_eq!(payload.item_key, "task");
         assert_eq!(payload.body, "hello");
-        let payload=read_payload(&mut br#"{"agent":"RUST","body":"preferred","message":"other","itemKey":"preferred","item":"other","sender":"Nic"}"#.as_slice()).unwrap();
-        assert_eq!(payload.sender, "Nic");
+        let payload=read_payload(&mut br#"{"agent":"RUST","body":"preferred","message":"other","itemKey":"preferred","item":"other","sender":"PRIYA#ui-2"}"#.as_slice()).unwrap();
+        assert_eq!(payload.sender, "PRIYA#ui-2");
         assert_eq!(payload.body, "preferred");
         assert_eq!(payload.item_key, "preferred");
         assert!(
             read_payload(
-                &mut br#"{"agent":"RUST","sender":"Brian","body":"hello","crdb":"/tmp/other"}"#
+                &mut br#"{"agent":"RUST","sender":"ALICE#ui-1","body":"hello","crdb":"/tmp/other"}"#
                     .as_slice()
             )
             .is_ok()

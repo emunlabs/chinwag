@@ -26,6 +26,7 @@ struct Fixture {
     rust: MlDsa65Seed,
     qa: MlDsa65Seed,
     infrajr: MlDsa65Seed,
+    infrajr_release: MlDsa65Seed,
     owner: MlDsa65Seed,
     recipient: KemPublicKey,
     expires: u64,
@@ -57,6 +58,7 @@ impl Fixture {
         let now = unix_now();
         let (issued, expires) = (now - 100, now + 3_600);
         let infrajr = MlDsa65Seed::from_bytes([0x43; 32]).unwrap();
+        let infrajr_release = MlDsa65Seed::from_bytes([0x47; 32]).unwrap();
         let owner = MlDsa65Seed::from_bytes([0x45; 32]).unwrap();
         let signer = root_signer();
         let entry = |seat: &str, role: &str, seed: &MlDsa65Seed| {
@@ -74,6 +76,7 @@ impl Fixture {
                 entry("RUST", BUS_SIGNING_ROLE, &rust),
                 entry("QA", BUS_SIGNING_ROLE, &qa),
                 entry("INFRAJR", BUS_SIGNING_ROLE, &infrajr),
+                entry("INFRAJR", "release_signing", &infrajr_release),
                 entry("OWNER", "enrollment_authority", &owner),
             ],
             vec![],
@@ -97,6 +100,7 @@ impl Fixture {
             rust,
             qa,
             infrajr,
+            infrajr_release,
             owner,
             recipient,
             expires,
@@ -793,10 +797,31 @@ async fn enabled_release_worker_verifies_strict_release_sync() {
         return;
     };
     let fx = Fixture::at(root);
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let cfg_dir = home.join(".chinwag");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let pin_copy = cfg_dir.join("root-trust-pin.json");
+    let roster_copy = cfg_dir.join("offline-roster.json");
+    fs::copy(fx.root.join("pin.json"), &pin_copy).unwrap();
+    fs::copy(fx.root.join("roster.json"), &roster_copy).unwrap();
+    fs::set_permissions(&pin_copy, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&roster_copy, fs::Permissions::from_mode(0o600)).unwrap();
+    let rel_toml = cfg_dir.join("release.toml");
+    fs::write(
+        &rel_toml,
+        format!(
+            "bucket = \"acme-releases\"\naccount_id = \"0123456789abcdef0123456789abcdef\"\nprefix = \"releases\"\ntrust_pin_path = \"{}\"\nroster_path = \"{}\"\n",
+            pin_copy.display(),
+            roster_copy.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&rel_toml, fs::Permissions::from_mode(0o600)).unwrap();
     fx.with_daemon_output("strict-pqc-only", true, async |state, _, output| {
         let client = client(None).await;
         let peer: EndpointId = state.endpoint_id.parse().unwrap();
-        let release = fx.release_notice("INFRAJR", &fx.infrajr);
+        let release = fx.release_notice("INFRAJR", &fx.infrajr_release);
         assert_eq!(release.pubkey_ed25519, None);
 
         // Neither of these is journaled, so the worker never sees them.

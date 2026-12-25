@@ -1,8 +1,9 @@
 #![cfg(target_os = "macos")]
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
-fn run(args: &[&str]) -> std::process::Output {
+fn run_in(home: &std::path::Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_chinwag"))
+        .env("HOME", home)
         .args(args)
         .output()
         .unwrap()
@@ -20,6 +21,18 @@ fn actual_history_dispatch_is_bounded_approved_immutable_and_isolated() {
     let manifest = temp.path().join("manifest.json");
     let event = json!({"id":"e1","chat_id":"chat-1","timestamp_utc":"2026-11-10T23:00:00Z","role":"assistant","channel":"final","text":"signed probe remains UNKNOWN","evidence":["public-receipt:1"],"supersedes":null});
     fs::write(&source, format!("{event}\n")).unwrap();
+    let policy_home = temp.path().join("policy-home");
+    let policy_dir = policy_home.join(".chinwag");
+    fs::create_dir_all(&policy_dir).unwrap();
+    fs::set_permissions(&policy_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let policy_file = policy_dir.join("archive-policy.toml");
+    fs::write(
+        &policy_file,
+        "schema = 1\naccount_id = \"0123456789abcdef0123456789abcdef\"\nbucket = \"acme-coordinator-history\"\ncredential_ref = \"macos-keychain:acme-readonly\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&policy_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let run = |args: &[&str]| run_in(&policy_home, args);
     let inspected = run(&["history", "inspect", source.to_str().unwrap()]);
     assert!(
         inspected.status.success(),
@@ -28,16 +41,6 @@ fn actual_history_dispatch_is_bounded_approved_immutable_and_isolated() {
     );
     let inspect: Value = serde_json::from_slice(&inspected.stdout).unwrap();
     let hash = inspect["events"][0]["sha256"].as_str().unwrap();
-    let policy_dir = temp.path().join("policy-home");
-    fs::create_dir(&policy_dir).unwrap();
-    fs::set_permissions(&policy_dir, fs::Permissions::from_mode(0o700)).unwrap();
-    let policy_file = policy_dir.join("archive-policy.toml");
-    fs::write(
-        &policy_file,
-        "schema = 1\naccount_id = \"0123456789abcdef0123456789abcdef\"\nbucket = \"acme-coordinator-history\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&policy_file, fs::Permissions::from_mode(0o600)).unwrap();
     let mut m = json!({"schema":1,"dataset_id":"dataset-1","bucket":"acme-coordinator-history","account_id":"0123456789abcdef0123456789abcdef","coordinator_chat_id":"chat-1","approved_events":{"e1":hash}});
     let save = |m: &Value| fs::write(&manifest, m.to_string()).unwrap();
     save(&m);
@@ -45,8 +48,6 @@ fn actual_history_dispatch_is_bounded_approved_immutable_and_isolated() {
         run(&[
             "history",
             "ingest",
-            "--policy",
-            policy_file.to_str().unwrap(),
             manifest.to_str().unwrap(),
             source.to_str().unwrap(),
             root.to_str().unwrap(),
