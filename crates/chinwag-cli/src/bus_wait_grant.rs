@@ -1,7 +1,9 @@
 //! Owner-signed enrollment and revocation. Wire messages cannot issue grants.
 #![forbid(unsafe_code)]
 
+use crate::bus_v4::{BusV4Policy, PqcTrust};
 use crate::{agent_instance::ActorAddress, bus_wait_message::decode};
+use chinwag_pqc::trust::{HostAuthorityV2, HostEnrollmentV4};
 use iroh::{EndpointId, Signature};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -40,6 +42,101 @@ pub struct Authority {
     pub revoked_grant_ids: Vec<String>,
     pub issuer_pubkey_ed25519: String,
     pub issuer_signature_ed25519: String,
+}
+
+/// Both variants are closed wire schemas. Persist and hash the entire signed
+/// object, including v4 device identity and custody, never the cursor view.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Enrollment {
+    V4(HostEnrollmentV4),
+    V3(HostGrant),
+}
+
+pub(crate) enum WaitTrust {
+    Legacy(EndpointId),
+    Pqc(Box<PqcTrust>, BusV4Policy),
+}
+
+impl Enrollment {
+    pub fn verify(
+        &self,
+        authority: &[u8],
+        trust: &WaitTrust,
+        actor: &str,
+        now: u64,
+        legacy_pin: impl FnOnce() -> Result<EndpointId, String>,
+    ) -> Result<HostGrant, String> {
+        match (self, trust) {
+            (Self::V3(_), WaitTrust::Pqc(_, BusV4Policy::StrictPqcOnly)) => {
+                Err("LEGACY_ENROLLMENT_REJECTED".into())
+            }
+            (Self::V3(grant), _) => {
+                let pin = match trust {
+                    WaitTrust::Legacy(pin) => *pin,
+                    WaitTrust::Pqc(..) => legacy_pin()?,
+                };
+                let authority: Authority =
+                    serde_json::from_slice(authority).map_err(|_| "INVALID_OWNER_AUTHORITY")?;
+                grant.verify(&authority, pin, actor, now)?;
+                Ok(grant.clone())
+            }
+            (Self::V4(_), WaitTrust::Legacy(_)) => Err("PQC_ROSTER_REQUIRED".into()),
+            (Self::V4(g), WaitTrust::Pqc(trust, _)) => {
+                let authority: HostAuthorityV2 =
+                    serde_json::from_slice(authority).map_err(|_| "INVALID_PQC_AUTHORITY")?;
+                g.verify(
+                    &authority,
+                    &trust.root,
+                    &trust.roster,
+                    trust.min_authority_epoch,
+                    actor,
+                    now,
+                )
+                .map_err(|_| "INVALID_PQC_ENROLLMENT_OR_AUTHORITY")?;
+                // A subscription can outlive the initially verified roster or issuer.
+                let issuer = trust
+                    .roster
+                    .get_by_key_id(&decode(&g.issuer_key_id_sha256_hex)?)
+                    .ok_or("INVALID_PQC_ISSUER")?;
+                if now > trust.roster.expires_at_unix
+                    || !(issuer.not_before_unix..=issuer.not_after_unix).contains(&now)
+                {
+                    return Err("EXPIRED_PQC_TRUST".into());
+                }
+                // The existing cursor consumes HostGrant fields only. No
+                // plaintext exception or legacy credential is inferred for v4.
+                let scope = HostGrant {
+                    schema: g.schema.clone(),
+                    grant_id: g.grant_id.clone(),
+                    authority_epoch: g.authority_epoch,
+                    actor: g.actor.clone(),
+                    host_kind: g.host_kind.clone(),
+                    host_version: g.host_version.clone(),
+                    host_node: g.host_node.clone(),
+                    conversation_id: g.conversation_id.clone(),
+                    supports_idempotent_admission_lookup: g.supports_idempotent_admission_lookup,
+                    allow_legacy_plaintext: false,
+                    owner: g.owner.clone(),
+                    granted_capabilities: g.granted_capabilities.clone(),
+                    allowed_rooms: g.allowed_rooms.clone(),
+                    allowed_tasks: g.allowed_tasks.clone(),
+                    max_turns_quota: g.max_turns_quota,
+                    enrolled_at_unix: g.enrolled_at_unix,
+                    expires_at_unix: g.expires_at_unix,
+                    issuer_pubkey_ed25519: String::new(),
+                    issuer_signature_ed25519: String::new(),
+                };
+                scope.validate_scope(
+                    actor,
+                    now,
+                    authority.min_authority_epoch,
+                    &authority.revoked_grant_ids,
+                )?;
+                Ok(scope)
+            }
+        }
+    }
 }
 
 /// Closed owner schemas contain only safe integers, strings, booleans and
@@ -89,11 +186,28 @@ impl HostGrant {
             &self.issuer_signature_ed25519,
             pinned,
         )?;
+        if self.schema != "chinwag.host.enrollment.v3" {
+            return Err("WAKE_HELD_ENROLLMENT_INACTIVE".into());
+        }
+        self.validate_scope(
+            actor,
+            now,
+            authority.min_authority_epoch,
+            &authority.revoked_grant_ids,
+        )
+    }
+
+    fn validate_scope(
+        &self,
+        actor: &str,
+        now: u64,
+        min_epoch: u64,
+        revoked: &[String],
+    ) -> Result<(), String> {
         ActorAddress::parse(actor)
             .and_then(ActorAddress::require_instance)
             .map_err(|_| "INVALID_ENROLLED_ACTOR")?;
-        if self.schema != "chinwag.host.enrollment.v3"
-            || self.actor != actor
+        if self.actor != actor
             || self.conversation_id.is_empty()
             || self.conversation_id.len() > 256
             || self.conversation_id.chars().any(char::is_control)
@@ -127,8 +241,8 @@ impl HostGrant {
             || self.expires_at_unix < now
             || self.expires_at_unix <= self.enrolled_at_unix
             || self.expires_at_unix > 9_007_199_254_740_991
-            || self.authority_epoch < authority.min_authority_epoch
-            || authority.revoked_grant_ids.contains(&self.grant_id)
+            || self.authority_epoch < min_epoch
+            || revoked.contains(&self.grant_id)
         {
             return Err("WAKE_HELD_ENROLLMENT_INACTIVE".into());
         }

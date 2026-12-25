@@ -108,7 +108,7 @@ fn safe_journal_name(name: &str) -> bool {
 pub fn anchored_snapshot(repo: &Path, cursor: &mut Cursor) -> Result<Snapshot, String> {
     anchored_snapshot_checked(repo, cursor, |m| verify_original(m).is_ok())
 }
-fn anchored_snapshot_checked(
+pub(crate) fn anchored_snapshot_checked(
     repo: &Path,
     cursor: &mut Cursor,
     mut verified: impl FnMut(&BusMessage) -> bool,
