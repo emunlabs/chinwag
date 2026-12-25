@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/chinwag-acu", "crates/chinwag-cleanroom-vm", "crates/chinwag-history-archive", "crates/chinwag-pqc", "crates/chinwag-seed", "crates/chinwag-swarm", "crates/chinwag-claim", "crates/chinwag-host-process", "crates/chinwag-cli", "crates/chinwag-signing", "crates/chinwag-snapshot-read-owner", "crates/chinwag-snapshot-session", "crates/confirmed-initial", "crates/confirmed-initial-consumer", "crates/chinwag-mcp", "crates/chinwag-editor-config", "crates/chinwag-plugin-pack", "crates/chinwag-ui", "crates/chinwag-test-fixtures", "crates/chinwag-ci", "crates/chinwag-slack-contract", "crates/chinwag-tool-grammar", "crates/chinwag-spec", "crates/chinwag-omp"]
-exclude = ["vendor/swarm-discovery"]
+members = ["crates/chinwag-acu", "crates/chinwag-cleanroom-vm", "crates/chinwag-history-archive", "crates/chinwag-pqc", "crates/chinwag-seed", "crates/chinwag-swarm", "crates/chinwag-claim", "crates/chinwag-host-process", "crates/chinwag-cli", "crates/chinwag-signing", "crates/chinwag-snapshot-read-owner", "crates/chinwag-snapshot-session", "crates/confirmed-initial", "crates/confirmed-initial-consumer", "crates/chinwag-mcp", "crates/chinwag-editor-config", "crates/chinwag-plugin-pack", "crates/chinwag-test-fixtures", "crates/chinwag-ci", "crates/chinwag-slack-contract", "crates/chinwag-tool-grammar", "crates/chinwag-spec", "crates/chinwag-omp"]
+exclude = ["vendor/swarm-discovery", "crates/chinwag-ui"]
 resolver = "3"
 
 [workspace.package]
