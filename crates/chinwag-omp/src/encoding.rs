@@ -108,6 +108,7 @@ pub(crate) fn verify_strict_hex(key: &VerifyingKey, message: &[u8], signature_he
         .is_ok()
 }
 
+#[cfg(any(test, feature = "legacy-ed25519-quorum"))]
 pub(crate) fn parse_verifying_key_hex(value: &str) -> Option<VerifyingKey> {
     VerifyingKey::from_bytes(&decode_hex_array::<32>(value)?).ok()
 }

@@ -14,25 +14,33 @@ use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::SigningKey;
+#[cfg(any(test, feature = "legacy-ed25519-quorum"))]
+use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(test, feature = "legacy-ed25519-quorum"))]
 use crate::cwcard::{
     ZeroSmalltalkCwCardPacketV1, cwcard_inner_commitment_sha256, validate_zero_smalltalk_cwcard,
     verify_cwcard_signature,
 };
-use crate::dictionary::{OmpDictionaryStateV1, UNIT_NORM_TOLERANCE};
+#[cfg(any(test, feature = "legacy-ed25519-quorum"))]
+use crate::dictionary::OmpDictionaryStateV1;
+use crate::dictionary::UNIT_NORM_TOLERANCE;
 use crate::encoding::{
     ct_contains, ct_eq, decode_hex_array, domain_separated, is_git_oid, is_lower_hex,
-    is_valid_seat_id, is_valid_task_id, parse_verifying_key_hex, sha256, sign_hex, split_actor,
-    verify_strict_hex,
+    is_valid_seat_id, is_valid_task_id, sha256, sign_hex,
 };
+#[cfg(any(test, feature = "legacy-ed25519-quorum"))]
+use crate::encoding::{parse_verifying_key_hex, split_actor, verify_strict_hex};
 use crate::error::OmpError;
 use crate::jcs;
-use crate::linalg::{all_finite, l2_norm, orthonormalize_against, project_out};
-use crate::solver::{
-    CpOmpSolution, MAX_QUORUM_CARDINALITY, MIN_QUORUM_CARDINALITY, weighted_sycophancy_unchecked,
-};
+use crate::linalg::{all_finite, l2_norm};
+#[cfg(any(test, feature = "legacy-ed25519-quorum"))]
+use crate::linalg::{orthonormalize_against, project_out};
+#[cfg(any(test, feature = "legacy-ed25519-quorum"))]
+use crate::solver::weighted_sycophancy_unchecked;
+use crate::solver::{CpOmpSolution, MAX_QUORUM_CARDINALITY, MIN_QUORUM_CARDINALITY};
 
 pub const OMP_QUORUM_MANIFEST_SCHEMA_V1: &str = "chinwag-omp-quorum-manifest/v1";
 pub const OMP_QUORUM_RECEIPT_SCHEMA_V1: &str = "chinwag-omp-quorum-receipt/v1";
@@ -591,6 +599,7 @@ pub struct MergeGatePolicy {
     pub sigma_max: f64,
 }
 
+#[cfg(any(test, feature = "legacy-ed25519-quorum"))]
 #[derive(Clone, Debug)]
 pub struct MergeGateInputs<'a> {
     pub repo_root: &'a Path,
@@ -616,6 +625,7 @@ pub struct MergeGateInputs<'a> {
 /// tombstoned, pinned in `allowed_signers`), `.cwcard` lineage and sandbox receipt, model-family
 /// non-collinearity, the recomputed subspace residual and sycophancy ceiling, and the seat
 /// signatures.
+#[cfg(any(test, feature = "legacy-ed25519-quorum"))]
 pub fn verify_omp_quorum_merge_gate(
     inputs: &MergeGateInputs<'_>,
 ) -> Result<OmpQuorumReceiptV1, OmpError> {
@@ -773,6 +783,7 @@ pub fn verify_omp_quorum_merge_gate(
     })
 }
 
+#[cfg(any(test, feature = "legacy-ed25519-quorum"))]
 struct BoundSeatKey {
     verifying_key: VerifyingKey,
     key_id: String,
@@ -780,6 +791,7 @@ struct BoundSeatKey {
 
 /// Establishes each seat's key: distinct across the quorum, not tombstoned by key or by
 /// identifier, a `SeatAuthorSign` key, and the sole key `allowed_signers` pins to that seat.
+#[cfg(any(test, feature = "legacy-ed25519-quorum"))]
 fn bind_seat_keys(inputs: &MergeGateInputs<'_>, k: usize) -> Result<Vec<BoundSeatKey>, OmpError> {
     let manifest = inputs.manifest;
     let mirror = inputs.keys_mirror;
@@ -839,6 +851,7 @@ fn bind_seat_keys(inputs: &MergeGateInputs<'_>, k: usize) -> Result<Vec<BoundSea
 /// Check 1/3: every handoff passed the zero-smalltalk gate, was signed by a quorum seat for
 /// another quorum seat, and the final one carries a passing sandbox receipt for the manifest's
 /// tree. Returns the final test receipt digest.
+#[cfg(any(test, feature = "legacy-ed25519-quorum"))]
 fn verify_cwcard_lineage(
     inputs: &MergeGateInputs<'_>,
     seat_keys: &[BoundSeatKey],

@@ -164,6 +164,14 @@ fn load_duckdb() -> Result<DuckDbApi, String> {
 
 static API: OnceLock<Result<DuckDbApi, String>> = OnceLock::new();
 
+/// Loads the DuckDB shared library without creating a database file.
+pub(crate) fn ensure_loaded() -> Result<(), String> {
+    match API.get_or_init(load_duckdb) {
+        Ok(_) => Ok(()),
+        Err(error) => Err(error.clone()),
+    }
+}
+
 pub struct DuckDb {
     api: &'static DuckDbApi,
     db: DuckDbDatabase,
