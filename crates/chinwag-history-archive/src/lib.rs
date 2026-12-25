@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Derived coordinator context, never canonical task authority.
 mod duckdb_ffi;
+mod policy;
+pub use policy::ArchiveTargetPolicyV1;
 mod model;
 pub use model::{Event, Manifest, digest};
 mod store;

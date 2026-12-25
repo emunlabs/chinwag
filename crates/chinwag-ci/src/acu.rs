@@ -567,7 +567,7 @@ mod tests {
                 allow_recipient: true,
                 allow_archive: true,
                 repository_id: 42,
-                initiating_instance: "WORKHORSE#fixture".into(),
+                initiating_instance: "BUILD-1#fixture".into(),
                 key_pins_sha256: key_pins_digest(&pins).unwrap(),
                 recipient_store_id: [21; 32],
                 archive_store_id: [22; 32],
@@ -588,13 +588,13 @@ mod tests {
                     source_commit: hex::encode([2; 20]),
                     workflow_ref: "example/ci-test/.github/workflows/ci.yml@refs/heads/test".into(),
                     workflow_commit: hex::encode([3; 20]),
-                    recipient_instance: "WORKHORSE#fixture".into(),
+                    recipient_instance: "BUILD-1#fixture".into(),
                     delivery_profile_sha256: hex::encode([6; 32]),
                     command_sha256: hex::encode([5; 32]),
                     nonce: hex::encode([9; 32]),
                     expires_unix: base + 1000,
                 },
-                initiating_instance: "WORKHORSE#fixture".into(),
+                initiating_instance: "BUILD-1#fixture".into(),
                 intent_digest: [4; 32],
                 token_sha256: [7; 32],
                 issuer_jti_sha256: [8; 32],
@@ -664,7 +664,7 @@ mod tests {
             - 3;
         let f = Fixture::new_at(base);
         let e = &f.envelope;
-        let relay = "https://ci-fixture.trycloudflare.com/";
+        let relay = "https://ci-fixture.acme.example/";
         let body = e.complete_storage_blob().unwrap();
         let claim = crate::transport::fixture_observed_claim(
             e.certificate(),
@@ -704,7 +704,7 @@ mod tests {
                 e,
                 Destination::Recipient,
                 [21; 32],
-                "https://other.trycloudflare.com/"
+                "https://other.acme.example/"
             )
             .is_err()
         );
@@ -728,7 +728,7 @@ mod tests {
         );
         let mut changed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         changed["statement"]["before"]["relay_origin"] =
-            serde_json::json!("https://forged.trycloudflare.com/");
+            serde_json::json!("https://forged.acme.example/");
         assert!(
             crate::receipt::verify_native_admitted(
                 &serde_json::to_vec(&changed).unwrap(),
@@ -925,7 +925,7 @@ mod tests {
         };
         let f = Fixture::new_at(crate::runtime::now().unwrap() - 3);
         let e = &f.envelope;
-        let relay = "https://relay-fixture.trycloudflare.com/";
+        let relay = "https://relay-fixture.acme.example/";
         let body = e.complete_storage_blob().unwrap();
         let rpeer = e.admission_record().agent_transport_key;
         let apeer = e.admission_record().archive_transport_key;
@@ -1013,7 +1013,7 @@ mod tests {
                 3 => q.run_attempt += 1,
                 4 => q.object.sha256[0] ^= 1,
                 5 => q.recipient_path.selected_transport = "direct".into(),
-                _ => q.archive_path.relay_origin = "https://wrong.trycloudflare.com/".into(),
+                _ => q.archive_path.relay_origin = "https://wrong.acme.example/".into(),
             }
             assert!(!fixture_verify_pair(&q, e, rpeer, apeer, relay));
         }

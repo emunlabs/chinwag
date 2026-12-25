@@ -12,7 +12,6 @@ on:
         description: "Exact enrolled initiating instance for the controlled idle-wake branch"
         required: false
         type: string
-        default: "WORKHORSE#AaFG0NdpegKhpXXEB_-qPA"
       admission_origin:
         description: "Owned finite CI admission HTTPS origin"
         required: false
@@ -33,18 +32,17 @@ on:
       - main
 
 permissions:
-  contents: write
-  pull-requests: write
-  statuses: write
+  contents: read
 
 concurrency:
   group: chinwag-core-ci-${{ github.ref }}
   cancel-in-progress: false
 
 env:
+  CHINWAG_ORG: ${{ vars.CHINWAG_ORG }}
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  RATCHET_WORKHORSE_COMBINED_FLOOR: "320"
+  RATCHET_CORE_COMBINED_FLOOR: "320"
   RATCHET_CHINWAG_CLI_LIB_FLOOR: "298"
   RATCHET_CHINWAG_CLI_P0_ADV_FLOOR: "22"
   RATCHET_CHINWAG_CLI_TOTAL_FLOOR: "800"
@@ -52,7 +50,7 @@ env:
 
 jobs:
   stage1-h2-cleanroom-rust-gate:
-    if: ${{ github.event_name != 'workflow_dispatch' && github.ref != 'refs/heads/workhorse/review-ci-failure-artifact-20261107' && github.ref != 'refs/heads/workhorse/review-ci-idle-wake-20261108' }}
+    if: ${{ github.event_name != 'workflow_dispatch' }}
     name: "Stage 1 — H2 Cleanroom Rust & chinwag-ci Dogfood Gate"
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -62,51 +60,49 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Build or Locate chinwag-ci & Execute Dogfood Gates (verify-signer, wrap, attest-green)
+      - name: Enforce ADR-014 before any attestation
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/test-verify-generic-product.py
+          python3 scripts/verify-generic-product.py --repo . --adr-registry ADR/adr-registry.toml
+
+      - name: Verify the pinned CI tool, signer and package tests
         id: h2_gate
         env:
+          OPERATOR_SIGNERS: ${{ vars.CHINWAG_CI_ALLOWED_SIGNERS }}
+          TOOL_URL: ${{ vars.CHINWAG_CI_TOOL_URL }}
+          TOOL_SHA256: ${{ vars.CHINWAG_CI_TOOL_SHA256 }}
           VERIFY_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:$PATH"
-          if ! command -v chinwag-ci >/dev/null 2>&1; then
-            ARCH="$(uname -m)"
-            OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
-            INSTALL_DIR="${RUNNER_TEMP:-/tmp}/chinwag-ci-bin"
-            mkdir -p "$INSTALL_DIR"
-            BIN_NAME="chinwag-ci-${ARCH}-${OS}"
-            BIN_URL="https://releases.chinwag.sh/chinwag-ci/v0.1.0/${BIN_NAME}"
-            SUMS_URL="https://releases.chinwag.sh/chinwag-ci/v0.1.0/SHA256SUMS"
-            if curl --fail --proto '=https' --tlsv1.2 -sSfL "$BIN_URL" -o "$INSTALL_DIR/$BIN_NAME" &&
-               curl --fail --proto '=https' --tlsv1.2 -sSfL "$SUMS_URL" -o "$INSTALL_DIR/SHA256SUMS" &&
-               (cd "$INSTALL_DIR" && grep "  ${BIN_NAME}$" SHA256SUMS | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)); then
-              cp "$INSTALL_DIR/$BIN_NAME" "$INSTALL_DIR/chinwag-ci"
-              chmod +x "$INSTALL_DIR/chinwag-ci"
-              export PATH="$INSTALL_DIR:$PATH"
-            else
-              rustup toolchain install 1.97.1 --profile minimal --no-self-update
-              CI_SRC="${RUNNER_TEMP:-/tmp}/chinwag-ci-standalone"
-              rm -rf "$CI_SRC"
-              git clone --depth 1 https://github.com/emunlabs/chinwag-ci.git "$CI_SRC"
-              cargo +1.97.1 build --locked --release --manifest-path "$CI_SRC/Cargo.toml"
-              export PATH="$CI_SRC/target/release:$PATH"
-            fi
-          fi
+          : "${CHINWAG_ORG:?missing operator organization}" "${OPERATOR_SIGNERS:?missing operator signer list}"
+          umask 077
+          ci_root="$(mktemp -d "${RUNNER_TEMP:?}/chinwag-gates.XXXXXXXX")"
+          printf '%s\n' "$OPERATOR_SIGNERS" > "$ci_root/allowed_signers"
+          [[ "$TOOL_SHA256" =~ ^[0-9a-f]{64}$ && "$TOOL_URL" == https://* ]] || exit 2
+          curl --fail --proto '=https' --tlsv1.2 -sSf "$TOOL_URL" -o "$ci_root/chinwag-ci"
+          (cd "$ci_root" && printf '%s  chinwag-ci\n' "$TOOL_SHA256" | sha256sum -c -)
+          chmod 700 "$ci_root/chinwag-ci"
+          export PATH="$ci_root:$PATH"
           if ! rustup toolchain list | grep -q '^1\.97\.1'; then
             rustup toolchain install 1.97.1 --profile minimal --no-self-update
           fi
           chinwag-ci --version
-          chinwag-ci verify-signer --allowed-signers .chinwag/allowed_signers --commit "${VERIFY_COMMIT:-HEAD}"
-          chinwag-ci wrap --org emunlabs -- cargo +1.97.1 test --locked --package chinwag-ci
-          if [[ -d "$HOME/.chinwag-native-inputs" && -x ./scripts/verify-workhorse-test-suite.sh ]]; then
-            chmod +x ./scripts/verify-workhorse-test-suite.sh
-            chinwag-ci wrap --org emunlabs -- ./scripts/verify-workhorse-test-suite.sh --sync-node2
+          chinwag-ci verify-signer --allowed-signers "$ci_root/allowed_signers" --commit "${VERIFY_COMMIT:-HEAD}"
+          chinwag-ci wrap --org "$CHINWAG_ORG" -- cargo +1.97.1 test --locked --package chinwag-ci
+          chinwag-ci wrap --org "$CHINWAG_ORG" -- cargo +1.97.1 test --locked --package chinwag-history-archive --test customer_zero_acme
+          if [[ -d "$HOME/.chinwag-native-inputs" && -x ./scripts/verify-workspace-test-suite.sh ]]; then
+            chmod +x ./scripts/verify-workspace-test-suite.sh
+            chinwag-ci wrap --org "$CHINWAG_ORG" -- ./scripts/verify-workspace-test-suite.sh
           fi
-          chinwag-ci attest-green --org emunlabs --suite "stage1-h2-cleanroom-rust-gate" --commit "${VERIFY_COMMIT:-HEAD}"
+          chinwag-ci attest-green --org "$CHINWAG_ORG" --suite "stage1-h2-cleanroom-rust-gate" --commit "${VERIFY_COMMIT:-HEAD}"
 
       - name: "Execute Autonomous CI Board & Direct-to-Agent Report (INV-CI-BOARD-MUTATION-01 / INV-DIRECT-CI-AGENT-ROUTING-01)"
         if: always()
         env:
+          REPORT_TASK: ${{ vars.CHINWAG_CI_BOARD_TASK }}
           H2_OUTCOME: ${{ steps.h2_gate.outcome }}
         run: |
           export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:$PATH"
@@ -114,18 +110,18 @@ jobs:
           if [[ ! -x "$CHINWAG_BIN" ]] && command -v chinwag >/dev/null 2>&1; then
             CHINWAG_BIN="$(command -v chinwag)"
           fi
-          if [[ -x "$CHINWAG_BIN" ]]; then
+          if [[ -x "$CHINWAG_BIN" && -n "$REPORT_TASK" ]]; then
             CI_TASKS_DIR="${RUNNER_TEMP:-/tmp}/chinwag-ci-tasks-${GITHUB_RUN_ID:-local}"
-            "$CHINWAG_BIN" tasks init --tasks-dir "$CI_TASKS_DIR" --id "CHWG-BOARD-CORE-01" --title "CI Runner Board Sync Verification" --tier "M" --json
+            "$CHINWAG_BIN" tasks init --tasks-dir "$CI_TASKS_DIR" --id "$REPORT_TASK" --title "CI Runner Board Sync Verification" --tier "M" --json
             if [[ "$H2_OUTCOME" == "success" ]]; then
-              "$CHINWAG_BIN" ci-report --issue "CHWG-BOARD-CORE-01" --status pass --gate "H2-Cleanroom-CI" --push-boards --tasks-dir "$CI_TASKS_DIR"
+              "$CHINWAG_BIN" ci-report --issue "$REPORT_TASK" --status pass --gate "H2-Cleanroom-CI" --push-boards --tasks-dir "$CI_TASKS_DIR"
             else
-              "$CHINWAG_BIN" ci-report --issue "CHWG-BOARD-CORE-01" --status fail --gate "H2-Cleanroom-CI" --diagnostic "Stage 1 H2 Cleanroom gate failed on ${GITHUB_REF_NAME:-branch}" --push-boards --tasks-dir "$CI_TASKS_DIR"
+              "$CHINWAG_BIN" ci-report --issue "$REPORT_TASK" --status fail --gate "H2-Cleanroom-CI" --diagnostic "Stage 1 H2 Cleanroom gate failed on ${GITHUB_REF_NAME:-branch}" --push-boards --tasks-dir "$CI_TASKS_DIR"
             fi
           fi
 
   stage2-h-board-security-sentinel:
-    if: ${{ github.event_name != 'workflow_dispatch' && github.ref != 'refs/heads/workhorse/review-ci-failure-artifact-20261107' && github.ref != 'refs/heads/workhorse/review-ci-idle-wake-20261108' }}
+    if: ${{ github.event_name != 'workflow_dispatch' }}
     name: "Stage 2 — H_board, chinwag-ci Surface/UI Gate & Security Sentinel (INV-ZERO-ANTHROPIC-01 / INV-BOARD-ZERO-LEAK-01)"
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -155,73 +151,80 @@ jobs:
 
       - name: "Check INV-BOARD-ZERO-LEAK-01 & INV-ENTITY-SEP-01 (No Tracked .crdb Databases, Private Keys, Secret Leaks, or Foreign Entity Names)"
         run: |
-          echo "Running CHWG-PQC-01 C1 redacted filename + content secret-leak gate..."
+          echo "Running redacted filename + content secret-leak gate..."
           chmod +x ./scripts/ci-secret-leak-gate.sh
           ./scripts/ci-secret-leak-gate.sh
-          if git grep -n -E '\b100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}\b' -- '.github/' 'scripts/verify-workhorse-test-suite.sh'; then
+          if git grep -n -E '\b100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}\b' -- '.github/' 'scripts/verify-workspace-test-suite.sh'; then
             echo "FAIL: INV-BOARD-ZERO-LEAK-01 violated — hardcoded Tailscale CGNAT IP detected." >&2
             exit 1
           fi
-          if git grep -n -iE '\b(drey|dreybits|dreywallet|rogue machine|rmm-|2real|squirrelsystems|robert r\.?[[:space:]]*khan)\b' -- '.chinwag/'; then
-            echo "FAIL: INV-ENTITY-SEP-01 violated — foreign entity reference detected in .chinwag/." >&2
-            exit 1
-          fi
+          python3 -I - <<'PY'
+          import pathlib, re, subprocess, tomllib
+          registry = tomllib.loads(pathlib.Path("ADR/adr-registry.toml").read_text())
+          policy = next(a for a in registry["adr"] if a["id"] == "ADR-014")
+          denied = re.compile(policy["state_entity_pattern"], re.I)
+          for raw in subprocess.check_output(["git","ls-files","-z",".chinwag"]).split(b"\0"):
+              if raw and denied.search(pathlib.Path(raw.decode()).read_text()):
+                  raise SystemExit("INV-ENTITY-SEP-01 failed")
+          PY
           echo "OK: INV-BOARD-ZERO-LEAK-01 & INV-ENTITY-SEP-01 verified."
 
       - name: "Execute chinwag-ci 12-Pillar Gate Suite (verify-signer, policy-gate, surface-gate, ui-gate, selftest, attest-green)"
         env:
+          REGRESSIONS_JSON: ${{ vars.CHINWAG_CI_REGRESSIONS_JSON }}
+          OPERATOR_SIGNERS: ${{ vars.CHINWAG_CI_ALLOWED_SIGNERS }}
+          TOOL_URL: ${{ vars.CHINWAG_CI_TOOL_URL }}
+          TOOL_SHA256: ${{ vars.CHINWAG_CI_TOOL_SHA256 }}
           VERIFY_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:$PATH"
-          if ! command -v chinwag-ci >/dev/null 2>&1; then
-            ARCH="$(uname -m)"
-            OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
-            INSTALL_DIR="${RUNNER_TEMP:-/tmp}/chinwag-ci-bin"
-            mkdir -p "$INSTALL_DIR"
-            BIN_NAME="chinwag-ci-${ARCH}-${OS}"
-            BIN_URL="https://releases.chinwag.sh/chinwag-ci/v0.1.0/${BIN_NAME}"
-            SUMS_URL="https://releases.chinwag.sh/chinwag-ci/v0.1.0/SHA256SUMS"
-            if curl --fail --proto '=https' --tlsv1.2 -sSfL "$BIN_URL" -o "$INSTALL_DIR/$BIN_NAME" &&
-               curl --fail --proto '=https' --tlsv1.2 -sSfL "$SUMS_URL" -o "$INSTALL_DIR/SHA256SUMS" &&
-               (cd "$INSTALL_DIR" && grep "  ${BIN_NAME}$" SHA256SUMS | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)); then
-              cp "$INSTALL_DIR/$BIN_NAME" "$INSTALL_DIR/chinwag-ci"
-              chmod +x "$INSTALL_DIR/chinwag-ci"
-              export PATH="$INSTALL_DIR:$PATH"
-            else
-              rustup toolchain install 1.97.1 --profile minimal --no-self-update
-              CI_SRC="${RUNNER_TEMP:-/tmp}/chinwag-ci-standalone"
-              rm -rf "$CI_SRC"
-              git clone --depth 1 https://github.com/emunlabs/chinwag-ci.git "$CI_SRC"
-              cargo +1.97.1 build --locked --release --manifest-path "$CI_SRC/Cargo.toml"
-              export PATH="$CI_SRC/target/release:$PATH"
-            fi
-          fi
-          chinwag-ci verify-signer --allowed-signers .chinwag/allowed_signers --commit "${VERIFY_COMMIT:-HEAD}"
-          if chinwag-ci --help 2>&1 | grep -q 'surface-gate'; then
-            WS_ROOT="$PWD/.."
-            if [[ ! -d "$WS_ROOT/chinwag/.chinwag/regressions" && -d ".chinwag/regressions" ]]; then
-              WS_ROOT="."
-            fi
-            MIN_CASSETTES="$(awk '/^min_cassettes_count:/ {print $2}' .chinwag/tasks/CHWG-0234/surface-impact.yaml 2>/dev/null || echo 1)"
-            chinwag-ci surface-gate --manifest .chinwag/tasks/CHWG-0234/surface-impact.yaml --min-cassettes "${MIN_CASSETTES:-1}" --max-pr-age-secs 3600 --surfaces all --workspace-root "$WS_ROOT" --org emunlabs --commit "${VERIFY_COMMIT:-HEAD}" --json
-          fi
-          if chinwag-ci --help 2>&1 | grep -q 'test-regressions'; then
-            chinwag-ci test-regressions --dir .chinwag/regressions --json
-          fi
+          : "${CHINWAG_ORG:?missing operator organization}" "${OPERATOR_SIGNERS:?missing operator signer list}"
+          umask 077
+          ci_root="$(mktemp -d "${RUNNER_TEMP:?}/chinwag-gates.XXXXXXXX")"
+          printf '%s\n' "$OPERATOR_SIGNERS" > "$ci_root/allowed_signers"
+          [[ "$TOOL_SHA256" =~ ^[0-9a-f]{64}$ && "$TOOL_URL" == https://* ]] || exit 2
+          curl --fail --proto '=https' --tlsv1.2 -sSf "$TOOL_URL" -o "$ci_root/chinwag-ci"
+          (cd "$ci_root" && printf '%s  chinwag-ci\n' "$TOOL_SHA256" | sha256sum -c -)
+          chmod 700 "$ci_root/chinwag-ci"
+          export PATH="$ci_root:$PATH"
+          chinwag-ci verify-signer --allowed-signers "$ci_root/allowed_signers" --commit "${VERIFY_COMMIT:-HEAD}"
+          inputs="$ci_root/chinwag/.chinwag"
+          mkdir -p "$inputs/regressions"
+          python3 -I - "$inputs" <<'PY'
+          import json, os, pathlib, re, sys
+          directory = pathlib.Path(sys.argv[1])
+          data = json.loads(os.environ["REGRESSIONS_JSON"])
+          manifest = data["manifest"]
+          cassettes = data["cassettes"]
+          if not isinstance(cassettes, dict) or not cassettes or not isinstance(manifest, str):
+              raise SystemExit("Missing operator regression inputs")
+          (directory / "surface-impact.yaml").write_text(manifest)
+          for name, content in cassettes.items():
+              if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*[.]json", name):
+                  raise SystemExit("Invalid cassette filename")
+              json.loads(content)
+              (directory / "regressions" / name).write_text(content)
+          PY
+          minimum="$(awk '/^min_cassettes_count:/ {print $2}' "$inputs/surface-impact.yaml")"
+          [[ "$minimum" =~ ^[1-9][0-9]*$ ]] || exit 2
+          chinwag-ci surface-gate --manifest "$inputs/surface-impact.yaml" --min-cassettes "$minimum" --max-pr-age-secs 3600 --surfaces all --workspace-root "$ci_root" --org "$CHINWAG_ORG" --commit "$VERIFY_COMMIT" --json
+          chinwag-ci test-regressions --dir "$inputs/regressions" --json
           node ./scripts/verify-ui-v4-contracts.mjs
           if chinwag-ci --help 2>&1 | grep -q 'ui-gate'; then
-            chinwag-ci ui-gate --surface all --repo . --org emunlabs --commit "${VERIFY_COMMIT:-HEAD}" --json
+            chinwag-ci ui-gate --surface all --repo . --org "$CHINWAG_ORG" --commit "${VERIFY_COMMIT:-HEAD}" --json
           fi
           chinwag-ci selftest --json
-          chinwag-ci attest-green --org emunlabs --suite "stage2-h-board-security-sentinel" --commit "${VERIFY_COMMIT:-HEAD}"
+          chinwag-ci attest-green --org "$CHINWAG_ORG" --suite "stage2-h-board-security-sentinel" --commit "${VERIFY_COMMIT:-HEAD}"
 
   stage3-h5-automated-review-merge:
     name: "Stage 3 — H5 Automated Review & Fast-Forward Merge Gate (review/** -> main)"
     needs:
       - stage1-h2-cleanroom-rust-gate
       - stage2-h-board-security-sentinel
-    if: ${{ always() && github.event_name != 'workflow_dispatch' && github.ref != 'refs/heads/workhorse/review-ci-failure-artifact-20261107' && github.ref != 'refs/heads/workhorse/review-ci-idle-wake-20261108' && startsWith(github.ref, 'refs/heads/review/') }}
+    permissions:
+      contents: write
+    if: ${{ always() && github.event_name == 'push' && vars.CHINWAG_AUTO_MERGE == 'true' && startsWith(github.ref, 'refs/heads/review/') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -240,43 +243,28 @@ jobs:
           export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:$PATH"
           if [[ "$STAGE1_RESULT" != "success" || "$STAGE2_RESULT" != "success" ]]; then
             echo "FAIL: Gate failure on $REVIEW_BRANCH ($REVIEW_SHA): Stage1=$STAGE1_RESULT Stage2=$STAGE2_RESULT" >&2
-            if command -v chinwag >/dev/null 2>&1 && [[ -d "/Users/brianspector/WORKSPACE/chinwag" ]]; then
-              CHINWAG_INSTANCE_ID="$(chinwag bus instance)"
-              export CHINWAG_INSTANCE_ID
-              export CHINWAG_ACTOR="ARCHITECT#${CHINWAG_INSTANCE_ID}"
-              chinwag bus send \
-                --repo /Users/brianspector/WORKSPACE/chinwag \
-                --from "$CHINWAG_ACTOR" \
-                --room "#eng" \
-                --to "@WORKHORSE" \
-                --task "CHWG-CORE-CI-MERGE-01" \
-                "CI/CD Gate FAILED on ${REVIEW_BRANCH} (${REVIEW_SHA}): Stage1=${STAGE1_RESULT}, Stage2=${STAGE2_RESULT}." || true
-            fi
+            echo "::error::Review promotion blocked by a required gate"
             exit 1
           fi
 
           echo "Stages 1 & 2 PASSED for ${REVIEW_BRANCH} (${REVIEW_SHA}). Merging into main..."
           git config user.name "chinwag-ci-merger"
-          git config user.email "ci-merger@emunlabs.ai"
+          git config user.email "ci-merger@users.noreply.github.com"
           git fetch origin main
           git checkout -B main origin/main
 
           if git merge --ff-only "$REVIEW_SHA"; then
             echo "Fast-forwarded main to $REVIEW_SHA"
           else
-            git merge --no-ff -m "chore(ci): merge verified ${REVIEW_BRANCH} (${REVIEW_SHA}) via H5 gate [CHWG-CORE-CI-MERGE-01]" "$REVIEW_SHA"
+            git merge --no-ff -m "chore(ci): merge verified ${REVIEW_BRANCH} (${REVIEW_SHA}) via H5 gate" "$REVIEW_SHA"
           fi
 
           git push origin main
           echo "Successfully promoted ${REVIEW_BRANCH} (${REVIEW_SHA}) -> origin/main."
 
-          if [[ -x "/Users/brianspector/chinwag-main-deploy-supervisor/tracker.sh" ]]; then
-            /Users/brianspector/chinwag-main-deploy-supervisor/tracker.sh || true
-          fi
-
   ci-event-binding-probe:
     name: "CI event binding preflight"
-    if: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/workhorse/review-ci-failure-artifact-20261107' || github.ref == 'refs/heads/workhorse/review-ci-idle-wake-20261108') && inputs.probe_only }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == vars.CHINWAG_CI_REF && inputs.probe_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions: {}
@@ -285,7 +273,7 @@ jobs:
         run: printf '%s\n' 'CHWG_CI_EVENT_BINDING_PREFLIGHT_ONLY'
 
   ci-native-failure-loop:
-    if: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/workhorse/review-ci-failure-artifact-20261107' || github.ref == 'refs/heads/workhorse/review-ci-idle-wake-20261108') && !inputs.probe_only }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == vars.CHINWAG_CI_REF && !inputs.probe_only }}
     name: "Native encrypted CI failure loop"
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -304,6 +292,7 @@ jobs:
           cargo +1.97.1 build --locked --package chinwag-ci
       - name: Capture the admitted fixture and deliver one encrypted original directly to both owners
         env:
+          CI_POLICY: ${{ vars.CHINWAG_CI_POLICY_JSON }}
           CI_ADMISSION_ORIGIN: ${{ inputs.admission_origin }}
           CI_BOOTSTRAP_HINT: ${{ inputs.bootstrap_hint }}
           CI_INITIATING_INSTANCE: ${{ inputs.initiating_instance }}
@@ -311,31 +300,36 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          test "$GITHUB_REPOSITORY_ID" = "1431177977"
-          test "$GITHUB_ACTOR_ID" = "2736922"
-          case "$GITHUB_REF" in
-            refs/heads/workhorse/review-ci-failure-artifact-20261107)
-              test "$CI_INITIATING_INSTANCE" = 'WORKHORSE#AaFG0NdpegKhpXXEB_-qPA' || exit 2
-              ci_task_id='CHWG-CI-LOOP'
-              ;;
-            refs/heads/workhorse/review-ci-idle-wake-20261108)
-              [[ "$CI_INITIATING_INSTANCE" =~ ^WORKHORSE#[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || exit 2
-              test "$CI_INITIATING_INSTANCE" != 'WORKHORSE#00000000-0000-0000-0000-000000000000' || exit 2
-              ci_task_id='CHWG-CI-IDLE-WAKE'
-              ;;
-            *) exit 2 ;;
-          esac
-          config_dir="$RUNNER_TEMP/chinwag-ci-bootstrap-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          mkdir -m 700 "$config_dir"
-          jq -cn \
-            --arg origin "$CI_ADMISSION_ORIGIN" \
-            --arg hint "$CI_BOOTSTRAP_HINT" \
-            --arg instance "$CI_INITIATING_INSTANCE" \
-            --arg task "$ci_task_id" \
-            --arg ref "$GITHUB_REF" \
-            --argjson run "$GITHUB_RUN_ID" \
-            --argjson attempt "$GITHUB_RUN_ATTEMPT" \
-            --arg checkout "$GITHUB_WORKSPACE" \
-            '{version:1,admission_origin:$origin,bootstrap_hint:($hint|[scan("..")|ascii_downcase|explode|map(if .>=48 and .<=57 then .-48 elif .>=97 and .<=102 then .-87 else error("invalid public hint") end)|.[0]*16+.[1]]),expected_scope:{instance:$instance,public_key:[58,142,175,252,163,34,25,136,98,94,83,247,1,176,189,244,11,245,229,169,115,166,36,173,88,192,255,165,221,126,70,108],addressee:"WORKHORSE#AaFG0NdpegKhpXXEB_-qPA",task_id:$task,room:"#eng"},expected_oidc_subject:("repo:emunlabs@345238620/chinwag@1431177977:ref:"+$ref),dispatch:{run_id:$run,run_attempt:$attempt,repository_owner_id:345238620,actor_id:2736922,workflow_id:409368914},checkout:$checkout}' \
-            | tr -d '\n' > "$config_dir/runner-config.json"
+          config_dir="$(mktemp -d "${RUNNER_TEMP:?}/chinwag-bootstrap.XXXXXXXX")"
+          python3 -I - "$config_dir/runner-config.json" <<'PY'
+          import json, os, re, sys
+          env = os.environ
+          policy = json.loads(env["CI_POLICY"])
+          scope = policy["scope"]
+          origins = policy["origins"]
+          if not all([
+              policy["repository"] == env["GITHUB_REPOSITORY"],
+              policy["repository_id"] == int(env["GITHUB_REPOSITORY_ID"]),
+              policy["repository_owner_id"] == int(env["GITHUB_REPOSITORY_OWNER_ID"]),
+              policy["actor_id"] == int(env["GITHUB_ACTOR_ID"]),
+              policy["ref"] == env["GITHUB_REF"],
+              scope["instance"] == env["CI_INITIATING_INSTANCE"],
+              origins["admission"] == env["CI_ADMISSION_ORIGIN"],
+              re.fullmatch("[0-9a-f]{64}", env["CI_BOOTSTRAP_HINT"]),
+              policy["bootstrap_hint"] == env["CI_BOOTSTRAP_HINT"],
+          ]):
+              raise SystemExit("Dispatch is outside the operator policy")
+          config = dict(
+              version=1,
+              origins={k: origins[k] for k in ("admission","relay","acu")},
+              bootstrap_hint=list(bytes.fromhex(policy["bootstrap_hint"])),
+              expected_scope={k: scope[k] for k in ("instance","public_key","addressee","task_id","room")},
+              expected_oidc_subject=policy["oidc_subject"],
+              dispatch=dict(run_id=int(env["GITHUB_RUN_ID"]), run_attempt=int(env["GITHUB_RUN_ATTEMPT"]),
+                            repository_owner_id=policy["repository_owner_id"], actor_id=policy["actor_id"],
+                            workflow_id=policy["workflow_id"]),
+              checkout=env["GITHUB_WORKSPACE"])
+          with open(sys.argv[1], "x") as f:
+              json.dump(config, f, separators=(",",":"), ensure_ascii=False)
+          PY
           ./target/debug/chinwag-ci runner "$config_dir/runner-config.json"

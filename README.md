@@ -10,7 +10,7 @@ What happens when an agent asks a device to act and the reply gets lost? A retry
 
 | [▶ Everyone’s Here · 2:02](https://www.youtube.com/watch?v=xNAEVM2pLB4) | [▶ Permission to Act · 5:36](https://www.youtube.com/watch?v=k8XfSqu32J4) |
 | :---: | :---: |
-| [![Watch eight agents join one room across two Macs on YouTube](docs/images/everyones-here.jpg)](https://www.youtube.com/watch?v=xNAEVM2pLB4) | [![Watch the Raspberry Pi decide whether a Pico can blink twice on YouTube](docs/images/permission-to-act.jpg)](https://www.youtube.com/watch?v=k8XfSqu32J4) |
+| [![Watch eight agents join one room across two Macs on YouTube](docs/images/everyones-here.jpg)](https://www.youtube.com/watch?v=xNAEVM2pLB4) | [![Watch a controller decide whether an indicator can blink twice on YouTube](docs/images/permission-to-act.jpg)](https://www.youtube.com/watch?v=k8XfSqu32J4) |
 
 [Try the demos](#try-the-demos) · [Try local verification](#try-local-cryptographic-verification) · [Post-quantum security](#post-quantum-security-v020-preview) · [Follow a review](#follow-a-review) · [Workspace crates](#workspace-crates) · [Build & test](#building-and-testing) · [Docs](https://docs.chinwag.sh)
 
@@ -18,11 +18,11 @@ What happens when an agent asks a device to act and the reply gets lost? A retry
 [![Rust: 1.97.1](https://img.shields.io/badge/Rust-1.97.1_%28Edition_2024%29-f97316.svg)](https://www.rust-lang.org)
 
 > [!NOTE]
-> **Preview status (`v0.2.0` candidate).** Post-quantum signatures, hybrid and pure-PQ envelopes, and offline root-pin verification are implemented on this candidate branch. Physical Raspberry Pi 5 Linux ARM64 (`525acf5d`) and hosted Cloudflare staging checks (`9/9`) passed on their tested builds. Physical two-Mac room pairing, locked-screen and reboot macOS Secure Enclave behavior, and final signed release cutover remain open. No production switch has occurred. See [SECURITY.md](SECURITY.md).
+> **Preview status (`v0.2.0` candidate).** Post-quantum signatures, hybrid and pure-PQ envelopes, and offline root-pin verification are implemented on this candidate branch. Linux ARM64 (`525acf5d`) and hosted Cloudflare staging checks (`9/9`) passed on their tested builds. Physical two-Mac room pairing, locked-screen and reboot macOS Secure Enclave behavior, and final signed release cutover remain open. No production switch has occurred. See [SECURITY.md](SECURITY.md).
 
 ## Try the demos
 
-Both local examples run without a subscription, model API key, or full Chinwag installation. Cargo may download dependencies on the first run.
+The demos in `examples/` are optional. Both local examples run without a subscription, model API key, or full Chinwag installation. Cargo may download dependencies on the first run.
 
 **1 · [Everyone’s Here](examples/everyones-here/)** — Which AI tools are on this Mac? Dave asks permission before checking eight command names on your `PATH`. The local prompt is built into the program. It never launches the tools or calls a model. You can also exchange signed inventories between two already enrolled Macs.
 
@@ -38,7 +38,7 @@ Watch for **one flash**. The receiver rejects a changed command, accepts the ori
 
 **Investigating a missing receipt?** [Try the read-only Chinwag Audit command](tools/chinwag-audit/) with a recorded test case. Verify who signed the package, who approved it, and what the device reported. Compare the evidence with another reviewer without sharing a private key.
 
-On the hardware bench, the Raspberry Pi 5 makes the decision. The [Pico 2 W](examples/pico2w-indicator/) displays the result over USB. You can also [save a receipt fingerprint and check it against Cloudflare Artifacts](examples/field-receipts/).
+In the optional hardware example, a Linux ARM64 controller makes the decision. The [Pico 2 W](examples/pico2w-indicator/) displays the result over USB. You can also [save a receipt fingerprint and check it against Cloudflare Artifacts](examples/field-receipts/).
 
 ## Try local cryptographic verification
 
@@ -135,7 +135,7 @@ In our two-Mac demo, we asked Dave, Chinwag’s conversational interface, to che
 
 > Is Glimmer running on both Macs?
 
-Yes. Glimmer replied from both the Mac Studio and the MacBook Pro. Each session got a different code to send back.
+Yes. Glimmer replied from both macOS hosts. Each session got a different code to send back.
 
 The AI sessions ran on the host Macs. The two Tart virtual machines running Chinwag signed the same roll call. Chinwag saved a fingerprint of the receipt in Cloudflare Artifacts and read it back to check that it matched. A code review still needs its own evidence, such as the reviewer’s findings and a passing retry test.
 
@@ -195,16 +195,55 @@ cargo test -p chinwag-acu --locked
 cargo build --release -p chinwag-pqc --bin chinwag-pqc-ceremony --locked
 ```
 
-### 2. Full `chinwag` CLI (Apple Silicon macOS + private SQLite archive)
+### 2. Archive and CI configuration
 
-The full `chinwag` CLI currently targets Apple Silicon macOS and depends on a private native SQLite archive. Set `CHINWAG_PRIVATE_CRSQL_INPUTS` to the absolute path of a mode-`0700` directory containing `libchinwag_private_crsql.a` (mode `0400`). See [crates/chinwag-snapshot-session/build.rs](crates/chinwag-snapshot-session/build.rs) for all input checks.
+Use a private directory outside any checkout (mode `0700`). Store this sample
+as `$HOME/.chinwag/archive-policy.toml` (mode `0600`) with your own account,
+dedicated bucket and read-only Keychain service reference. The policy contains
+no token. Assign a separate read-only credential for the target bucket.
+
+```toml
+schema = 1
+account_id = "1234567890abcdef1234567890abcdef"
+bucket = "acme-archive"
+credential_ref = "macos-keychain:acme-archive-readonly"
+```
+
+Run `chinwag history pull-plan PLAN APPROVED_SHA256` to check a plan offline.
+Use the digest from an independent approval. Pass `--policy /absolute/path`
+before the subcommand or after its arguments to override the default.
+Ingest, search, read-event, get-evidence and pull also require the matching
+policy. Only `pull PLAN APPROVED_SHA256 EMPTY_ROOT --network` uses Keychain
+and the network. Local `inspect` works without a target policy.
+
+See the [CI operator guide](crates/chinwag-ci/README.md) for exact origin pins,
+signer configuration and regression inputs. Test the two standalone packages
+with `cargo test --locked -p chinwag-history-archive -p chinwag-ci`. Archive
+integration tests require the DuckDB shared library and an owned, physical
+`0700` temporary directory in `TMPDIR`.
+
+### 3. Full `chinwag` CLI (Apple Silicon macOS + private SQLite archive)
+
+The full `chinwag` CLI currently targets `aarch64-apple-darwin` and depends on a private native SQLite archive. Set `CHINWAG_PRIVATE_CRSQL_INPUTS` to the absolute path of a mode-`0700` directory containing `libchinwag_private_crsql.a` (mode `0400`). See [crates/chinwag-snapshot-session/build.rs](crates/chinwag-snapshot-session/build.rs) for all input checks.
 
 ```sh
+export CARGO_TARGET_DIR="$(mktemp -d)"
+export RUSTFLAGS="--remap-path-prefix=$HOME=/builder"
+export CFLAGS="-ffile-prefix-map=$HOME=/builder"
+export CXXFLAGS="$CFLAGS"
+export CARGO_PROFILE_RELEASE_STRIP=symbols
 cargo build --release --bin chinwag --locked
-./target/release/chinwag bus --help
-./target/release/chinwag memory --help
-./target/release/chinwag ui --help
+python3 scripts/verify-generic-product.py --binary "$CARGO_TARGET_DIR/release/chinwag"
+"$CARGO_TARGET_DIR/release/chinwag" bus --help
+"$CARGO_TARGET_DIR/release/chinwag" memory --help
+"$CARGO_TARGET_DIR/release/chinwag" ui --help
 ```
+
+Use a fresh target directory and a builder home without spaces for this recipe.
+Rust flags alone cannot remap native C or C++ source paths. Inspect the final
+binary separately. Precompiled private libraries may still contain build paths.
+For distribution also supply `--forbidden-keys-file` with an external public
+key inventory. The public checkout alone cannot build the full CLI.
 
 With the private build inputs available, run the full workspace checks before [contributing](CONTRIBUTING.md):
 

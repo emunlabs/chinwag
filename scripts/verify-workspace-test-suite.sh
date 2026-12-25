@@ -1,21 +1,18 @@
 #!/usr/bin/env bash
-# scripts/verify-workhorse-test-suite.sh
+# scripts/verify-workspace-test-suite.sh
 #
-# Monotonic Test-Count Ratchet & WORKHORSE Build/Test Verification Gate
-# (Ticket: CHWG-CORE-CI-MERGE-01)
+# Monotonic Test-Count Ratchet & CORE Build/Test Verification Gate
 #
 # Guarantees:
-# 1. Optional --sync-node2 mode fetches and verifies whether WORKHORSE on Node 2
-#    (via CHINWAG_NODE2_HOST / origin/review/workhorse-*)
-#    has newer test commits that must be pulled into CI/CD.
-# 2. Runs cargo fmt --all -- --check and cargo clippy --workspace -- -D warnings.
-# 3. Executes 100% of WORKHORSE's chinwag-cli unit, binary, and adversarial integration tests
+# 1. Optionally require the expected revision to be an ancestor of HEAD.
+# 2. Runs cargo fmt --all -- --check and cargo clippy --locked --workspace -- -D warnings.
+# 3. Executes 100% of CORE's chinwag-cli unit, binary, and adversarial integration tests
 #    plus the full workspace test suite.
 # 4. Enforces a strict Monotonic Test-Count Ratchet Floor:
-#    - chinwag-cli lib unit tests:               >= 284
-#    - chinwag-cli lib + p0_adversarial tests:   >= 306 (above the 288 WORKHORSE floor)
-#    - chinwag-cli total tests across targets:   >= 392
-#    - workspace total passing tests:            >= 750
+#    - chinwag-cli lib unit tests:               >= 298
+#    - chinwag-cli lib + p0_adversarial tests:   >= 320
+#    - chinwag-cli total tests across targets:   >= 408
+#    - workspace total passing tests:            >= 766
 #    - total failed tests:                       == 0
 # 5. Builds and smoke-tests the release binary: cargo build --release --bin chinwag --locked.
 
@@ -94,60 +91,42 @@ if [[ "${TMPDIR:-/tmp}" == /tmp* || "${TMPDIR:-}" == /var/* || "${TMPDIR:-}" == 
   export TMPDIR="$DEFAULT_TEST_TMP"
 fi
 
-# Monotonic Ratchet Floors (NEVER lower these numbers; only ratchet UP as WORKHORSE adds tests)
-RATCHET_WORKHORSE_COMBINED_FLOOR="${RATCHET_WORKHORSE_COMBINED_FLOOR:-320}"
+# Monotonic Ratchet Floors (NEVER lower these numbers; only ratchet UP as CORE adds tests)
+RATCHET_CORE_COMBINED_FLOOR="${RATCHET_CORE_COMBINED_FLOOR:-320}"
 RATCHET_CHINWAG_CLI_LIB_FLOOR="${RATCHET_CHINWAG_CLI_LIB_FLOOR:-298}"
 RATCHET_CHINWAG_CLI_P0_ADV_FLOOR="${RATCHET_CHINWAG_CLI_P0_ADV_FLOOR:-22}"
 RATCHET_CHINWAG_CLI_TOTAL_FLOOR="${RATCHET_CHINWAG_CLI_TOTAL_FLOOR:-408}"
 RATCHET_WORKSPACE_TOTAL_FLOOR="${RATCHET_WORKSPACE_TOTAL_FLOOR:-766}"
 
-SYNC_NODE2=0
 SKIP_RELEASE_BUILD=0
-
 for arg in "$@"; do
   case "$arg" in
-    --sync-node2)
-      SYNC_NODE2=1
-      ;;
-    --skip-release-build)
-      SKIP_RELEASE_BUILD=1
-      ;;
-    *)
-      echo "Usage: $0 [--sync-node2] [--skip-release-build]" >&2
-      exit 2
-      ;;
+    --skip-release-build) SKIP_RELEASE_BUILD=1 ;;
+    *) echo "Usage: $0 [--skip-release-build]" >&2; exit 2 ;;
   esac
 done
 
-echo "==> [1/5] Checking WORKHORSE branch & Node 2 test synchronization..."
-if [[ "$SYNC_NODE2" -eq 1 ]]; then
-  git fetch origin --prune || true
-  if git rev-parse --verify origin/review/workhorse-p0-06-20261106 >/dev/null 2>&1; then
-    ORIGIN_WH_SHA="$(git rev-parse origin/review/workhorse-p0-06-20261106)"
-    echo "    origin/review/workhorse-p0-06-20261106: $ORIGIN_WH_SHA"
-    if git merge-base --is-ancestor "$ORIGIN_WH_SHA" HEAD 2>/dev/null; then
-      echo "    OK: origin/review/workhorse-p0-06-20261106 ($ORIGIN_WH_SHA) is an ancestor of HEAD."
-    else
-      echo "    WARN: origin/review/workhorse-p0-06-20261106 ($ORIGIN_WH_SHA) has commits not yet in HEAD."
-    fi
-  fi
+echo "==> [1/5] Checking the configured workspace baseline..."
+if [[ -n "${CHINWAG_EXPECTED_BASE:-}" ]]; then
+  [[ "$CHINWAG_EXPECTED_BASE" =~ ^[0-9a-f]{40}$ ]] || exit 2
+  git merge-base --is-ancestor "$CHINWAG_EXPECTED_BASE" HEAD
 fi
 
 echo "==> [2/5] Running H2 Cleanroom formatting & Clippy gates..."
 cargo fmt --all -- --check
-cargo clippy --workspace -- -D warnings
+cargo clippy --locked --workspace -- -D warnings
 
-echo "==> [3/5] Running WORKHORSE chinwag-cli & workspace test suites..."
-TEST_LOG="$(mktemp "${TMPDIR:-/tmp}/chinwag-workhorse-tests.XXXXXX")"
+echo "==> [3/5] Running CORE chinwag-cli & workspace test suites..."
+TEST_LOG="$(mktemp "${TMPDIR:-/tmp}/chinwag-core-tests.XXXXXX")"
 trap 'rm -f "$TEST_LOG"' EXIT
 
 # Run workspace tests (excluding legacy chinwag-ui crate per tombstone-never-use-or-mention-dioxus-v1)
 # with --test-threads=4 to prevent subprocess timing starvation in chinwag-seed owned_process tests.
-cargo test --workspace --exclude chinwag-ui -- --test-threads=4 2>&1 | tee "$TEST_LOG"
+cargo test --locked --workspace -- --test-threads=4 2>&1 | tee "$TEST_LOG"
 
 echo "==> [4/5] Evaluating Monotonic Test-Count Ratchet Gate..."
 python3 - "$TEST_LOG" \
-  "$RATCHET_WORKHORSE_COMBINED_FLOOR" \
+  "$RATCHET_CORE_COMBINED_FLOOR" \
   "$RATCHET_CHINWAG_CLI_LIB_FLOOR" \
   "$RATCHET_CHINWAG_CLI_P0_ADV_FLOOR" \
   "$RATCHET_CHINWAG_CLI_TOTAL_FLOOR" \
@@ -156,7 +135,7 @@ import re
 import sys
 
 log_path = sys.argv[1]
-workhorse_floor = int(sys.argv[2])
+core_floor = int(sys.argv[2])
 cli_lib_floor = int(sys.argv[3])
 cli_p0_adv_floor = int(sys.argv[4])
 cli_total_floor = int(sys.argv[5])
@@ -214,12 +193,12 @@ for raw in lines:
         elif in_chinwag_cli_section:
             cli_total_passed += passed
 
-workhorse_combined = cli_lib_passed + cli_p0_adv_passed
+core_combined = cli_lib_passed + cli_p0_adv_passed
 
 print(f"    Test Ratchet Summary:")
 print(f"      - chinwag-cli lib unit tests:             {cli_lib_passed} (floor >= {cli_lib_floor})")
 print(f"      - chinwag-cli p0_adversarial tests:       {cli_p0_adv_passed} (floor >= {cli_p0_adv_floor})")
-print(f"      - WORKHORSE core (lib + p0_adversarial):  {workhorse_combined} (floor >= {workhorse_floor})")
+print(f"      - CORE core (lib + p0_adversarial):  {core_combined} (floor >= {core_floor})")
 print(f"      - chinwag-cli total tests across targets: {cli_total_passed} (floor >= {cli_total_floor})")
 print(f"      - Workspace total passing tests:          {workspace_passed} (floor >= {workspace_floor})")
 print(f"      - Workspace total failing tests:          {workspace_failed} (must be 0)")
@@ -231,8 +210,8 @@ if cli_lib_passed < cli_lib_floor:
     errors.append(f"FAIL: chinwag-cli lib tests ({cli_lib_passed}) dropped below ratchet floor ({cli_lib_floor})")
 if cli_p0_adv_passed < cli_p0_adv_floor:
     errors.append(f"FAIL: chinwag-cli p0_adversarial tests ({cli_p0_adv_passed}) dropped below ratchet floor ({cli_p0_adv_floor})")
-if workhorse_combined < workhorse_floor:
-    errors.append(f"FAIL: WORKHORSE combined tests ({workhorse_combined}) dropped below Brian's ratchet floor ({workhorse_floor})")
+if core_combined < core_floor:
+    errors.append(f"FAIL: CORE combined tests ({core_combined}) dropped below the configured ratchet floor ({core_floor})")
 if cli_total_passed < cli_total_floor:
     errors.append(f"FAIL: chinwag-cli total tests ({cli_total_passed}) dropped below ratchet floor ({cli_total_floor})")
 if workspace_passed < workspace_floor:
@@ -249,8 +228,8 @@ PY
 if [[ "$SKIP_RELEASE_BUILD" -eq 0 ]]; then
   echo "==> [5/5] Building & verifying release chinwag binary (--locked)..."
   cargo build --release --bin chinwag --locked
-  "$REPO_ROOT/target/release/chinwag" --version
-  echo "==> ALL WORKHORSE BUILD & TEST GATES PASSED."
+  "${CARGO_TARGET_DIR:-$REPO_ROOT/target}/release/chinwag" --version
+  echo "==> ALL CORE BUILD & TEST GATES PASSED."
 else
   echo "==> [5/5] Skipping release binary build (--skip-release-build)."
 fi

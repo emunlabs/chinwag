@@ -1000,22 +1000,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn repo_allowed_signers_parses_with_strict_seat_pubkey_bijection() {
-        let content = include_str!("../../../.chinwag/allowed_signers");
-        let directory = SeatSignerDirectory::from_allowed_signers(content).unwrap();
-        for seat in [
-            "ALISTAIR",
-            "ARCHITECT",
-            "FLINT",
-            "GEMINI-PM",
-            "QA",
-            "RUST",
-            "WORKHORSE",
-        ] {
-            assert!(
-                directory.pubkey_for_seat(seat).is_some(),
-                "expected canonical seat {seat} in .chinwag/allowed_signers"
-            );
+    fn operator_signers_require_a_strict_seat_pubkey_bijection() {
+        let line = |seat: &str, seed: u8| {
+            let sk = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+            let key = ssh_key::PublicKey::from(ssh_key::public::Ed25519PublicKey(
+                sk.verifying_key().to_bytes(),
+            ));
+            format!(
+                "{seat}@example.test {} chinwag {seat}",
+                key.to_openssh().unwrap()
+            )
+        };
+        let first = line("BUILD-1", 1);
+        let second = line("REVIEW", 2);
+        let directory =
+            SeatSignerDirectory::from_allowed_signers(&format!("{first}\n{second}")).unwrap();
+        assert!(directory.pubkey_for_seat("BUILD-1").is_some());
+        assert!(directory.pubkey_for_seat("REVIEW").is_some());
+        for bad in [line("BUILD-1", 2), line("REVIEW", 1)] {
+            assert!(SeatSignerDirectory::from_allowed_signers(&format!("{first}\n{bad}")).is_err());
         }
     }
 }

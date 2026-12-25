@@ -127,9 +127,9 @@ pub struct KeyPinsV2 {
     pub acu_gate_pk_sha256: [u8; 32],
     pub recipient_psk_pk_sha256: [u8; 32],
     pub archive_psk_pk_sha256: [u8; 32],
-    /// Pinned response key hash for Recipient ACU gate release (closes ALISTAIR H-5).
+    /// Pinned response key hash for Recipient ACU gate release (closes review H-5).
     pub recipient_response_pk_sha256: [u8; 32],
-    /// Pinned response key hash for Archive ACU gate release (closes ALISTAIR H-5).
+    /// Pinned response key hash for Archive ACU gate release (closes review H-5).
     pub archive_response_pk_sha256: [u8; 32],
 }
 
@@ -219,7 +219,7 @@ fn statement_v2(header_bytes: &[u8], ct_hash: &[u8; 32], ct_len: u64) -> Vec<u8>
 
 /// Seals a `CHWGCE02` 2-of-3 `ACU AND (Recipient OR Archive)` envelope using either
 /// `X-Wing` (`0x647a`) or pure `ML-KEM-768` (`0x0041`) and signs with runner `ML-DSA-65`,
-/// pinning both Recipient and Archive ACU release response keys in `KeyPinsV2` (ALISTAIR H-5).
+/// pinning both Recipient and Archive ACU release response keys in `KeyPinsV2` (review H-5).
 #[allow(clippy::too_many_arguments)]
 pub fn seal_chwgce02(
     runner_seed: &MlDsa65Seed,
@@ -406,7 +406,7 @@ pub fn authenticate_chwgce02(
 }
 
 /// ACU unwraps the 32-byte gate secret and re-wraps it strictly for the PINNED role response
-/// key in `KeyPinsV2`, binding a non-zero `request_digest` into the release HPKE `info` (ALISTAIR H-5).
+/// key in `KeyPinsV2`, binding a non-zero `request_digest` into the release HPKE `info` (review H-5).
 pub fn acu_release_gate_chwgce02(
     env: &AuthenticatedEnvelopeV2,
     acu_seed: &KemSeed,
@@ -852,7 +852,7 @@ mod tests {
     fn sample_claims() -> ClaimedProvenance {
         ClaimedProvenance {
             admission_sha256: [0x11; 32],
-            repository: "emunlabs/chinwag".into(),
+            repository: "acme/widget".into(),
             repository_id: 42,
             source_commit: [0x30; 20],
             workflow_ref: "refs/heads/review/pqc-2-hpke-ci".into(),

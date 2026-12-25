@@ -135,9 +135,9 @@ fn git(repo: &Path, args: &[&str]) -> String {
 
 fn key_for(seat: &str) -> MlDsa65QuorumKeypair {
     let tag = match seat {
-        "RUST" => 0x21,
-        "ALISTAIR" => 0x22,
-        "QA" => 0x23,
+        "BUILD-A" => 0x21,
+        "REVIEW-B" => 0x22,
+        "TEST-C" => 0x23,
         _ => panic!("unexpected seat {seat}"),
     };
     MlDsa65QuorumKeypair::from_seed([tag; 32]).unwrap()
@@ -167,9 +167,9 @@ fn main() {
     let geometry = OmpDictionaryStateV1::seed_baseline(
         &"a".repeat(64),
         &[
-            seat("RUST", "openai", "fixture-a", [0.9, 0.7, 0.2, 0.2, 0.2, 0.5, 0.1, 0.4]),
-            seat("ALISTAIR", "anthropic", "fixture-b", [0.2, 0.2, 0.95, 0.3, 0.85, 0.3, 0.1, 0.2]),
-            seat("QA", "google", "fixture-c", [0.3, 0.8, 0.3, 0.85, 0.2, 0.7, 0.6, 0.3]),
+            seat("BUILD-A", "openai", "fixture-a", [0.9, 0.7, 0.2, 0.2, 0.2, 0.5, 0.1, 0.4]),
+            seat("REVIEW-B", "anthropic", "fixture-b", [0.2, 0.2, 0.95, 0.3, 0.85, 0.3, 0.1, 0.2]),
+            seat("TEST-C", "google", "fixture-c", [0.3, 0.8, 0.3, 0.85, 0.2, 0.7, 0.6, 0.3]),
         ],
         DEFAULT_SIGMA_SAME_CHECKPOINT,
         DEFAULT_SIGMA_SAME_VENDOR,

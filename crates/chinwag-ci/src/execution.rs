@@ -624,7 +624,7 @@ mod tests {
         let ed = |n| *iroh::SecretKey::from_bytes(&[n; 32]).public().as_bytes();
         let seat_sk = SigningKey::from_bytes(&[12; 32]);
         let signers = SeatSignerDirectory::from_pinned_seats(&[(
-            "WORKHORSE",
+            "BUILD-1",
             seat_sk.verifying_key().to_bytes(),
         )])
         .unwrap();
@@ -643,7 +643,7 @@ mod tests {
             transport: ed(5),
         };
         let psk_binding = sign_public_key_enrollment_descriptor(
-            "WORKHORSE",
+            "BUILD-1",
             "wh-exec-psk-e1",
             1,
             RecipientKeyPurpose::AcuRecipientPsk,
@@ -654,7 +654,7 @@ mod tests {
         )
         .unwrap();
         let response_binding = sign_public_key_enrollment_descriptor(
-            "WORKHORSE",
+            "BUILD-1",
             "wh-exec-resp-e1",
             1,
             RecipientKeyPurpose::AcuRecipientResponseBase,
@@ -681,7 +681,7 @@ mod tests {
         let deliv_spec = DeliveryProfileSpec {
             version: 1,
             repository_id: 42,
-            initiating_instance: "WORKHORSE#exec-fixture".into(),
+            initiating_instance: "BUILD-1#exec-fixture".into(),
             recipient,
             recipient_psk_binding: Some(psk_binding),
             recipient_response_base_binding: Some(response_binding),
@@ -690,9 +690,9 @@ mod tests {
             acu_gate_base: AcuGateKey::generate().unwrap().public(),
             acu_signer: ed(10),
             admission_signer: issuer,
-            relay_origin: "https://relay-fixture.trycloudflare.com/".into(),
-            admission_origin: "https://admission-fixture.trycloudflare.com/".into(),
-            acu_origin: "https://acu-fixture.trycloudflare.com/".into(),
+            relay_origin: "https://relay-fixture.acme.example/".into(),
+            admission_origin: "https://admission-fixture.acme.example/".into(),
+            acu_origin: "https://acu-fixture.acme.example/".into(),
             command_profile_sha256: cp.digest(),
             original_policy_sha256: [11; 32],
             original_policy_epoch: 1,
@@ -709,7 +709,7 @@ mod tests {
             source_commit: hex::encode([13; 20]),
             workflow_ref: "example/ci-test/.github/workflows/ci.yml@refs/heads/review".into(),
             workflow_commit: hex::encode([13; 20]),
-            recipient_instance: "WORKHORSE#exec-fixture".into(),
+            recipient_instance: "BUILD-1#exec-fixture".into(),
             delivery_profile_sha256: hex::encode(deliv_hash),
             command_sha256: hex::encode(cp.digest()),
             nonce: hex::encode([18; 32]),
@@ -717,7 +717,7 @@ mod tests {
         };
         let body = serde_json::to_string(&intent_spec).unwrap();
         let id = "bus-exec-test";
-        let sender = "WORKHORSE#exec-fixture";
+        let sender = "BUILD-1#exec-fixture";
         let to = "ADMISSION#exec-fixture";
         let room = "#eng";
         let task = "CHWG-CI-EXEC";
@@ -834,7 +834,7 @@ mod tests {
         // 3. Active-key revocation arriving during the async listing / refresh window
         // causes synchronous pre-spawn refusal before capture is reached.
         let rev_bytes = sign_revocation_statement(
-            "WORKHORSE",
+            "BUILD-1",
             2,
             &["wh-exec-psk-e1".to_string()],
             1004,
