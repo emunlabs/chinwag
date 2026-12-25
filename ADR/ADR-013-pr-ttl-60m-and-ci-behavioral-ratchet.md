@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-11-11
-- **Owner:** `■ ARCHITECT`
+- **Owner:** `ARCHITECT`
 
 ## Context & Problem Statement
 

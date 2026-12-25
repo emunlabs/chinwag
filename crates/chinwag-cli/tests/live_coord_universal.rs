@@ -854,7 +854,7 @@ fn security_invariants_impersonation_pr_merged_auth_allowed_signers_tilde_hooks_
 
     // 5. Registered seat `AGENT-A` WITH valid `0600` key signs `chinwag-bus-sig-v2`, verifies against
     // repo `.chinwag/allowed_signers` (`sig_verified == true`), mirrors to `.chinwag/bus/messages.jsonl`
-    // (`journal_mirrored == true`), and scrubs secrets + `/Users/...` host paths!
+    // (`journal_mirrored == true`), and scrubs secrets + `/Users/example/...` host paths!
     let fake_gh = concat!("gh", "p_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456");
     let fake_sk = concat!("sk", "-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456");
     let host_leak_path = concat!("/", "Users", "/alice_dev/secret_repo/core.rs");

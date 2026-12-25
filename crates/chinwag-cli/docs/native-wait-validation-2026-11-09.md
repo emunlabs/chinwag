@@ -82,5 +82,5 @@ host adapter dispatch, candidate daemon installation, merge, release or timer
 switch was performed. The existing operational daemon processes and the one
 two-minute monitor were preserved.
 
-Independent ARCHITECT/ALISTAIR/FLINT/QA acceptance and later P2.C/P2.D host proof
+Independent architecture/security/local-reviewer/QA acceptance and later P2.C/P2.D host proof
 remain pending. This record does not self-accept those gates.

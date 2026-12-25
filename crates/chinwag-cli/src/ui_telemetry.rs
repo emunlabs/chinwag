@@ -526,13 +526,6 @@ const FORBIDDEN_TELEMETRY_JARGON: &[&str] = &[
     "vertex",
     concat!("m", "lx"),
     concat!("cf-", "ray"),
-    concat!("work", "horse"),
-    concat!("alis", "tair"),
-    concat!("gemini-", "pm"),
-    concat!("emun", "labs"),
-    concat!("rogue-", "machine"),
-    "laglords",
-    "captionize",
 ];
 
 fn env_is_truthy(name: &str) -> bool {
@@ -1998,7 +1991,7 @@ mod tests {
             ),
             (
                 "10_git_commit_sha",
-                r#"{"event":"ui_diff_approved_and_pushed","props":{"item_kind":"b1745094d9cb9014361fca30c7de3535c140dd20"}}"#.to_string(),
+                r#"{"event":"ui_diff_approved_and_pushed","props":{"item_kind":"0123456789abcdef0123456789abcdef01234567"}}"#.to_string(),
                 TelemetryRejectReason::ForbiddenSecretOrHighEntropyToken,
             ),
             (

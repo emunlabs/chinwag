@@ -67,7 +67,7 @@ impl AllowedSignersRegistry {
     }
 
     /// Register a seat's Ed25519 verifying key and BLS12-381 + `0x647A` ACU public key after
-    /// enforcing the ALISTAIR Schnorr Proof-of-Possession + FIPS 203 / Lim-Lee subgroup gates.
+    /// enforcing the Schnorr Proof-of-Possession + FIPS 203 / Lim-Lee subgroup security gates.
     pub fn register_seat(
         &mut self,
         seat_id: impl Into<String>,

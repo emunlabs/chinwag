@@ -177,7 +177,7 @@ endpoints, explicit `127.0.0.1:0`, no relay, no DHT, no external lookup. Members
 in these CLI unit tests is a test-only fixture; production construction requires
 a `RoomSession`. Existing swarm tests cover signed room verification separately.
 A live coordinator/Studio deployment, Linux execution, independent cryptographic
-review (ALISTAIR), and operational lease renewal are outside this acceptance run.
+independent security review, and operational lease renewal are outside this acceptance run.
 
 The draft DAG at `docs/dagu-draft/iroh-agent-dispatch.yaml` is copied to the task
 backup directory. It is unscheduled and uses placeholder paths/pins. Its `run`,

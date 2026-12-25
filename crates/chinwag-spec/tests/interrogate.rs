@@ -479,13 +479,13 @@ fn assert_zero_customer_jargon(surface: &str, text: &str) {
         concat!("bbs", "+"),
         concat!("cp-", "omp"),
         concat!("a.", "509"),
-        concat!("gemini", "-pm"),
-        concat!("work", "horse"),
-        concat!("alis", "tair"),
+        concat!("gemini", "-pm"), // adr-014-allow: negative-sanitizer-test
+        concat!("work", "horse"), // adr-014-allow: negative-sanitizer-test
+        concat!("alis", "tair"), // adr-014-allow: negative-sanitizer-test
         concat!("eagle", "-eye"),
         concat!("house", "keeping"),
-        concat!("infra", "jr"),
-        concat!("mac ", "studio"),
+        concat!("infra", "jr"), // adr-014-allow: negative-sanitizer-test
+        concat!("mac ", "studio"), // adr-014-allow: negative-sanitizer-test
     ];
     for pattern in forbidden_substrings {
         assert!(
@@ -555,7 +555,7 @@ fn every_report_shape_is_free_of_internal_jargon_and_timing_claims() {
 fn the_jargon_gate_itself_rejects_internal_names() {
     for leaked in [
         concat!("stored in state.", "crdb"),
-        concat!("ask work", "horse"),
+        concat!("ask work", "horse"), // adr-014-allow: negative-sanitizer-test
         concat!("via ", "ss", "e stream"),
     ] {
         let caught = std::panic::catch_unwind(|| assert_zero_customer_jargon("probe", leaked));

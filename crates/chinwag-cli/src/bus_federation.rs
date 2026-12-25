@@ -84,7 +84,7 @@ fn optional_witness_eq(left: Option<&str>, right: Option<&str>) -> Choice {
 }
 impl ConstantTimeEq for OriginalWitnesses<'_> {
     fn ct_eq(&self, other: &Self) -> Choice {
-        // ALISTAIR Wave 2 H-2 strip closure: when BOTH copies carry `chinwag-bus-sig-v4`
+        // Security Wave 2 H-2 strip closure: when BOTH copies carry `chinwag-bus-sig-v4`
         // ML-DSA-65 witnesses, legacy Ed25519 fields are optional transition metadata.
         // Ignoring stripped/added Ed25519 fields prevents an on-path relay stripping Ed25519
         // from a dual-signed message from poisoning the genuine copy with `ConflictingOriginal`,

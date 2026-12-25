@@ -180,7 +180,7 @@ impl EnvLockReceiptV2 {
         Ok(())
     }
 
-    /// Unambiguous length-prefixed & count-framed preimage (closes ALISTAIR M-9 map-splicing forgery).
+    /// Unambiguous length-prefixed & count-framed preimage (closes security finding M-9 map-splicing forgery).
     fn preimage(&self) -> Result<Vec<u8>, EnvLockError> {
         let mut h = Sha256::new();
         h.update(RECEIPT_SIGNING_DOMAIN_V2);

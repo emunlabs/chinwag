@@ -50,7 +50,7 @@ exceptions = [
 #
 # Resolved 2026-10-28: xxhash-rust (BSL-1.0), webpki-roots (CDLA-Permissive-2.0), option-ext (MPL-2.0 exception).
 
-# Added for CHWG-MAIN-HYGIENE-1 (ALISTAIR S1): the gate used to check licenses only.
+# Added for CHWG-MAIN-HYGIENE-1 (Security Audit S1): the gate used to check licenses only.
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
