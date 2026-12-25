@@ -47,7 +47,7 @@ impl fmt::Display for SigningEmailError {
             Self::Unconfigured => f.write_str(
                 "signing_email_unconfigured: set signing_email in ~/.chinwag/identity.toml or \
                  under [seats.<SEAT>] in .chinwag/fleet.toml, or list git user.email with this \
-                 seat's key in .chinwag/allowed_signers",
+                 seat's key in external operator allowed_signers (~/.chinwag/allowed_signers)",
             ),
             Self::Invalid(source) => write!(f, "signing_email_invalid: {source}"),
             Self::ConfigRefused(source) => write!(f, "signing_email_config_refused: {source}"),
@@ -98,8 +98,8 @@ fn configured_email(
 }
 
 /// Commit email for `seat`: the seat's entry in `.chinwag/fleet.toml`, then the
-/// operator's `~/.chinwag/identity.toml`, then a git `user.email` that
-/// `.chinwag/allowed_signers` already lists with this seat's public key.
+/// operator's `~/.chinwag/identity.toml`, then a git `user.email` that the
+/// external operator `allowed_signers` file lists with this seat's public key.
 pub fn resolve_signing_email(
     seat: &str,
     home: &Path,
@@ -132,7 +132,7 @@ pub fn resolve_signing_email(
 
     git_user_email(home, repo_root)
         .filter(|email| valid_email(email))
-        .filter(|email| allowed_signers_lists(repo_root, email, &key_paths(home, &slug).0))
+        .filter(|email| allowed_signers_lists(home, email, &key_paths(home, &slug).0))
         .ok_or(SigningEmailError::Unconfigured)
 }
 
@@ -157,13 +157,13 @@ fn git_user_email(home: &Path, repo_root: &Path) -> Option<String> {
         .map(|email| email.trim().to_owned())
 }
 
-/// True when one `allowed_signers` line names `email` exactly and carries the
-/// key in `public_key`.
-fn allowed_signers_lists(repo_root: &Path, email: &str, public_key: &Path) -> bool {
-    let read = |path: &Path| read_config_file(path, false).ok().flatten();
-    let (Some(signers), Some(public)) = (
-        read(&repo_root.join(".chinwag/allowed_signers")),
-        read(public_key),
+/// True when one external operator `allowed_signers` line names `email` exactly
+/// and carries the key in `public_key` (never trusts checkout-local `.chinwag/allowed_signers`).
+fn allowed_signers_lists(home: &Path, email: &str, public_key: &Path) -> bool {
+    let signers_path = crate::seat_pubkey_registry::configured_allowed_signers_path_for_home(home);
+    let (Ok(signers), Ok(Some(public))) = (
+        crate::seat_pubkey_registry::read_operator_allowed_signers_text(&signers_path),
+        read_config_file(public_key, false),
     ) else {
         return false;
     };
@@ -280,7 +280,8 @@ pub fn build(
     };
 
     let seat_upper = seat.to_ascii_uppercase();
-    let allowed_signers = repo_root.join(".chinwag").join("allowed_signers");
+    let allowed_signers =
+        crate::seat_pubkey_registry::configured_allowed_signers_path_for_home(home);
     let entries: [(&str, String); ENTRY_COUNT as usize] = [
         ("user.name", format!("{seat_upper} (agent)")),
         ("user.email", email),
@@ -338,19 +339,27 @@ mod tests {
 
     impl Home {
         fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let root = std::env::temp_dir().join(format!(
+            let raw_root = std::env::temp_dir().join(format!(
                 "chinwag-seat-signing-unit-{}-{n}",
                 std::process::id()
             ));
-            fs::create_dir_all(root.join(".chinwag/signing")).expect("create fixture home");
+            fs::create_dir_all(raw_root.join(".chinwag/signing")).expect("create fixture home");
+            let root = fs::canonicalize(&raw_root).expect("canonicalize fixture home");
+            fs::set_permissions(root.join(".chinwag"), fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700 .chinwag");
             let home = Self(root);
             home.write("identity.toml", "signing_email = \"alice@acme.example\"\n");
             home
         }
 
         fn write(&self, name: &str, content: &str) {
-            fs::write(self.0.join(".chinwag").join(name), content).expect("write config");
+            use std::os::unix::fs::PermissionsExt;
+            let path = self.0.join(".chinwag").join(name);
+            fs::write(&path, content).expect("write config");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600 config");
         }
 
         fn add_seat_keys(&self, slug: &str) {
@@ -407,7 +416,8 @@ mod tests {
             ("commit.gpgsign", "true".to_owned()),
             (
                 "gpg.ssh.allowedSignersFile",
-                repo.join(".chinwag/allowed_signers")
+                home.0
+                    .join(".chinwag/allowed_signers")
                     .to_string_lossy()
                     .into_owned(),
             ),
@@ -557,19 +567,21 @@ mod tests {
         let home = Home::new();
         home.add_seat_keys("eng");
         fs::remove_file(home.0.join(".chinwag/identity.toml")).expect("remove identity");
+        let repo = home.0.join("repo");
+        fs::create_dir_all(&repo).expect("create repo dir");
         for args in [
             &["init", "-q"][..],
             &["config", "user.email", "alice@acme.example"][..],
         ] {
             let status = Command::new("git")
                 .arg("-C")
-                .arg(&home.0)
+                .arg(&repo)
                 .args(args)
                 .status()
                 .expect("run git");
             assert!(status.success());
         }
-        let email = || resolve_signing_email("ENG", &home.0, &home.0);
+        let email = || resolve_signing_email("ENG", &home.0, &repo);
         for unlisted in [
             "",
             "alice@acme.example ssh-ed25519 OTHERKEY\n",

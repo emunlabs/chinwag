@@ -227,6 +227,36 @@ def main() -> int:
                 f"expected rc=78 & {expected_rule}, got rc={rc} rules={hit_rules}",
             )
 
+        # Narrow rule_waivers test: GEN-09 waived on build.rs must NOT waive GEN-01 in that same file!
+        waiver_dir = tmp / "rule_waiver_narrow_scope"
+        make_clean_acme_repo(waiver_dir)
+        reg_dir = waiver_dir / "ADR"
+        reg_dir.mkdir(parents=True, exist_ok=True)
+        (reg_dir / "adr-registry.toml").write_text(
+            '[[adr]]\nid = "ADR-014"\nrule_waivers = [\n'
+            '  { rule_id = "GEN-09", glob = "crates/chinwag-snapshot-session/build.rs" }\n'
+            ']\n',
+            encoding="utf-8",
+        )
+        snap_build = waiver_dir / "crates" / "chinwag-snapshot-session" / "build.rs"
+        snap_build.parent.mkdir(parents=True, exist_ok=True)
+        snap_build.write_text(
+            'fn main() { let _ = std::env::var("CHINWAG_PRIVATE_CRSQL_INPUTS"); }\n',
+            encoding="utf-8",
+        )
+        rc_ok, rep_ok = run_gate("--repo", str(waiver_dir))
+        check("narrow_gen09_waiver_allows_only_gen09", rc_ok == 0, f"rc={rc_ok} rep={rep_ok['by_rule']}")
+        snap_build.write_text(
+            'fn main() { let _ = std::env::var("CHINWAG_PRIVATE_CRSQL_INPUTS"); let _ = "/Users/realdev/secret"; }\n',
+            encoding="utf-8",
+        )
+        rc_fail, rep_fail = run_gate("--repo", str(waiver_dir))
+        check(
+            "narrow_gen09_waiver_still_blocks_gen01",
+            rc_fail == 78 and "GEN-01" in rep_fail["by_rule"],
+            f"expected rc=78 GEN-01, got rc={rc_fail} rules={rep_fail['by_rule']}",
+        )
+
         # Synthetic PQC allowed_signers_pqc test (ML-DSA-65 & SLH-DSA-SHA2-192s raw + b64url)
         pqc_slh_bytes = bytes([(i * 7 + 3) % 256 for i in range(48)])
         pqc_slh_b64u = base64.urlsafe_b64encode(pqc_slh_bytes).rstrip(b"=").decode("ascii")

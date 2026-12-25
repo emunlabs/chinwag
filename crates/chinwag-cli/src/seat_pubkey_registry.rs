@@ -175,11 +175,7 @@ impl KeyBijectionValidator {
     }
 
     pub fn load_configured() -> Result<Self, TrustAnchorError> {
-        let path = match std::env::var_os(ALLOWED_SIGNERS_ENV) {
-            Some(path) => PathBuf::from(path),
-            None => PathBuf::from(std::env::var_os("HOME").ok_or(TrustAnchorError::Missing)?)
-                .join(".chinwag/allowed_signers"),
-        };
+        let path = configured_allowed_signers_path()?;
         Self::load(&path)
     }
 
@@ -188,12 +184,119 @@ impl KeyBijectionValidator {
         self.by_seat.get(&seat.trim().to_ascii_uppercase()).copied()
     }
 
+    /// Returns every registered Ed25519 public key in deterministic seat order.
+    #[must_use]
+    pub fn pubkeys(&self) -> Vec<[u8; 32]> {
+        self.by_seat.values().copied().collect()
+    }
+
     /// Constant-time check that `key` is the one key pinned to `seat`.
     #[must_use]
     pub fn verify(&self, seat: &str, key: &[u8; 32]) -> bool {
         self.pubkey(seat)
             .is_some_and(|pinned| bool::from(pinned.ct_eq(key)))
     }
+}
+
+#[cfg(test)]
+static TEST_ALLOWED_SIGNERS_OVERRIDE: std::sync::Mutex<Option<PathBuf>> =
+    std::sync::Mutex::new(None);
+
+/// Test-only helper: sets an explicit external operator `allowed_signers` path
+/// (still validated by `read_operator_file`: `0700` dir, `0600` file, `O_NOFOLLOW`,
+/// outside any Git checkout).
+#[cfg(test)]
+pub fn set_test_allowed_signers_file(path: Option<PathBuf>) {
+    let mut slot = TEST_ALLOWED_SIGNERS_OVERRIDE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = path;
+}
+
+/// Test-only RAII guard holding a temporary external `0700`/`0600` operator `allowed_signers`
+/// directory outside any Git checkout.
+#[cfg(test)]
+pub struct TestExternalAllowedSigners {
+    _dir: tempfile::TempDir,
+    prev: Option<PathBuf>,
+    pub path: PathBuf,
+}
+
+#[cfg(test)]
+impl Drop for TestExternalAllowedSigners {
+    fn drop(&mut self) {
+        let mut slot = TEST_ALLOWED_SIGNERS_OVERRIDE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = self.prev.take();
+    }
+}
+
+#[cfg(test)]
+pub fn install_test_external_allowed_signers(content: &str) -> TestExternalAllowedSigners {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("create external operator trust tempdir");
+    let canonical = std::fs::canonicalize(dir.path()).expect("canonicalize tempdir");
+    let trust_dir = canonical.join("operator-trust");
+    std::fs::create_dir_all(&trust_dir).expect("create operator-trust dir");
+    std::fs::set_permissions(&trust_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700 operator-trust");
+    let path = trust_dir.join("allowed_signers");
+    std::fs::write(&path, content).expect("write allowed_signers");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod 0600 allowed_signers");
+    let prev = {
+        let mut slot = TEST_ALLOWED_SIGNERS_OVERRIDE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.replace(path.clone())
+    };
+    TestExternalAllowedSigners {
+        _dir: dir,
+        prev,
+        path,
+    }
+}
+
+/// Resolves the external operator `allowed_signers` path from `$CHINWAG_ALLOWED_SIGNERS`,
+/// falling back to `$HOME/.chinwag/allowed_signers` (never inside a repository checkout).
+pub fn configured_allowed_signers_path() -> Result<PathBuf, TrustAnchorError> {
+    #[cfg(test)]
+    if let Some(path) = TEST_ALLOWED_SIGNERS_OVERRIDE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+    {
+        return Ok(path);
+    }
+    match std::env::var_os(ALLOWED_SIGNERS_ENV) {
+        Some(path) if !path.is_empty() => Ok(PathBuf::from(path)),
+        _ => {
+            let home = std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .ok_or(TrustAnchorError::Missing)?;
+            Ok(PathBuf::from(home).join(".chinwag/allowed_signers"))
+        }
+    }
+}
+
+/// Resolves the external operator `allowed_signers` path for an explicit `home` directory.
+#[must_use]
+pub fn configured_allowed_signers_path_for_home(home: &Path) -> PathBuf {
+    match std::env::var_os(ALLOWED_SIGNERS_ENV) {
+        Some(path) if !path.is_empty() => PathBuf::from(path),
+        _ => home.join(".chinwag/allowed_signers"),
+    }
+}
+
+/// Reads and validates an external operator `allowed_signers` file (regular, `O_NOFOLLOW`,
+/// `0600`/`0400` in a `0700` directory outside any Git checkout).
+pub fn read_operator_allowed_signers_text(path: &Path) -> Result<String, TrustAnchorError> {
+    let bytes = read_operator_file(path, MAX_ALLOWED_SIGNERS_BYTES)?;
+    String::from_utf8(bytes).map_err(|_| TrustAnchorError::Malformed)
+}
+
+impl KeyBijectionValidator {
 
     /// `OfflineRosterBundleV2` already binds each key to one `(seat, role)`. Seats are compared
     /// without case on the bus, so two spellings of one seat must not hold the same slot.

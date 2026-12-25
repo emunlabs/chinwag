@@ -963,8 +963,10 @@ mod tests {
 
     #[test]
     fn admission_rejects_a_card_with_no_explicit_function() {
-        let unscoped = AtomicTaskIssue::new_default("ACME-0002", "Defaulted", DoraTier::S);
+        let mut unscoped = AtomicTaskIssue::new_default("ACME-0002", "Defaulted", DoraTier::S);
         assert_eq!(unscoped.primary_function, None);
+        assert!(unscoped.assigned_seats.is_empty());
+        unscoped.assigned_seats = vec!["BUILD".to_string()];
         assert_eq!(
             reasons(&unscoped, &policy()),
             [tracking(

@@ -171,13 +171,14 @@ pub const ROLE_HUMAN: &str = "human";
 /// Role that lets a seat release claims held by other seats after a merge.
 pub const ROLE_AUTHORIZED_MERGER: &str = "authorized_merger";
 
-/// True only when the signed roster, or the operator's own `identity.toml` when
-/// no roster is configured, grants `human` to this seat. Names prove nothing.
+/// True only when a cryptographically verified signed roster grants `human`
+/// to this seat. Names and unsigned local files prove nothing (`ADR-014` Invariant 4).
 pub fn is_human_role(seat: &str) -> bool {
     has_role(seat, ROLE_HUMAN)
 }
 
-/// As [`is_human_role`], for `authorized_merger`. `human` does not imply it.
+/// True only when a cryptographically verified signed roster grants `authorized_merger`
+/// to this seat. `human` does not imply it, and unsigned local files prove nothing.
 pub fn is_authorized_merger_role(seat: &str) -> bool {
     has_role(seat, ROLE_AUTHORIZED_MERGER)
 }
@@ -257,8 +258,9 @@ pub(crate) mod roles {
             }
         }
 
-        /// Reads the seat and explicit `role`/`roles` from `identity.toml`.
-        /// Free-text roles such as job titles grant nothing.
+        /// Reads only the local operator's `seat` identifier from `identity.toml`.
+        /// Unsigned local identity files NEVER grant `human`, `authorized_merger`, or
+        /// any other authority role (`ADR-014` Invariant 4).
         pub(crate) fn from_identity(raw: &str) -> Self {
             let Ok(doc) = toml::from_str::<toml::Table>(raw) else {
                 return Self::default();
@@ -281,39 +283,22 @@ pub(crate) mod roles {
             else {
                 return Self::default();
             };
-            let listed = get("roles")
-                .and_then(toml::Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(toml::Value::as_str);
             Self {
-                grants: text("role")
-                    .into_iter()
-                    .chain(listed)
-                    .map(|role| Grant {
-                        seat: address.seat().to_owned(),
-                        role: role.trim().to_owned(),
-                        not_before_unix: 0,
-                        not_after_unix: u64::MAX,
-                    })
-                    .collect(),
+                grants: Vec::new(),
                 operator_seat: Some(address.seat().to_owned()),
             }
         }
 
-        /// A configured roster is authoritative: `identity.toml` then only
-        /// names the operator, and an unusable roster (`Some(None)`) grants
-        /// nothing instead of falling back to the local file.
+        /// Role grants come exclusively from a cryptographically verified offline roster.
+        /// `identity.toml` only identifies the local operator seat; absent or broken
+        /// rosters (`None` or `Some(None)`) grant zero privileges.
         pub(crate) fn combine(
             identity: Self,
             roster: Option<Option<&VerifiedOfflineRoster>>,
         ) -> Self {
-            match roster {
-                None => identity,
-                Some(roster) => Self {
-                    operator_seat: identity.operator_seat,
-                    ..roster.map(Self::from_roster).unwrap_or_default()
-                },
+            Self {
+                operator_seat: identity.operator_seat,
+                ..roster.flatten().map(Self::from_roster).unwrap_or_default()
             }
         }
 
@@ -352,12 +337,32 @@ pub(crate) mod roles {
     }
 
     /// Reads a small regular file without following a final symlink. `Ok(None)`
-    /// means it is absent. `operator_owned` also requires that only the current
-    /// user can write it.
+    /// means it is absent. When `operator_owned` is true, enforces strict owner-only
+    /// permissions (`0600`/`0400`, zero group/world access), rejects symlinks in the
+    /// path, and refuses files inside any Git checkout.
     pub(crate) fn read_config_file(
         path: &Path,
         operator_owned: bool,
     ) -> Result<Option<String>, &'static str> {
+        if operator_owned {
+            match std::fs::symlink_metadata(path) {
+                Ok(m) if !m.file_type().is_file() => return Err("config_open_refused"),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(_) => return Err("config_open_refused"),
+            }
+            if !path.is_absolute() {
+                return Err("config_open_refused");
+            }
+            let parent = path.parent().ok_or("config_open_refused")?;
+            let canonical_parent = parent.canonicalize().map_err(|_| "config_open_refused")?;
+            if canonical_parent
+                .ancestors()
+                .any(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())
+            {
+                return Err("config_inside_git_checkout");
+            }
+        }
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
         let file = match open(path, flags, Mode::empty()) {
             Ok(fd) => std::fs::File::from(fd),
@@ -369,7 +374,7 @@ pub(crate) mod roles {
             return Err("config_not_a_small_regular_file");
         }
         if operator_owned
-            && (meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o022 != 0)
+            && (meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o7077 != 0)
         {
             return Err("config_writable_by_others");
         }
@@ -754,15 +759,33 @@ mod tests {
         }
 
         #[test]
-        fn identity_file_grants_only_explicit_roles_to_its_own_seat() {
+        fn identity_file_never_grants_roles_without_signed_roster() {
+            let now = now_unix();
+            let roster = signed_roster(now);
             for raw in [
                 "seat = \"Alice\"\nroles = [\"human\", \"authorized_merger\"]",
                 "actor_id = \"actor-alice\"\nroles = [\"human\", \"authorized_merger\"]",
                 "[identity]\nactor = \"alice\"\nrole = \"human\"\nroles = [\"authorized_merger\"]",
             ] {
-                with_authority(RoleAuthority::from_identity(raw), || {
+                // Without a cryptographically signed roster, identity.toml grants ZERO privileges.
+                let unverified = RoleAuthority::combine(RoleAuthority::from_identity(raw), None);
+                with_authority(unverified, || {
+                    assert!(!human("Alice"), "unsigned identity.toml must not grant human: {raw}");
+                    assert!(
+                        !is_authorized_merger_role("ALICE"),
+                        "unsigned identity.toml must not grant merger: {raw}"
+                    );
+                    assert_eq!(operator_human_seat(), None, "{raw}");
+                    assert!(!human("BRIAN"));
+                });
+
+                // With a cryptographically signed roster, identity.toml identifies the local
+                // operator seat while the signed roster strictly decides roles.
+                let verified =
+                    RoleAuthority::combine(RoleAuthority::from_identity(raw), Some(Some(&roster)));
+                with_authority(verified, || {
                     assert!(human("Alice"), "{raw}");
-                    assert!(is_authorized_merger_role("ALICE"), "{raw}");
+                    assert!(!is_authorized_merger_role("ALICE"), "roster only grants human to Alice");
                     assert_eq!(operator_human_seat().as_deref(), Some("ALICE"));
                     assert!(!human("BRIAN"));
                 });
@@ -775,10 +798,13 @@ mod tests {
                 "seat = \"ALL\"\nrole = \"human\"",
                 "role = \"human\"",
             ] {
-                with_authority(RoleAuthority::from_identity(raw), || {
-                    assert!(!human("BRIAN") && !human("ALL"), "{raw}");
-                    assert_eq!(operator_human_seat(), None, "{raw}");
-                });
+                with_authority(
+                    RoleAuthority::combine(RoleAuthority::from_identity(raw), Some(Some(&roster))),
+                    || {
+                        assert!(!human("BRIAN") && !human("ALL"), "{raw}");
+                        assert_eq!(operator_human_seat(), None, "{raw}");
+                    },
+                );
             }
         }
 
@@ -792,13 +818,27 @@ mod tests {
             let chmod = |mode| {
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
             };
-            chmod(0o644);
+            chmod(0o600);
             assert!(read_config_file(&path, true).unwrap().is_some());
+            chmod(0o644);
+            assert!(
+                read_config_file(&path, true).is_err(),
+                "0644 operator identity file must be refused"
+            );
+            chmod(0o600);
             let link = dir.path().join("link.toml");
             symlink(&path, &link).unwrap();
             assert!(read_config_file(&link, true).is_err());
             chmod(0o666);
             assert!(read_config_file(&path, true).is_err());
+
+            // Files inside a Git checkout must be refused when operator_owned=true.
+            let repo_dir = dir.path().join("checkout");
+            std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+            let inside = repo_dir.join("identity.toml");
+            std::fs::write(&inside, "seat = \"Alice\"").unwrap();
+            std::fs::set_permissions(&inside, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(read_config_file(&inside, true), Err("config_inside_git_checkout"));
         }
     }
 }

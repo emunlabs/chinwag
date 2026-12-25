@@ -1035,10 +1035,10 @@ pub fn sign_bus_message(msg: &mut BusMessage, secret: &SecretKey) {
 }
 
 /// Verifies both (a) the detached Ed25519 signature over the 7-field `canonical_signing_payload` and
-/// (b) that `pubkey_ed25519` is registered for `msg.sender` in `<repo_root>/.chinwag/allowed_signers` (`BUS-HARDEN-04`).
-/// Fails closed if `.chinwag/allowed_signers` is missing, unreadable, empty, or does not map `pubkey` to `msg.sender`.
-pub fn verify_detached_bus_signature(repo_root: &Path, msg: &mut BusMessage) -> bool {
-    use subtle::ConstantTimeEq;
+/// (b) that `pubkey_ed25519` is pinned to `msg.sender` in the external operator `allowed_signers`
+/// registry (`$CHINWAG_ALLOWED_SIGNERS` or `$HOME/.chinwag/allowed_signers`, outside any checkout,
+/// `ADR-014` Invariants 3 & 12). Never trusts `<repo_root>/.chinwag/allowed_signers`.
+pub fn verify_detached_bus_signature(_repo_root: &Path, msg: &mut BusMessage) -> bool {
     if ActorAddress::parse(&msg.sender).is_err()
         || msg
             .to
@@ -1070,24 +1070,13 @@ pub fn verify_detached_bus_signature(repo_root: &Path, msg: &mut BusMessage) -> 
         return false;
     }
 
-    let allowed_path = repo_root.join(".chinwag").join("allowed_signers");
-    let Ok(allowed_raw) = fs::read_to_string(&allowed_path) else {
+    let Ok(validator) = chinwag_cli::seat_pubkey_registry::KeyBijectionValidator::load_configured()
+    else {
         msg.sig_verified = false;
         return false;
     };
-    let signers = chinwag_swarm::identity::parse_allowed_signers(&allowed_raw);
-    if signers.is_empty() {
-        msg.sig_verified = false;
-        return false;
-    }
     let sender_norm = base_seat_str(&msg.sender).trim().to_uppercase();
-    let in_allowed = signers.iter().any(|(seat_opt, bytes)| {
-        bool::from(bytes.ct_eq(pubkey.as_bytes()))
-            && seat_opt
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case(&sender_norm))
-    });
-    if !in_allowed {
+    if !validator.verify(&sender_norm, pubkey.as_bytes()) {
         msg.sig_verified = false;
         return false;
     }
@@ -2872,28 +2861,7 @@ fn release_auto_sync_configured() -> bool {
     let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
         return false;
     };
-    let path = PathBuf::from(home).join(".chinwag").join("release.toml");
-    let Ok(meta) = fs::symlink_metadata(&path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
-    }
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return false;
-    };
-    let Ok(doc) = toml::from_str::<toml::Value>(&raw) else {
-        return false;
-    };
-    doc.get("auto_sync")
-        .and_then(toml::Value::as_bool)
-        .or_else(|| {
-            doc.get("release")
-                .and_then(toml::Value::as_table)
-                .and_then(|t| t.get("auto_sync"))
-                .and_then(toml::Value::as_bool)
-        })
-        .unwrap_or(false)
+    chinwag_cli::release_sync::auto_sync_configured(Path::new(&home))
 }
 
 fn daemon_release_sync_enabled_with(
@@ -6566,10 +6534,10 @@ mod tests {
         };
         sign_bus_message(&mut msg, &secret);
 
-        // Missing .chinwag/allowed_signers -> must fail closed
-        assert!(!verify_detached_bus_signature(temp.path(), &mut msg));
-
-        // Populate .chinwag/allowed_signers for ARCHITECT
+        // Missing external operator allowed_signers -> must fail closed (even if checkout plants one!)
+        chinwag_cli::seat_pubkey_registry::set_test_allowed_signers_file(Some(
+            temp.path().join("nonexistent-operator-signers"),
+        ));
         let ssh_pub = ssh_key::PublicKey::from(ssh_key::public::Ed25519PublicKey(
             *secret.public().as_bytes(),
         ));
@@ -6583,8 +6551,19 @@ mod tests {
             ),
         )
         .unwrap();
+        assert!(
+            !verify_detached_bus_signature(temp.path(), &mut msg),
+            "checkout-local .chinwag/allowed_signers must NEVER verify bus messages"
+        );
 
-        // Valid 7-field signature + registered seat in allowed_signers passes
+        // Populate external operator allowed_signers for ARCHITECT
+        let _trust = chinwag_cli::seat_pubkey_registry::install_test_external_allowed_signers(
+            &format!(
+                "architect-agent@chinwag.sh namespaces=\"git\" {openssh_line} chinwag ARCHITECT\n"
+            ),
+        );
+
+        // Valid 7-field signature + registered seat in external operator allowed_signers passes
         assert!(verify_detached_bus_signature(temp.path(), &mut msg));
 
         // Tamper with task_id -> 7-field signature must fail closed
@@ -6813,19 +6792,26 @@ mod tests {
     }
 
     pub(super) fn native_publication_fixture(root: &Path) -> BusMessage {
-        let secret = fixture_key(&root.join("fixture-signing"), "RUST");
-        fs::create_dir_all(root.join(".chinwag")).unwrap();
+        let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let secret = fixture_key(&canonical_root.join("fixture-signing"), "RUST");
+        fs::create_dir_all(canonical_root.join(".chinwag")).unwrap();
+        let trust_dir = canonical_root.join("operator-trust");
+        fs::create_dir_all(&trust_dir).unwrap();
+        fs::set_permissions(&trust_dir, fs::Permissions::from_mode(0o700)).unwrap();
         let public = ssh_key::PublicKey::from(ssh_key::public::Ed25519PublicKey(
             *secret.public().as_bytes(),
         ));
+        let signers_path = trust_dir.join("allowed_signers");
         fs::write(
-            root.join(".chinwag/allowed_signers"),
+            &signers_path,
             format!(
                 "rust@chinwag.sh namespaces=\"git\" {} chinwag RUST\n",
                 public.to_openssh().unwrap()
             ),
         )
         .unwrap();
+        fs::set_permissions(&signers_path, fs::Permissions::from_mode(0o600)).unwrap();
+        chinwag_cli::seat_pubkey_registry::set_test_allowed_signers_file(Some(signers_path));
         let mut message = BusMessage {
             id: "bus-network-controlled-original".into(),
             seq: 0,
@@ -6956,16 +6942,12 @@ mod tests {
             let ssh_pub = ssh_key::PublicKey::from(ssh_key::public::Ed25519PublicKey(
                 *secret.public().as_bytes(),
             ));
-            let chinwag = temp.path().join(".chinwag");
-            fs::create_dir_all(&chinwag).unwrap();
-            fs::write(
-                chinwag.join("allowed_signers"),
-                format!(
+            let _trust = chinwag_cli::seat_pubkey_registry::install_test_external_allowed_signers(
+                &format!(
                     "rust-agent@chinwag.sh namespaces=\"git\" {} chinwag RUST\n",
                     ssh_pub.to_openssh().unwrap()
                 ),
-            )
-            .unwrap();
+            );
             let sample = "# TASKS\n### [IN_PROGRESS] TASK-15 — original task\n- **Owner:** RUST\n### [READY] TASK-22 — next task\n- **Owner:** RUST\n";
             let tasks_path = temp.path().join("TASKS.md");
             fs::write(&tasks_path, sample).unwrap();
@@ -7074,15 +7056,11 @@ mod tests {
             *secret.public().as_bytes(),
         ));
         let openssh_line = ssh_pub.to_openssh().unwrap();
-        let chinwag_dir = temp.path().join(".chinwag");
-        fs::create_dir_all(&chinwag_dir).unwrap();
-        fs::write(
-            chinwag_dir.join("allowed_signers"),
-            format!(
+        let _trust = chinwag_cli::seat_pubkey_registry::install_test_external_allowed_signers(
+            &format!(
                 "gemini-pm-agent@chinwag.sh namespaces=\"git\" {openssh_line} chinwag GEMINI-PM\n"
             ),
-        )
-        .unwrap();
+        );
 
         assert!(verify_detached_bus_signature(temp.path(), &mut msg));
 

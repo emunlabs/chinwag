@@ -789,13 +789,17 @@ fn security_invariants_impersonation_pr_merged_auth_allowed_signers_tilde_hooks_
     fs::write(&key_a_path, seed_a).unwrap();
     fs::set_permissions(&key_a_path, fs::Permissions::from_mode(0o600)).unwrap();
 
-    let allowed_path = ws.repo.join(".chinwag/allowed_signers");
+    let home_chinwag = ws.home.join(".chinwag");
+    fs::create_dir_all(&home_chinwag).unwrap();
+    fs::set_permissions(&home_chinwag, fs::Permissions::from_mode(0o700)).unwrap();
+    let allowed_path = home_chinwag.join("allowed_signers");
     let mut existing_allowed = fs::read_to_string(&allowed_path).unwrap_or_default();
     existing_allowed.push_str(&format!(
-        "agent-a@chinwag.local namespaces=\"chinwag\" ssh-ed25519 {pk_a_b64} seat=AGENT-A\n\
-         agent-b@chinwag.local namespaces=\"chinwag\" ssh-ed25519 {pk_b_b64} seat=AGENT-B\n"
+        "agent-a@chinwag.local namespaces=\"chinwag\" ssh-ed25519 {pk_a_b64} chinwag AGENT-A\n\
+         agent-b@chinwag.local namespaces=\"chinwag\" ssh-ed25519 {pk_b_b64} chinwag AGENT-B\n"
     ));
     fs::write(&allowed_path, existing_allowed).unwrap();
+    fs::set_permissions(&allowed_path, fs::Permissions::from_mode(0o600)).unwrap();
 
     let actor_a = "AGENT-A#0123456789abcdef0123456789abcdef";
     let actor_b = "AGENT-B#fedcba9876543210fedcba9876543210";

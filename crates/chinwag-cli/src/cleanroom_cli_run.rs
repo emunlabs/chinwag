@@ -16,8 +16,9 @@ use chinwag_cleanroom_vm::{
     TartCleanroomSpec, ThermalPressure, VirtioFsAccess, VirtioFsMount, WORKTREE_TAG,
     acquire_host_vm_slot, atomic_write_regular_file, compile_seatbelt_profile,
     compile_workspace_env_lock, default_runtime_slot_dir, evaluate_trust_gate_with_policy,
-    generate_receipt_signing_key, load_allowed_signers_file, normalize_and_canonicalize_sbpl_path,
-    probe_host_hardware_report, read_non_symlink, scrub_diagnostic_secrets,
+    generate_receipt_signing_key, normalize_and_canonicalize_sbpl_path,
+    parse_openssh_allowed_signers_ed25519, probe_host_hardware_report, read_non_symlink,
+    scrub_diagnostic_secrets,
     seal_failure_diagnostic_bundle, sign_env_lock_receipt, signing_key_from_seed_file,
     verify_env_lock_bundle_with_signers, verify_mounted_store_closures, write_env_lock_bundle,
 };
@@ -67,7 +68,7 @@ Options:
   --commit-oid <hex>             40- or 64-char commit OID
   --fork-pr                      Mark trigger as untrusted fork pull request
   --release-attestation-file <p> JSON `ReleaseSignerAttestation` for `--profile release`
-  --allowed-signers <path>       OpenSSH `allowed_signers` file (defaults to `<repo>/.chinwag/allowed_signers`)
+  --allowed-signers <path>       External operator OpenSSH `allowed_signers` file (defaults to `$CHINWAG_ALLOWED_SIGNERS` or `$HOME/.chinwag/allowed_signers`)
   --allow-release-ref <ref>      Additional exact protected Git ref for `--profile release`
   --allow-release-prefix <pref>  Additional protected Git ref prefix for `--profile release`
   --seal-failure-bundle <path>   Write `0600` atomic `SealedFailureBundleV1` (`X25519-MLKEM768`) if execution fails
@@ -79,6 +80,12 @@ Options:
   --dry-run                      Validate lockfile, trust split, pool admission, Seatbelt, and Tart argv without booting VM
   --json                         Emit structured JSON output
 ";
+
+fn load_external_operator_signers(path: &Path) -> Result<Vec<[u8; 32]>, String> {
+    let raw = chinwag_cli::seat_pubkey_registry::read_operator_allowed_signers_text(path)
+        .map_err(|e| format!("external operator allowed_signers rejected ({})", e.code()))?;
+    parse_openssh_allowed_signers_ed25519(&raw).map_err(|e| e.to_string())
+}
 
 pub fn run_env_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
     if args.is_empty() || matches!(args[0].as_str(), "--help" | "-h" | "help") {
@@ -213,22 +220,22 @@ pub fn run_env_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
             };
             pinned_keys.push(arr);
         } else if let Some(ref signers_file) = allowed_signers_path {
-            match load_allowed_signers_file(signers_file) {
+            match load_external_operator_signers(signers_file) {
                 Ok(keys) => pinned_keys = keys,
                 Err(err) => {
-                    emit_check_failure(json_mode, stdout, stderr, &err.to_string());
+                    emit_check_failure(json_mode, stdout, stderr, &err);
                     return 1;
                 }
             }
-        } else {
-            let default_signers = root.join(".chinwag").join("allowed_signers");
-            if default_signers.exists() {
-                match load_allowed_signers_file(&default_signers) {
-                    Ok(keys) => pinned_keys = keys,
-                    Err(err) => {
-                        emit_check_failure(json_mode, stdout, stderr, &err.to_string());
-                        return 1;
-                    }
+        } else if let Ok(default_path) =
+            chinwag_cli::seat_pubkey_registry::configured_allowed_signers_path()
+            && default_path.exists()
+        {
+            match load_external_operator_signers(&default_path) {
+                Ok(keys) => pinned_keys = keys,
+                Err(err) => {
+                    emit_check_failure(json_mode, stdout, stderr, &err);
+                    return 1;
                 }
             }
         }
@@ -790,11 +797,27 @@ pub fn run_runner_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn 
         None => None,
     };
 
-    // Mandatory pre-boot lockfile & pinned-signer verification gate (`[F-08]`)
-    let effective_signers_path = allowed_signers_file
-        .clone()
-        .unwrap_or_else(|| worktree.join(".chinwag").join("allowed_signers"));
-    let pinned_signers = match load_allowed_signers_file(&effective_signers_path) {
+    // Mandatory pre-boot lockfile & pinned-signer verification gate (`[F-08]`, `ADR-014` Invariants 3 & 12)
+    let effective_signers_path = match allowed_signers_file.clone() {
+        Some(path) => path,
+        None => match chinwag_cli::seat_pubkey_registry::configured_allowed_signers_path() {
+            Ok(path) => path,
+            Err(err) => {
+                emit_stage_failure(
+                    json_mode,
+                    stdout,
+                    stderr,
+                    "env_lock_gate",
+                    &format!(
+                        "cleanroom runner requires external operator allowed_signers before VM boot: {}",
+                        err.code()
+                    ),
+                );
+                return 1;
+            }
+        },
+    };
+    let pinned_signers = match load_external_operator_signers(&effective_signers_path) {
         Ok(keys) => keys,
         Err(err) => {
             emit_stage_failure(
@@ -803,7 +826,7 @@ pub fn run_runner_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn 
                 stderr,
                 "env_lock_gate",
                 &format!(
-                    "cleanroom runner requires verified `.chinwag/allowed_signers` before VM boot: {err}"
+                    "cleanroom runner requires verified external operator allowed_signers before VM boot: {err}"
                 ),
             );
             return 1;

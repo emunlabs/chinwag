@@ -45,6 +45,9 @@ impl Fixture {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("home/.chinwag/signing")).expect("create signing dir");
         fs::create_dir_all(root.join("repo/.chinwag")).expect("create repo dir");
+        let root = fs::canonicalize(&root).expect("canonicalize fixture root");
+        fs::set_permissions(root.join("home/.chinwag"), fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 home/.chinwag");
         Self { root }
     }
 
@@ -129,18 +132,21 @@ fn seat_env_signs_a_commit_with_the_seat_key_and_keeps_existing_config() {
     fs::set_permissions(&identity_path, fs::Permissions::from_mode(0o600))
         .expect("chmod identity.toml");
 
-    // allowed_signers: principal = the committer email, key = the seat's public key.
+    // External operator allowed_signers: principal = the committer email, key = the seat's public key.
     let public = fs::read_to_string(fixture.home().join(".chinwag/signing/eng_ed25519.pub"))
         .expect("read public key");
     let key_fields: Vec<&str> = public.split_whitespace().take(2).collect();
+    let allowed_path = fixture.home().join(".chinwag/allowed_signers");
     fs::write(
-        fixture.repo().join(".chinwag/allowed_signers"),
+        &allowed_path,
         format!(
             "{TEST_SIGNING_EMAIL} {} chinwag ENG signing\n",
             key_fields.join(" ")
         ),
     )
     .expect("write allowed_signers");
+    fs::set_permissions(&allowed_path, fs::Permissions::from_mode(0o600))
+        .expect("chmod allowed_signers");
 
     run(git(&fixture, &["init", "-q"]));
     // The repo-wide override that the per-seat environment has to beat.

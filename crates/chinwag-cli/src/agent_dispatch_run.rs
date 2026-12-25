@@ -338,9 +338,7 @@ impl BoundGitSigning {
             ("commit.gpgsign", "true".into()),
             (
                 "gpg.ssh.allowedSignersFile",
-                binding
-                    .execution_root()
-                    .join(".chinwag/allowed_signers")
+                crate::seat_pubkey_registry::configured_allowed_signers_path_for_home(&home)
                     .display()
                     .to_string(),
             ),
