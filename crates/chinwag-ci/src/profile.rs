@@ -110,11 +110,36 @@ fn valid_image(image: &str) -> bool {
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         })
 }
-fn cloudflare_origin(origin: &str) -> bool {
+/// Exact role-specific pins from operator configuration, never from a received plan.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OriginPolicy {
+    pub admission: String,
+    pub relay: String,
+    pub acu: String,
+}
+impl OriginPolicy {
+    pub(crate) fn valid(&self) -> bool {
+        [&self.admission, &self.relay, &self.acu]
+            .into_iter()
+            .all(|s| https_origin(s))
+    }
+
+    pub fn permits(&self, spec: &DeliveryProfileSpec) -> bool {
+        self.valid()
+            && self.admission == spec.admission_origin
+            && self.relay == spec.relay_origin
+            && self.acu == spec.acu_origin
+    }
+}
+
+// Parsing checks syntax. A pinned profile digest or separate operator policy
+// supplies authority; a well-formed URL on its own grants none.
+fn https_origin(origin: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(origin) else {
         return false;
     };
-    let Some(host) = url.host_str() else {
+    let Some(host) = url.domain() else {
         return false;
     };
     url.scheme() == "https"
@@ -125,10 +150,17 @@ fn cloudflare_origin(origin: &str) -> bool {
         && url.query().is_none()
         && url.fragment().is_none()
         && url.as_str() == origin
-        && (host.ends_with(".trycloudflare.com") || host.ends_with(".workers.dev"))
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-".contains(&b))
+        && host.len() <= 253
+        && host.contains('.')
+        && !host.ends_with(".localhost")
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
 }
 impl CommandProfile {
     pub fn parse(bytes: &[u8]) -> Result<Self, ProfileError> {
@@ -232,9 +264,9 @@ impl DeliveryProfile {
             || spec.original_policy_epoch == 0
             || spec.expires_unix == 0
             || spec.customer_custody_boundary != "CUSTOMER_ACU_AND_ARCHIVE_SHARED_HOST_UID"
-            || !cloudflare_origin(&spec.relay_origin)
-            || !cloudflare_origin(&spec.admission_origin)
-            || !cloudflare_origin(&spec.acu_origin)
+            || !https_origin(&spec.relay_origin)
+            || !https_origin(&spec.admission_origin)
+            || !https_origin(&spec.acu_origin)
         {
             return Err(ProfileError);
         }
@@ -621,7 +653,7 @@ mod tests {
             transport: ed(5),
         };
         let psk_binding = sign_public_key_enrollment_descriptor(
-            "WORKHORSE",
+            "BUILD-1",
             "wh-fixture-psk-e1",
             1,
             RecipientKeyPurpose::AcuRecipientPsk,
@@ -632,7 +664,7 @@ mod tests {
         )
         .unwrap();
         let response_binding = sign_public_key_enrollment_descriptor(
-            "WORKHORSE",
+            "BUILD-1",
             "wh-fixture-resp-e1",
             1,
             RecipientKeyPurpose::AcuRecipientResponseBase,
@@ -659,7 +691,7 @@ mod tests {
         DeliveryProfileSpec {
             version: 1,
             repository_id: 42,
-            initiating_instance: "WORKHORSE#profile-fixture".into(),
+            initiating_instance: "BUILD-1#profile-fixture".into(),
             recipient,
             recipient_psk_binding: Some(psk_binding),
             recipient_response_base_binding: Some(response_binding),
@@ -668,9 +700,9 @@ mod tests {
             acu_gate_base: AcuGateKey::generate().unwrap().public(),
             acu_signer: ed(10),
             admission_signer: issuer,
-            relay_origin: "https://relay-fixture.trycloudflare.com/".into(),
-            admission_origin: "https://admission-fixture.trycloudflare.com/".into(),
-            acu_origin: "https://acu-fixture.trycloudflare.com/".into(),
+            relay_origin: "https://relay-fixture.acme.example/".into(),
+            admission_origin: "https://admission-fixture.acme.example/".into(),
+            acu_origin: "https://acu-fixture.acme.example/".into(),
             command_profile_sha256: command,
             original_policy_sha256: [11; 32],
             original_policy_epoch: 1,
@@ -688,7 +720,7 @@ mod tests {
             source_commit: hex::encode([13; 20]),
             workflow_ref: "example/ci-test/.github/workflows/ci.yml@refs/heads/review".into(),
             workflow_commit: hex::encode([13; 20]),
-            recipient_instance: "WORKHORSE#profile-fixture".into(),
+            recipient_instance: "BUILD-1#profile-fixture".into(),
             delivery_profile_sha256: hex::encode(delivery),
             command_sha256: hex::encode(command),
             nonce: hex::encode([nonce; 32]),
@@ -696,7 +728,7 @@ mod tests {
         };
         let body = serde_json::to_string(&spec).unwrap();
         let id = "bus-profile-test";
-        let sender = "WORKHORSE#profile-fixture";
+        let sender = "BUILD-1#profile-fixture";
         let to = "ADMISSION#profile-fixture";
         let room = "#eng";
         let task = "CHWG-CI-TEST";
@@ -794,11 +826,27 @@ mod tests {
         let mut changed = spec.clone();
         changed.archive.transport = changed.recipient.transport;
         assert!(DeliveryProfile::parse(&serde_json::to_vec(&changed).unwrap()).is_err());
+        let policy = OriginPolicy {
+            admission: spec.admission_origin.clone(),
+            relay: spec.relay_origin.clone(),
+            acu: spec.acu_origin.clone(),
+        };
+        assert!(policy.permits(&spec));
+        let mut swapped = spec.clone();
+        std::mem::swap(&mut swapped.acu_origin, &mut swapped.relay_origin);
+        assert!(!policy.permits(&swapped));
+        let mut foreign = spec.clone();
+        foreign.relay_origin = "https://relay-fixture.acme.example.evil.example/".into();
+        assert!(!policy.permits(&foreign));
         for origin in [
-            "http://relay-fixture.trycloudflare.com/",
-            "https://relay-fixture.trycloudflare.com/?query=x",
-            "https://user@relay-fixture.trycloudflare.com/",
-            "https://relay-fixture.trycloudflare.com.evil.example/",
+            "http://relay-fixture.acme.example/",
+            "https://relay-fixture.acme.example/?query=x",
+            "https://user@relay-fixture.acme.example/",
+            "https://-invalid.example/",
+            "https://example.test:8443/",
+            "https://127.0.0.1.nip.io/path",
+            "https://localhost/",
+            "https://[::1]/",
             "https://127.0.0.1/",
         ] {
             let mut changed = spec.clone();
@@ -1015,13 +1063,13 @@ mod tests {
 
         let seat_sk = ed25519_dalek::SigningKey::from_bytes(&[12; 32]);
         let signers = SeatSignerDirectory::from_pinned_seats(&[(
-            "WORKHORSE",
+            "BUILD-1",
             seat_sk.verifying_key().to_bytes(),
         )])
         .unwrap();
         let revocations = VerifiedRevocationState::new();
         let psk_binding = sign_public_key_enrollment(
-            "WORKHORSE",
+            "BUILD-1",
             "wh-profile-acu-psk-e1",
             1,
             RecipientKeyPurpose::AcuRecipientPsk,
@@ -1032,7 +1080,7 @@ mod tests {
         )
         .unwrap();
         let resp_binding = sign_public_key_enrollment(
-            "WORKHORSE",
+            "BUILD-1",
             "wh-profile-acu-resp-e1",
             1,
             RecipientKeyPurpose::AcuRecipientResponseBase,
@@ -1064,7 +1112,7 @@ mod tests {
             allow_recipient: true,
             allow_archive: true,
             repository_id: 42,
-            initiating_instance: "WORKHORSE#profile-fixture".into(),
+            initiating_instance: "BUILD-1#profile-fixture".into(),
             key_pins_sha256: acu::key_pins_digest(&pins).unwrap(),
             recipient_store_id: [41; 32],
             archive_store_id: [42; 32],
@@ -1080,7 +1128,7 @@ mod tests {
         let spec = DeliveryProfileSpec {
             version: 1,
             repository_id: 42,
-            initiating_instance: "WORKHORSE#profile-fixture".into(),
+            initiating_instance: "BUILD-1#profile-fixture".into(),
             recipient: r_dest,
             recipient_psk_binding: Some(serde_json::from_slice(&psk_binding).unwrap()),
             recipient_response_base_binding: Some(serde_json::from_slice(&resp_binding).unwrap()),
@@ -1089,9 +1137,9 @@ mod tests {
             acu_gate_base: gate_base,
             acu_signer,
             admission_signer,
-            relay_origin: "https://relay-fixture.trycloudflare.com/".into(),
-            admission_origin: "https://admission-fixture.trycloudflare.com/".into(),
-            acu_origin: "https://acu-fixture.trycloudflare.com/".into(),
+            relay_origin: "https://relay-fixture.acme.example/".into(),
+            admission_origin: "https://admission-fixture.acme.example/".into(),
+            acu_origin: "https://acu-fixture.acme.example/".into(),
             command_profile_sha256: cp.digest(),
             original_policy_sha256: policy.digest(),
             original_policy_epoch: 1,
@@ -1196,7 +1244,7 @@ mod tests {
         let mut rogue_spec = spec.clone();
         rogue_spec.recipient_psk_binding = Some(
             sign_public_key_enrollment_descriptor(
-                "WORKHORSE",
+                "BUILD-1",
                 "wh-rogue-psk-e1",
                 1,
                 RecipientKeyPurpose::AcuRecipientPsk,
@@ -1209,7 +1257,7 @@ mod tests {
         );
         rogue_spec.recipient_response_base_binding = Some(
             sign_public_key_enrollment_descriptor(
-                "WORKHORSE",
+                "BUILD-1",
                 "wh-rogue-resp-e1",
                 1,
                 RecipientKeyPurpose::AcuRecipientResponseBase,
@@ -1231,18 +1279,13 @@ mod tests {
         BoundProfiles::resolve(&valid_intent, &cb, &valid_bytes, 1_001).unwrap();
         let seat_sk = ed25519_dalek::SigningKey::from_bytes(&[12; 32]);
         let signers = SeatSignerDirectory::from_pinned_seats(&[(
-            "WORKHORSE",
+            "BUILD-1",
             seat_sk.verifying_key().to_bytes(),
         )])
         .unwrap();
-        let rev_bytes = sign_revocation_statement(
-            "WORKHORSE",
-            1,
-            &["wh-fixture-psk-e1".into()],
-            1_001,
-            &seat_sk,
-        )
-        .unwrap();
+        let rev_bytes =
+            sign_revocation_statement("BUILD-1", 1, &["wh-fixture-psk-e1".into()], 1_001, &seat_sk)
+                .unwrap();
         let mut live_revocations = VerifiedRevocationState::new();
         live_revocations
             .ingest_signed_revocation(&rev_bytes, &signers)

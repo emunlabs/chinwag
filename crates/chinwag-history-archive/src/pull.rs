@@ -29,10 +29,16 @@ struct Http {
     authorization: reqwest::header::HeaderValue,
 }
 impl Http {
-    fn keychain() -> Result<Self, String> {
-        use crate::pull_plan::{ACCOUNT, SERVICE};
+    fn keychain(policy: &crate::ArchiveTargetPolicyV1) -> Result<Self, String> {
         let mut command = Command::new("/usr/bin/security");
-        command.args(["find-generic-password", "-s", SERVICE, "-a", ACCOUNT, "-w"]);
+        command.args([
+            "find-generic-password",
+            "-s",
+            policy.service()?,
+            "-a",
+            policy.account_id.as_str(),
+            "-w",
+        ]);
         let secret = crate::bounded_child::run(&mut command, Duration::from_secs(5), 4096)?;
         let token = std::str::from_utf8(&secret)
             .map_err(|_| "invalid credential encoding")?
@@ -88,11 +94,12 @@ impl Transport for Http {
     }
 }
 fn download(
+    policy: &crate::ArchiveTargetPolicyV1,
     transport: &mut impl Transport,
     plan: &PullPlan,
     object: &ObjectSpec,
 ) -> Result<Vec<u8>, String> {
-    let response = transport.get(&plan.url(object)?)?;
+    let response = transport.get(&plan.url(policy, object)?)?;
     if response.status != 200 || response.declared.is_some_and(|n| n != object.size_bytes) {
         return Err("R2 status or declared size rejected".into());
     }
@@ -134,8 +141,12 @@ impl Drop for Quarantine {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-fn preflight(plan: &PullPlan, root: &Path) -> Result<(), String> {
-    plan.validate()?;
+fn preflight(
+    policy: &crate::ArchiveTargetPolicyV1,
+    plan: &PullPlan,
+    root: &Path,
+) -> Result<(), String> {
+    plan.validate(policy)?;
     private_dir(root)?;
     private_dir(root.parent().ok_or("dataset parent required")?)?;
     if fs::read_dir(root)
@@ -148,13 +159,14 @@ fn preflight(plan: &PullPlan, root: &Path) -> Result<(), String> {
     Ok(())
 }
 fn pull_with(
+    policy: &crate::ArchiveTargetPolicyV1,
     plan: &PullPlan,
     root: &Path,
     transport: &mut impl Transport,
 ) -> Result<serde_json::Value, String> {
-    preflight(plan, root)?;
-    let jsonl = download(transport, plan, &plan.jsonl)?;
-    let parquet = download(transport, plan, &plan.parquet)?;
+    preflight(policy, plan, root)?;
+    let jsonl = download(policy, transport, plan, &plan.jsonl)?;
+    let parquet = download(policy, transport, plan, &plan.parquet)?;
     let mut expected = BTreeMap::new();
     for event in events_bytes(&jsonl)? {
         expected.insert(event.id.clone(), plan.manifest.approve(&event)?);
@@ -186,16 +198,21 @@ fn pull_with(
     if !expected.is_empty() {
         return Err("missing Parquet events".into());
     }
-    let mut receipt = ingest(&plan.manifest, &jsonl_path, root)?;
+    let mut receipt = ingest(policy, &plan.manifest, &jsonl_path, root)?;
     receipt["cloud_read"] = serde_json::json!({"verified":true,"jsonl_sha256":plan.jsonl.sha256,"parquet_sha256":plan.parquet.sha256,"credential_ref":plan.credential_ref,"scope":"fixed_account_bucket_objects","local_parquet":"rederived_from_approved_jsonl"});
     Ok(receipt)
 }
-pub fn pull(plan: &PullPlan, root: &Path, network: bool) -> Result<serde_json::Value, String> {
-    preflight(plan, root)?;
+pub fn pull(
+    policy: &crate::ArchiveTargetPolicyV1,
+    plan: &PullPlan,
+    root: &Path,
+    network: bool,
+) -> Result<serde_json::Value, String> {
+    preflight(policy, plan, root)?;
     if !network {
         return Err("network disabled; explicit --network required".into());
     }
-    pull_with(plan, root, &mut Http::keychain()?)
+    pull_with(policy, plan, root, &mut Http::keychain(policy)?)
 }
 
 #[cfg(test)]
@@ -204,7 +221,7 @@ mod tests {
     use crate::{
         Archive, Event, Manifest,
         model::{Channel, Role},
-        pull_plan::{ACCOUNT, BUCKET, CREDENTIAL_REF},
+        policy::fixture::*,
     };
     use std::io::Cursor;
     struct Scratch(PathBuf);
@@ -241,7 +258,7 @@ mod tests {
     }
     impl Transport for Fake {
         fn get(&mut self, url: &str) -> Result<Reply, String> {
-            assert!(url.starts_with("https://api.cloudflare.com/client/v4/accounts/a9dce15ce0193da7d7f1d5dd3a53022b/r2/buckets/chinwag-coordinator-history/objects/datasets/"));
+            assert!(url.starts_with(&format!("https://api.cloudflare.com/client/v4/accounts/{ACCOUNT}/r2/buckets/{BUCKET}/objects/datasets/")));
             assert!(!url.contains("%2F"));
             let body = if url.ends_with(".jsonl") {
                 self.jsonl.clone()
@@ -279,7 +296,7 @@ mod tests {
         let source = s.0.join(format!("{name}.jsonl"));
         fs::write(&source, &bytes).unwrap();
         let root = s.empty(name);
-        ingest(&manifest, &source, &root).unwrap();
+        ingest(&policy(), &manifest, &source, &root).unwrap();
         let h = digest(&bytes);
         let parquet = fs::read(root.join("objects").join(format!("{h}.parquet"))).unwrap();
         let plan = PullPlan {
@@ -310,14 +327,14 @@ mod tests {
             declared_extra: 0,
         };
         let root = s.empty("offline");
-        assert!(pull(&plan, &root, false).is_err());
+        assert!(pull(&policy(), &plan, &root, false).is_err());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         for (status, extra) in [(302, 0), (307, 0), (403, 0), (200, 1)] {
             let root = s.empty(&format!("status-{status}-{extra}"));
             let mut fake = make();
             fake.status = status;
             fake.declared_extra = extra;
-            assert!(pull_with(&plan, &root, &mut fake).is_err());
+            assert!(pull_with(&policy(), &plan, &root, &mut fake).is_err());
             assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         }
         for (name, mut fake) in [("tamper", make()), ("short", make()), ("oversize", make())] {
@@ -329,7 +346,7 @@ mod tests {
                 fake.jsonl.push(0);
             }
             let root = s.empty(name);
-            assert!(pull_with(&plan, &root, &mut fake).is_err());
+            assert!(pull_with(&policy(), &plan, &root, &mut fake).is_err());
             assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         }
         let (_, other_jsonl, other_parquet) = fixture(&s, "other-seat", "dataset-2");
@@ -339,7 +356,7 @@ mod tests {
         bad.parquet.size_bytes = other_parquet.len() as u64;
         let mut fake = make();
         fake.parquet = other_parquet;
-        assert!(pull_with(&bad, &root, &mut fake).is_err());
+        assert!(pull_with(&policy(), &bad, &root, &mut fake).is_err());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         let root = s.empty("mixed-jsonl");
         let mut bad = plan.clone();
@@ -349,13 +366,13 @@ mod tests {
         bad.parquet.key = format!("datasets/dataset-1/{}.parquet", bad.jsonl.sha256);
         let mut fake = make();
         fake.jsonl = other_jsonl;
-        assert!(pull_with(&bad, &root, &mut fake).is_err());
+        assert!(pull_with(&policy(), &bad, &root, &mut fake).is_err());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         let root = s.empty("success");
-        let receipt = pull_with(&plan, &root, &mut make()).unwrap();
+        let receipt = pull_with(&policy(), &plan, &root, &mut make()).unwrap();
         assert_eq!(receipt["cloud_read"]["verified"], true);
         assert_eq!(
-            Archive::open(&root)
+            Archive::open(&policy(), &root)
                 .unwrap()
                 .read_event("event-1")
                 .unwrap()

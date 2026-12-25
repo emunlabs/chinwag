@@ -2,7 +2,7 @@
 
 ## Preview Status and Release Cutover Gate
 
-Chinwag `v0.2.0` is currently a **pre-cutover preview candidate**. Physical Raspberry Pi 5 Linux ARM64 checks (`11/11` GNU and `11/11` static musl on revision `525acf5d`), hosted Cloudflare staging checks (`9/9`), and single-host Mac Studio / MacBook Pro verification (`135/135` tests on `fd066403`) passed on their tested builds. **Physical two-Mac room-coordinator pairing, locked-screen and reboot macOS Secure Enclave persistence, Cloudflare production promotion, and final signed `v0.2.0` release cutover remain open.** No production switch has occurred. Do not deploy untagged branch builds in production or treat preview builds as signed releases.
+Chinwag `v0.2.0` is currently a **pre-cutover preview candidate**. Linux ARM64 checks (`11/11` GNU and `11/11` static musl on revision `525acf5d`), hosted Cloudflare staging checks (`9/9`), and single-host `aarch64-apple-darwin` verification (`135/135` tests on `fd066403`) passed on their tested builds. **Physical two-host macOS room-coordinator pairing, locked-screen and reboot macOS Secure Enclave persistence, Cloudflare production promotion, and final signed `v0.2.0` release cutover remain open.** No production switch has occurred. Do not deploy untagged branch builds in production or treat preview builds as signed releases.
 
 For post-quantum transition context, see [RFC 9794](https://www.rfc-editor.org/rfc/rfc9794.html) (used here for terminology only, without implying external certification), the [IANA HPKE Registry](https://www.iana.org/assignments/hpke/hpke.xhtml), and the [NSA advisory on transitioning to post-quantum cryptography](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/).
 
@@ -42,6 +42,16 @@ Verification belongs to the user and does not require Emun Labs availability:
 
 ---
 
+## Configuration boundaries
+
+Keep trust pins and operational data outside the checkout. Example files
+grant no permissions. Verify the exact approved account, bucket, service
+reference and plan digest before any history pull. Use an operator-managed
+CI policy to pin the admission, relay and ACU origins separately. A matching
+domain suffix alone cannot authorize another endpoint. Treat example devices
+as optional. A successful trial on one target establishes no support for a
+different operating system, CPU or private native library.
+
 ## Mandatory Operational Security Rules
 
 Operators configuring a provisioned PQC bus must follow all five rules:
@@ -78,7 +88,7 @@ Chinwag explicitly does **not** claim any of the following:
    - Four non-bus operations in `bus_run.rs` (room advertisement, claim dispatch, ACU share, review handoff) are authenticated receipt-only handlers.
    - `dual-transition` accepts eligible legacy-only (`Ed25519`) frames until operators advance to `strict-pqc-only`.
 4. **Key custody status on macOS:** Foreground and unattended LaunchAgent Secure Enclave checks passed on Apple Silicon, but locked-screen use and persistence across reboot remain unproven; unattended cutover hosts use explicit `0600` zeroized FIPS 204 software seeds with zero silent fallback.
-5. **No completed production cutover yet:** Physical two-Mac room pairing, live key issuance, Cloudflare production deployment, and signed `v0.2.0` release tags remain held pending final authorization.
+5. **No completed production cutover yet:** Physical two-host macOS room pairing, live key issuance, Cloudflare production deployment, and signed `v0.2.0` release tags remain held pending final authorization.
 6. **Refusals and uncertainty are preserved:** A valid signature or receipt may record a refusal, `PUBLISH_ONLY`, or an unknown processing outcome. A missing report never authorizes retrying a consequential action automatically.
 
 ---

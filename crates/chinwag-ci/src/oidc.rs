@@ -618,7 +618,7 @@ mod tests {
         use ed25519_dalek::{Signer, SigningKey};
         let signer = SigningKey::from_bytes(&[0x31; 32]); // ephemeral test-only identity
         let public = hex::encode(signer.verifying_key().to_bytes());
-        let sender = "WORKHORSE#test-instance-1234";
+        let sender = "BUILD-1#test-instance-1234";
         let body=json!({"schema":"chinwag.ci-dispatch-intent.v1","repository":"example/ci-test","repository_id":42,
             "source_commit":"ab".repeat(20),"workflow_ref":expected().workflow_ref,"workflow_commit":workflow_commit,
             "recipient_instance":sender,"delivery_profile_sha256":profile.repeat(32),"command_sha256":"de".repeat(32),
@@ -714,10 +714,7 @@ mod tests {
         let signature = pop_signature(&intent, &workflow, keys, challenge);
         let binding =
             verify_runner_proof(intent, workflow, keys, challenge, signature, 1001).unwrap();
-        assert_eq!(
-            binding.initiating_instance(),
-            "WORKHORSE#test-instance-1234"
-        );
+        assert_eq!(binding.initiating_instance(), "BUILD-1#test-instance-1234");
         assert_eq!(binding.run_id(), 100);
         assert_eq!(binding.run_attempt(), 1);
         assert_eq!(binding.expires_unix(), 1100);

@@ -2,7 +2,7 @@
 
 `chinwag-ci` captures an admitted build command, seals its complete evidence in
 one signed encrypted original, and sends that same object over native Iroh
-through an explicitly selected Cloudflare relay to the initiating agent and an
+through an explicitly selected relay to the initiating agent and an
 Archive owner. Public runner output contains delivery observations; captured
 stdout, stderr and command metadata stay inside the encrypted evidence.
 
@@ -10,8 +10,37 @@ The checked-in demonstration is
 [`chinwag-core-ci-and-merge.yml`](../../.github/workflows/chinwag-core-ci-and-merge.yml),
 job `Native encrypted CI failure loop`, and the public
 [`fixture.rs`](../../ci/chinwag-ci-loop-fixture/fixture.rs). Its manual event is
-limited to the two explicit demonstration review branches. The three legacy workflow jobs and
-event-only probe are excluded from that controlled payload run.
+limited to the operator-configured branch ref. The hosted dispatch requires
+an exact match to the preconfigured operator policy.
+
+## Operator inputs
+
+Configure these repository variables outside the checkout. Supply public
+configuration only. Missing required inputs block the corresponding job.
+
+- `CHINWAG_ORG`, `CHINWAG_CI_TOOL_URL` (HTTPS) and `CHINWAG_CI_TOOL_SHA256`
+  select the independently pinned gate executable with signer, surface and
+  regression commands. This tool is separate from the runner built here.
+- `CHINWAG_CI_ALLOWED_SIGNERS` holds the trusted multiline OpenSSH public
+  signer list. Jobs materialize it in a private temporary directory.
+- `CHINWAG_CI_REGRESSIONS_JSON` contains a `manifest` YAML string with a
+  positive `min_cassettes_count` and a nonempty `cassettes` map from JSON
+  filenames to their original JSON text. Both checks are required.
+- `CHINWAG_CI_REF` holds one approved full branch ref. `CHINWAG_CI_POLICY_JSON`
+  binds `repository`, numeric `repository_id`, `repository_owner_id`,
+  `actor_id` and `workflow_id`, `ref`, `oidc_subject`, a 64-character lowercase
+  hex `bootstrap_hint` and `scope` matching `runtime::Scope`. Set `origins` to
+  an object with `admission`, `relay` and `acu` HTTPS origins such as
+  `https://admission.acme.example/`. A runner config now uses this object
+  instead of a single admission URL. Each approved origin must match its
+  corresponding delivery profile field exactly. Paths, nondefault ports,
+  credentials, IP literals, queries and fragments are rejected.
+- The idle agent config pins `room` and `task_id` in addition to `repository`
+  and its matching review workflow ref. Recreate canonical config files using
+  the field order in the Rust types. Never copy pins from an incoming plan.
+- Set `CHINWAG_CI_BOARD_TASK` to the operator task for optional board reports.
+- Automatic promotion is disabled unless `CHINWAG_AUTO_MERGE` is explicitly
+  enabled by the operator. Both required stages must pass.
 
 ## Authenticated path
 
@@ -75,7 +104,7 @@ chinwag-ci owner-init CONFIG PUBLIC
 chinwag-ci owner-verify CONFIG PUBLIC
 chinwag-ci policy-sign CONFIG PUBLIC SPEC OUTPUT
 chinwag-ci serve-root CONFIG
-chinwag-ci serve-studio CONFIG
+chinwag-ci serve-archive-acu CONFIG
 chinwag-ci runner CONFIG
 ```
 
@@ -89,7 +118,7 @@ for genuine first enrollment; use `owner-verify` for existing custody. Preserve
 uncertain operations and reconcile them instead of reinitializing or replaying.
 Private bundles stay opaque to the supported owner API and must not be exported.
 
-Root owns admission and Recipient service; Studio owns Archive and customer ACU
+Root owns admission and Recipient service; the archive operator owns Archive and customer ACU
 service in the demonstrated topology. Finite owner supervision includes original
 bind, receive and first close in one monotonic budget, tracks HTTP connections,
 and waits for the original worker's OS exit. Forced/deadline/unconfirmed closure

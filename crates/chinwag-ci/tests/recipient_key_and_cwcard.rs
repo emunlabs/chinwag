@@ -43,14 +43,14 @@ fn openssh_allowed_signers_line(
 fn sample_claims() -> ClaimedProvenance {
     ClaimedProvenance {
         admission_sha256: [1; 32],
-        repository: "emunlabs/chinwag".into(),
+        repository: "acme/widget".into(),
         repository_id: 42,
         source_commit: [2; 20],
-        workflow_ref: "emunlabs/chinwag/.github/workflows/ci.yml@refs/heads/main".into(),
+        workflow_ref: "acme/widget/.github/workflows/ci.yml@refs/heads/main".into(),
         workflow_commit: [3; 20],
         run_id: 267,
         run_attempt: 1,
-        initiating_instance: "WORKHORSE#aabbccddeeff00112233445566778899".into(),
+        initiating_instance: "BUILD-1#aabbccddeeff00112233445566778899".into(),
         intent_digest: [4; 32],
         command_profile_sha256: [5; 32],
         delivery_profile_sha256: [6; 32],
@@ -61,17 +61,17 @@ fn sample_claims() -> ClaimedProvenance {
 
 #[test]
 fn allowed_signers_bijection_enrollment_rotation_and_revocation_enforced() {
-    let (workhorse_sk, wh_line) = openssh_allowed_signers_line("workhorse", "WORKHORSE", 0x31);
+    let (build_1_sk, wh_line) = openssh_allowed_signers_line("build_1", "BUILD-1", 0x31);
     let (rust_sk, rust_line) = openssh_allowed_signers_line("rust", "RUST", 0x32);
     let allowed = format!("# Fleet signers\n{wh_line}\n{rust_line}\n");
     let signers = SeatSignerDirectory::from_allowed_signers(&allowed).unwrap();
     assert_eq!(
-        signers.pubkey_for_seat("WORKHORSE"),
-        Some(workhorse_sk.verifying_key().to_bytes())
+        signers.pubkey_for_seat("BUILD-1"),
+        Some(build_1_sk.verifying_key().to_bytes())
     );
 
     // Duplicate seat with different key or shared key across two seats must fail closed.
-    let (_, wh_conflict) = openssh_allowed_signers_line("workhorse", "WORKHORSE", 0x33);
+    let (_, wh_conflict) = openssh_allowed_signers_line("build_1", "BUILD-1", 0x33);
     assert!(
         SeatSignerDirectory::from_allowed_signers(&format!("{wh_line}\n{wh_conflict}\n")).is_err()
     );
@@ -82,7 +82,7 @@ fn allowed_signers_bijection_enrollment_rotation_and_revocation_enforced() {
     );
 
     let recip_k1 = RecipientDecryptionKey::generate(
-        "WORKHORSE",
+        "BUILD-1",
         "wh-hpke-2026-e1",
         1,
         RecipientKeyPurpose::CwcardOfflineBase,
@@ -94,12 +94,12 @@ fn allowed_signers_bijection_enrollment_rotation_and_revocation_enforced() {
     );
 
     let signed_k1 = recip_k1
-        .sign_enrollment(&workhorse_sk, 1_000, 10_000)
+        .sign_enrollment(&build_1_sk, 1_000, 10_000)
         .unwrap();
     let revocations = VerifiedRevocationState::new();
     let verified_k1 =
         verify_signed_recipient_key(&signed_k1, &signers, &revocations, 2_000).unwrap();
-    assert_eq!(verified_k1.seat(), "WORKHORSE");
+    assert_eq!(verified_k1.seat(), "BUILD-1");
     assert_eq!(verified_k1.kid(), "wh-hpke-2026-e1");
     assert_eq!(verified_k1.epoch(), 1);
     assert_eq!(verified_k1.kem_id(), KEM_ID_X25519_MLKEM768);
@@ -109,7 +109,7 @@ fn allowed_signers_bijection_enrollment_rotation_and_revocation_enforced() {
     assert!(verify_signed_recipient_key(&signed_k1, &signers, &revocations, 999).is_err());
     assert!(verify_signed_recipient_key(&signed_k1, &signers, &revocations, 10_000).is_err());
 
-    // Wrong seat's authorized signer (`RUST` signing a `WORKHORSE` key) must reject.
+    // Wrong seat's authorized signer (`RUST` signing a `BUILD-1` key) must reject.
     let cross_seat = recip_k1.sign_enrollment(&rust_sk, 1_000, 10_000).unwrap();
     assert!(verify_signed_recipient_key(&cross_seat, &signers, &revocations, 2_000).is_err());
 
@@ -142,7 +142,7 @@ fn allowed_signers_bijection_enrollment_rotation_and_revocation_enforced() {
         let mut bad_desc: RecipientKeyDescriptor = parsed.descriptor.clone();
         bad_desc.ciphersuite = bad_suite.into();
         bad_desc.kem_id = bad_kem;
-        let forged = sign_raw_descriptor_for_negative_test(&bad_desc, &workhorse_sk);
+        let forged = sign_raw_descriptor_for_negative_test(&bad_desc, &build_1_sk);
         assert!(verify_signed_recipient_key(&forged, &signers, &revocations, 2_000).is_err());
     }
 
@@ -154,7 +154,7 @@ fn allowed_signers_bijection_enrollment_rotation_and_revocation_enforced() {
     bad_mlkem.enc_public_key_hex = hex::encode(&raw_pk);
     assert!(
         verify_signed_recipient_key(
-            &sign_raw_descriptor_for_negative_test(&bad_mlkem, &workhorse_sk),
+            &sign_raw_descriptor_for_negative_test(&bad_mlkem, &build_1_sk),
             &signers,
             &revocations,
             2_000
@@ -169,7 +169,7 @@ fn allowed_signers_bijection_enrollment_rotation_and_revocation_enforced() {
     bad_x25519.enc_public_key_hex = hex::encode(&low_order_x);
     assert!(
         verify_signed_recipient_key(
-            &sign_raw_descriptor_for_negative_test(&bad_x25519, &workhorse_sk),
+            &sign_raw_descriptor_for_negative_test(&bad_x25519, &build_1_sk),
             &signers,
             &revocations,
             2_000
@@ -181,7 +181,7 @@ fn allowed_signers_bijection_enrollment_rotation_and_revocation_enforced() {
     parsed.descriptor.revoked = true;
     assert!(
         verify_signed_recipient_key(
-            &sign_raw_descriptor_for_negative_test(&parsed.descriptor, &workhorse_sk),
+            &sign_raw_descriptor_for_negative_test(&parsed.descriptor, &build_1_sk),
             &signers,
             &revocations,
             2_000
@@ -189,10 +189,10 @@ fn allowed_signers_bijection_enrollment_rotation_and_revocation_enforced() {
         .is_err()
     );
 
-    // Signed revocation list from WORKHORSE revokes `wh-hpke-2026-e1`; wrong seat cannot forge it.
+    // Signed revocation list from BUILD-1 revokes `wh-hpke-2026-e1`; wrong seat cannot forge it.
     assert!(
         sign_revocation_statement(
-            "WORKHORSE",
+            "BUILD-1",
             1,
             &["wh-hpke-2026-e1".to_string()],
             2_500,
@@ -206,11 +206,11 @@ fn allowed_signers_bijection_enrollment_rotation_and_revocation_enforced() {
         .is_err()
     );
     let rev_bytes = sign_revocation_statement(
-        "WORKHORSE",
+        "BUILD-1",
         1,
         &["wh-hpke-2026-e1".to_string()],
         2_500,
-        &workhorse_sk,
+        &build_1_sk,
     )
     .unwrap();
     let mut active_revocations = VerifiedRevocationState::new();
@@ -224,27 +224,27 @@ fn allowed_signers_bijection_enrollment_rotation_and_revocation_enforced() {
     registry.enroll(&signed_k1, &signers, 2_000).unwrap();
     // Re-enrolling same epoch or reusing public key with epoch 2 must reject.
     let reused_pk_e2 = sign_public_key_enrollment(
-        "WORKHORSE",
+        "BUILD-1",
         "wh-hpke-2026-e2-reused",
         2,
         RecipientKeyPurpose::CwcardOfflineBase,
         recip_k1.public_key(),
         2_100,
         10_000,
-        &workhorse_sk,
+        &build_1_sk,
     )
     .unwrap();
     assert!(registry.rotate(&reused_pk_e2, &signers, 2_200).is_err());
 
     let recip_k2 = RecipientDecryptionKey::generate(
-        "WORKHORSE",
+        "BUILD-1",
         "wh-hpke-2026-e2",
         2,
         RecipientKeyPurpose::CwcardOfflineBase,
     )
     .unwrap();
     let signed_k2 = recip_k2
-        .sign_enrollment(&workhorse_sk, 2_100, 12_000)
+        .sign_enrollment(&build_1_sk, 2_100, 12_000)
         .unwrap();
     let verified_k2 = registry.rotate(&signed_k2, &signers, 2_200).unwrap();
     assert_eq!(verified_k2.epoch(), 2);
@@ -258,11 +258,11 @@ fn allowed_signers_bijection_enrollment_rotation_and_revocation_enforced() {
     // advances the slot's monotonic epoch floor so re-enrolling a fresh K3 at epoch 2
     // or with a backdated issued_unix (< 2_100) is REFUSED, whereas epoch 3 succeeds!
     let rev_k2 = sign_revocation_statement(
-        "WORKHORSE",
+        "BUILD-1",
         1,
         &["wh-hpke-2026-e2".to_string()],
         2_250,
-        &workhorse_sk,
+        &build_1_sk,
     )
     .unwrap();
     registry
@@ -270,19 +270,19 @@ fn allowed_signers_bijection_enrollment_rotation_and_revocation_enforced() {
         .unwrap();
     assert!(
         registry
-            .active_key("WORKHORSE", RecipientKeyPurpose::CwcardOfflineBase)
+            .active_key("BUILD-1", RecipientKeyPurpose::CwcardOfflineBase)
             .is_none()
     );
 
     let recip_k3_reused_epoch = RecipientDecryptionKey::generate(
-        "WORKHORSE",
+        "BUILD-1",
         "wh-hpke-2026-e2-retry",
         2,
         RecipientKeyPurpose::CwcardOfflineBase,
     )
     .unwrap();
     let signed_k3_reused_epoch = recip_k3_reused_epoch
-        .sign_enrollment(&workhorse_sk, 2_300, 15_000)
+        .sign_enrollment(&build_1_sk, 2_300, 15_000)
         .unwrap();
     assert!(
         registry
@@ -291,14 +291,14 @@ fn allowed_signers_bijection_enrollment_rotation_and_revocation_enforced() {
     );
 
     let recip_k3_backdated = RecipientDecryptionKey::generate(
-        "WORKHORSE",
+        "BUILD-1",
         "wh-hpke-2026-e3-backdated",
         3,
         RecipientKeyPurpose::CwcardOfflineBase,
     )
     .unwrap();
     let signed_k3_backdated = recip_k3_backdated
-        .sign_enrollment(&workhorse_sk, 2_050, 15_000)
+        .sign_enrollment(&build_1_sk, 2_050, 15_000)
         .unwrap();
     assert!(
         registry
@@ -307,14 +307,14 @@ fn allowed_signers_bijection_enrollment_rotation_and_revocation_enforced() {
     );
 
     let recip_k3 = RecipientDecryptionKey::generate(
-        "WORKHORSE",
+        "BUILD-1",
         "wh-hpke-2026-e3",
         3,
         RecipientKeyPurpose::CwcardOfflineBase,
     )
     .unwrap();
     let signed_k3 = recip_k3
-        .sign_enrollment(&workhorse_sk, 2_300, 15_000)
+        .sign_enrollment(&build_1_sk, 2_300, 15_000)
         .unwrap();
     let verified_k3 = registry.enroll(&signed_k3, &signers, 2_300).unwrap();
     assert_eq!(verified_k3.epoch(), 3);
@@ -335,19 +335,19 @@ fn sign_raw_descriptor_for_negative_test(
 
 #[test]
 fn offline_cwcard_base_hpke_seals_and_opens_locally_and_rejects_all_tampering() {
-    let (workhorse_sk, wh_line) = openssh_allowed_signers_line("workhorse", "WORKHORSE", 0x41);
+    let (build_1_sk, wh_line) = openssh_allowed_signers_line("build_1", "BUILD-1", 0x41);
     let signers = SeatSignerDirectory::from_allowed_signers(&wh_line).unwrap();
     let revocations = VerifiedRevocationState::new();
 
     let recipient_secret = RecipientDecryptionKey::generate(
-        "WORKHORSE",
+        "BUILD-1",
         "wh-cwcard-offline-v1",
         1,
         RecipientKeyPurpose::CwcardOfflineBase,
     )
     .unwrap();
     let enrollment = recipient_secret
-        .sign_enrollment(&workhorse_sk, 1_000, 20_000)
+        .sign_enrollment(&build_1_sk, 1_000, 20_000)
         .unwrap();
     let verified_recipient =
         verify_signed_recipient_key(&enrollment, &signers, &revocations, 1_500).unwrap();
@@ -391,7 +391,7 @@ fn offline_cwcard_base_hpke_seals_and_opens_locally_and_rejects_all_tampering() 
 
     // Negative 1: Wrong `RecipientDecryptionKey` (`kid` mismatch or key mismatch) refuses.
     let other_secret = RecipientDecryptionKey::generate(
-        "WORKHORSE",
+        "BUILD-1",
         "wh-cwcard-other",
         1,
         RecipientKeyPurpose::CwcardOfflineBase,
@@ -401,14 +401,14 @@ fn offline_cwcard_base_hpke_seals_and_opens_locally_and_rejects_all_tampering() 
 
     // Negative 2: Purpose confusion (`AcuRecipientPsk` key passed to `seal_cwcard_offline`) refuses.
     let acu_purpose_key = RecipientDecryptionKey::generate(
-        "WORKHORSE",
+        "BUILD-1",
         "wh-acu-psk-only",
         1,
         RecipientKeyPurpose::AcuRecipientPsk,
     )
     .unwrap();
     let acu_enrollment = acu_purpose_key
-        .sign_enrollment(&workhorse_sk, 1_000, 20_000)
+        .sign_enrollment(&build_1_sk, 1_000, 20_000)
         .unwrap();
     let verified_acu_key =
         verify_signed_recipient_key(&acu_enrollment, &signers, &revocations, 1_500).unwrap();
@@ -592,7 +592,7 @@ fn enterprise_acu_gated_x25519_mlkem768_composes_with_allowed_signers_and_legacy
     let dirs: Vec<_> = (0..6).map(|_| mk_dir()).collect();
     let store = |i: usize| CiphertextStore::open(&dirs[i].path().canonicalize().unwrap()).unwrap();
 
-    let (workhorse_sk, wh_line) = openssh_allowed_signers_line("workhorse", "WORKHORSE", 0x51);
+    let (build_1_sk, wh_line) = openssh_allowed_signers_line("build_1", "BUILD-1", 0x51);
     let signers = SeatSignerDirectory::from_allowed_signers(&wh_line).unwrap();
     let mut revocations = VerifiedRevocationState::new();
 
@@ -653,27 +653,27 @@ fn enterprise_acu_gated_x25519_mlkem768_composes_with_allowed_signers_and_legacy
     );
     assert_eq!(gate_base.as_bytes().len(), XWING_PUBLIC_KEY_BYTES);
 
-    // Bind recipient's ACU-gated KEM keys to WORKHORSE's `.chinwag/allowed_signers` Ed25519 seat key!
+    // Bind recipient's ACU-gated KEM keys to BUILD-1's `.chinwag/allowed_signers` Ed25519 seat key!
     let psk_binding = sign_public_key_enrollment(
-        "WORKHORSE",
+        "BUILD-1",
         "wh-acu-psk-e1",
         1,
         RecipientKeyPurpose::AcuRecipientPsk,
         &r_dest.psk,
         1_000,
         5_000,
-        &workhorse_sk,
+        &build_1_sk,
     )
     .unwrap();
     let response_binding = sign_public_key_enrollment(
-        "WORKHORSE",
+        "BUILD-1",
         "wh-acu-resp-e1",
         1,
         RecipientKeyPurpose::AcuRecipientResponseBase,
         &r_dest.response_base,
         1_000,
         5_000,
-        &workhorse_sk,
+        &build_1_sk,
     )
     .unwrap();
 
@@ -706,7 +706,7 @@ fn enterprise_acu_gated_x25519_mlkem768_composes_with_allowed_signers_and_legacy
         allow_recipient: true,
         allow_archive: true,
         repository_id: 42,
-        initiating_instance: "WORKHORSE#acu-pq-instance".into(),
+        initiating_instance: "BUILD-1#acu-pq-instance".into(),
         key_pins_sha256: acu::key_pins_digest(&pins).unwrap(),
         recipient_store_id: [21; 32],
         archive_store_id: [22; 32],
@@ -722,7 +722,7 @@ fn enterprise_acu_gated_x25519_mlkem768_composes_with_allowed_signers_and_legacy
     let delivery_spec = DeliveryProfileSpec {
         version: 1,
         repository_id: 42,
-        initiating_instance: "WORKHORSE#acu-pq-instance".into(),
+        initiating_instance: "BUILD-1#acu-pq-instance".into(),
         recipient: r_dest,
         recipient_psk_binding: Some(serde_json::from_slice(&psk_binding).unwrap()),
         recipient_response_base_binding: Some(serde_json::from_slice(&response_binding).unwrap()),
@@ -731,9 +731,9 @@ fn enterprise_acu_gated_x25519_mlkem768_composes_with_allowed_signers_and_legacy
         acu_gate_base: gate_base,
         acu_signer,
         admission_signer,
-        relay_origin: "https://relay-pq.trycloudflare.com/".into(),
-        admission_origin: "https://admission-pq.trycloudflare.com/".into(),
-        acu_origin: "https://acu-pq.trycloudflare.com/".into(),
+        relay_origin: "https://relay-pq.acme.example/".into(),
+        admission_origin: "https://admission-pq.acme.example/".into(),
+        acu_origin: "https://acu-pq.acme.example/".into(),
         command_profile_sha256: cmd_profile.digest(),
         original_policy_sha256: policy.digest(),
         original_policy_epoch: 1,
@@ -754,13 +754,13 @@ fn enterprise_acu_gated_x25519_mlkem768_composes_with_allowed_signers_and_legacy
             1_005,
         )
         .unwrap();
-    assert_eq!(v_psk.seat(), "WORKHORSE");
-    assert_eq!(v_resp.seat(), "WORKHORSE");
+    assert_eq!(v_psk.seat(), "BUILD-1");
+    assert_eq!(v_resp.seat(), "BUILD-1");
 
     // Persist + verify signed durable storage receipt on X25519-MLKEM768 envelope:
     let runner = RunnerIdentity::generate().unwrap();
     let mut claims = sample_claims();
-    claims.initiating_instance = "WORKHORSE#acu-pq-instance".into();
+    claims.initiating_instance = "BUILD-1#acu-pq-instance".into();
     claims.policy_sha256 = policy.digest();
     let secret_failure = b"sensitive compiler diagnostic sealed under X25519-MLKEM768 + ACU 2-of-3";
     let sealed = runner
@@ -827,11 +827,11 @@ fn enterprise_acu_gated_x25519_mlkem768_composes_with_allowed_signers_and_legacy
 
     // Revoking `wh-acu-psk-e1` causes `DeliveryProfile::verify_recipient_key_bindings` to refuse!
     let rev = sign_revocation_statement(
-        "WORKHORSE",
+        "BUILD-1",
         1,
         &["wh-acu-psk-e1".to_string()],
         1_020,
-        &workhorse_sk,
+        &build_1_sk,
     )
     .unwrap();
     revocations

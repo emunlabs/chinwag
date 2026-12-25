@@ -6,7 +6,7 @@
 //! close deadline is held until this parent observes its original OS child exit.
 use crate::{
     owner_cli,
-    runtime::{RootConfiguration, StudioConfiguration},
+    runtime::{ArchiveAcuConfiguration, RootConfiguration},
 };
 use serde::Serialize;
 use std::{
@@ -24,7 +24,7 @@ use tokio::{
 #[derive(Clone, Copy)]
 pub enum OwnerKind {
     Root,
-    Studio,
+    ArchiveAcu,
 }
 #[derive(Serialize)]
 struct OwnerExit {
@@ -153,11 +153,11 @@ pub async fn run(kind: OwnerKind, config: &Path) -> Result<(), OwnerSupervisorEr
                 c.idle_agent.is_some(),
             )
         }
-        OwnerKind::Studio => (
-            owner_cli::read_public::<StudioConfiguration>(config)
+        OwnerKind::ArchiveAcu => (
+            owner_cli::read_public::<ArchiveAcuConfiguration>(config)
                 .map_err(|_| OwnerSupervisorError::Refused)?
                 .lifetime_seconds,
-            "__ci-owned-studio",
+            "__ci-owned-archive-acu",
             false,
         ),
     };

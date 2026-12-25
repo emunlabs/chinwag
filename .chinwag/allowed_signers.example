@@ -1,0 +1,2 @@
+# Example syntax only. No keys or authority ship here.
+# build@example.test ssh-ed25519 <operator-provided-public-key> chinwag BUILD-1
