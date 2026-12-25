@@ -30,7 +30,7 @@ chinwag-editor-config-private = { path = "../chinwag-editor-config" }
 toml = { version = "=0.8.2", default-features = false, features = ["parse"] }
 chinwag-snapshot-session-private = { path = "../chinwag-snapshot-session" }
 chinwag-snapshot-read-owner-private = { path = "../chinwag-snapshot-read-owner" }
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "1"
 chinwag-history-archive = { path = "../chinwag-history-archive" }
 chinwag-slack-contract = { path = "../chinwag-slack-contract" }
@@ -38,10 +38,16 @@ blake3 = "=1.8.7"
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["alloc", "fast", "zeroize"] }
 sha2 = "=0.10.9"
 subtle = "=2.6.1"
-url = "=2.5.8"
+url = "=2.5.9"
 zeroize = "=1.9.1"
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 tempfile = "3"
 ssh-key = { version = "=0.6.7", default-features = false, features = ["std", "ed25519"] }
 chinwag-test-fixtures = { path = "../chinwag-test-fixtures" }
+bls12_381 = { version = "=0.8.0", features = ["zeroize"] }
+chinwag-acu = { path = "../chinwag-acu" }
+chinwag-ci = { path = "../chinwag-ci" }
+chinwag-claim = { path = "../chinwag-claim" }
+chinwag-seed = { path = "../chinwag-seed" }
+rand_core = { version = "=0.6.4", features = ["getrandom"] }

@@ -13,9 +13,9 @@ blake3 = "=1.8.7"
 chinwag-pqc = { path = "../chinwag-pqc" }
 ed25519-dalek = "=2.2.0"
 hex = "=0.4.3"
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
 subtle = "=2.6.1"
 thiserror.workspace = true
-url = "=2.5.8"
+url = "=2.5.9"
 zeroize.workspace = true
