@@ -69,11 +69,11 @@ cargo run --release -p chinwag-pqc --bin chinwag-pqc-ceremony --locked -- \
   init-root --out-dir "$DEMO_DIR/epoch1" --release-sha256 "$DUMMY_SHA" \
   --seat ALICE:bus_signing --seat BOB:bus_signing
 
-# 2. Verify Epoch 1 offline against the locally trusted root pin (expect CEREMONY_VERIFY_OK)
+# 2. Verify Epoch 1 offline against the locally trusted root pin (omitting --min-epoch enforces the pin's floor; expect CEREMONY_VERIFY_OK)
 cargo run --release -p chinwag-pqc --bin chinwag-pqc-ceremony --locked -- \
   verify-roster --pin "$DEMO_DIR/epoch1/root-trust-pin.json" \
   --roster "$DEMO_DIR/epoch1/offline-roster-epoch1.json" \
-  --release-sha256 "$DUMMY_SHA" --min-epoch 1
+  --release-sha256 "$DUMMY_SHA"
 
 # 3. Rotate forward to Epoch 2 using root-a.sk
 cargo run --release -p chinwag-pqc --bin chinwag-pqc-ceremony --locked -- \
@@ -82,11 +82,12 @@ cargo run --release -p chinwag-pqc --bin chinwag-pqc-ceremony --locked -- \
   --out-roster "$DEMO_DIR/offline-roster-epoch2.json" \
   --epoch 2 --release-sha256 "$DUMMY_SHA"
 
-# 4. Confirm Epoch 1 is refused once your minimum epoch floor is 2 (expect exit 2)
+# 4. Confirm Epoch 1 is refused once your minimum epoch floor is 2 (expected exit code: 2)
 cargo run --release -p chinwag-pqc --bin chinwag-pqc-ceremony --locked -- \
   verify-roster --pin "$DEMO_DIR/epoch1/root-trust-pin.json" \
   --roster "$DEMO_DIR/epoch1/offline-roster-epoch1.json" \
   --release-sha256 "$DUMMY_SHA" --min-epoch 2
+echo "Expected refusal exit code: $?"   # expect 2
 ```
 
 **What `verify-roster` confirms:** it checks one signed roster against one independently trusted root pin, one expected binary SHA-256, and your minimum epoch floor. It does **not** verify individual bus messages or Access Control Unit (ACU) policy history — inspect those records separately with their own verifiers.
@@ -95,7 +96,7 @@ cargo run --release -p chinwag-pqc --bin chinwag-pqc-ceremony --locked -- \
 
 Chinwag’s `v0.2.0` security architecture answers three practical questions without requiring you to trust Emun Labs at verification time:
 
-1. **Who sent it?** An offline `SLH-DSA-SHA2-192s` root key signs a portable roster of daily `ML-DSA-65` operational keys. Every signed message, task claim, CI card, merge-gate quorum approval, and policy receipt carries an `ML-DSA-65` signature you can check offline.
+1. **Who sent it?** An offline `SLH-DSA-SHA2-192s` root key signs a portable roster of daily `ML-DSA-65` operational keys. Every `v4` signed bus message, `chinwag-claim` v2 task claim, `CHWGCE02`/`CWCARD02` CI card, `chinwag-omp` merge-gate approval, and `chinwag-acu` policy receipt carries an `ML-DSA-65` signature you can check offline (eligible legacy-only `Ed25519` messages remain accepted only while `dual-transition` is active).
 2. **Who can read it?** Configured `CHWGHPKE` v3 envelopes seal payloads end-to-end using **`X-Wing` (`0x647a`, default PQ/T hybrid)** or pure **`ML-KEM-768` (`0x0041`, strict pure-PQ)** plus `ChaCha20Poly1305`. Receivers verify sender authentication *before* running key encapsulation mechanism (KEM) decapsulation, and outer `iroh` QUIC/TLS 1.3 connections negotiate `X25519MLKEM768` via `aws-lc-rs`.
 3. **What happened next?** Receipts separate publication, storage, refusal, and task completion. In `chinwag-acu`, dynamic ciphertext-only policy evolution (adding seats, escalating thresholds, revoking keys, or locking an object without re-encrypting the data body — tested across epochs `1→6`) stays live while adding `ML-DSA-65` receipt chains, a pure `ML-KEM-768` non-ACU sidecar, and `CHWGHPKE` v3 share RPC.
 

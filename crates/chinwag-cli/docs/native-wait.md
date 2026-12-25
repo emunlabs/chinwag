@@ -53,29 +53,31 @@ export CHINWAG_PQC_PEER_KEM="/abs/path/to/pqc-peer-kem.v1.json"
 **Important configuration & reload rules:**
 - **Complete variable set required:** Setting only `CHINWAG_PQC_ROOT_PIN` and `CHINWAG_PQC_ROSTER` without `CHINWAG_PQC_SECURITY_POLICY` and `CHINWAG_PQC_SIGN_SEED` fails closed with `incomplete_pqc_configuration` when talking to a PQC daemon.
 - **Policy spelling & legacy alias:** `CHINWAG_PQC_SECURITY_POLICY` accepts hyphenated values (`dual-transition` or `strict-pqc-only`, matching `--bus-security-policy`). The older alias `CHINWAG_BUS_SIG_POLICY` uses underscored values (`dual_transition` or `strict_pqc`); if both are set with conflicting values, the command fails closed with `conflicting PQC policies`.
-- **Separate enrollment authority role:** A `v4` grant requires `chinwag.host.authority.v2` in `.chinwag/bus/enrollments/authority-state.json` and an active `enrollment_authority` signer in the signed roster (separate from `:bus_signing` seats). It does not require legacy `~/.chinwag/signing/owner_ed25519.pub`. The cursor binds the entire signed grant.
+- **Offline root authority vs. operational enrollment authority:** A `v4` grant requires an offline-root-signed `chinwag.host.authority.v2` (`SLH-DSA-SHA2-192s`) in `.chinwag/bus/enrollments/authority-state.json`, while the `HostEnrollmentV4` grant and `WaitReconciliationV2` recovery proofs are signed by an active `ML-DSA-65` `enrollment_authority` signer in the signed roster (separate from `:bus_signing` seats). It does not require legacy `~/.chinwag/signing/owner_ed25519.pub`. The cursor binds the entire signed grant.
 - **Daemon restart vs. wait reload on revocation:** A running `chinwag bus wait` reloads its pin and roster on each scan and again before handoff (a failed reload stops delivery). **By contrast, `chinwag bus daemon` loads its verified roster once at startup.** After rotating a roster to revoke a key and raising `min_roster_epoch`, you **must restart every affected bus daemon** under change control before treating revocation as complete.
 - **Loopback-only local CLI:** `bus wait` communicates only with the local loopback daemon (`127.0.0.1`).
 - **Policy semantics:** `strict-pqc-only` requires `v4` enrollment and `v4`-only `ML-DSA-65` messages. `dual-transition` accepts verified `v4` messages (enforcing `ML-DSA-65` whenever any `v4` field is present) as well as eligible legacy-only (`Ed25519`) enrollments and messages while all `v4` fields are absent.
 
-#### Minimal Annotated `chinwag.host.authority.v2` Example
+#### Exact `chinwag.host.authority.v2` Schema (`#[serde(deny_unknown_fields)]`, Offline `SLH-DSA-SHA2-192s` Root-Signed)
+
+Values below are inert structural placeholders (`crates/chinwag-pqc/src/trust.rs::HostAuthorityV2`):
+
 ```json
 {
   "schema": "chinwag.host.authority.v2",
-  "authority_epoch": 1,
   "min_authority_epoch": 1,
   "revoked_grant_ids": [],
-  "issuer_seat": "OWNER-ENROLL",
-  "issuer_key_id_sha256_hex": "<64-hex-mldsa65-enrollment-authority-key-id>",
-  "issued_at_unix": 1766620800,
-  "expires_at_unix": 1798156800,
-  "signature_mldsa65_b64url": "<base64url-mldsa65-signature>"
+  "revoked_device_key_ids_sha256_hex": [],
+  "issuer_root_pubkey_b64url": "<64-char-b64url-48B-slh-dsa-sha2-192s-root-pk>",
+  "issuer_signature_slh_dsa_192s_b64url": "<b64url-slh-dsa-sha2-192s-root-signature>"
 }
 ```
 
 ---
 
 ## Waiting and Consumption
+
+*(Angle-bracket tokens like `<physical-absolute-repository-path>` below are syntax placeholders — replace them with literal values; do not pass literal `<` or `>` to your shell.)*
 
 ```sh
 chinwag bus wait --repo <physical-absolute-repository-path> \
@@ -124,7 +126,9 @@ Because no host idempotency-lookup adapter is attached automatically, restarting
 
 ### Reconciling a `v4` Delivery
 
-Both `dual-transition` and `strict-pqc-only` require a PQC-signed `chinwag.bus.wait-delivery-decision.v2` proof for a `v4` enrollment (signed by an active `ML-DSA-65` `enrollment_authority` key over the SHA-256 digest of `chinwag-wait-delivery-decision-v2|` followed by compact recursively key-sorted JSON omitting `authorization`). Note: a standalone shell signing subcommand for constructing `wait-delivery-decision.v2` proofs is not yet shipped in this candidate; operators currently produce the `authorization` block via the `chinwag-pqc` library’s `WaitReconciliationV2` signer.
+Both `dual-transition` and `strict-pqc-only` require a PQC-signed `chinwag.bus.wait-delivery-decision.v2` proof for a `v4` enrollment (signed by an active `ML-DSA-65` `enrollment_authority` key over the SHA-256 digest of `chinwag-wait-delivery-decision-v2|` followed by compact recursively key-sorted JSON omitting `authorization`). Note: a standalone shell signing subcommand for constructing `wait-delivery-decision.v2` proofs is not yet shipped in this candidate; operators currently produce the `authorization` block via `chinwag_pqc::trust::WaitReconciliationV2`.
+
+The JSON below is a **historical/inert structural illustration** matching `#[serde(deny_unknown_fields)]` on `Reconciliation`, `Witness` (`id` + `digest`, populated from the original message’s `digest_sha256`), and `WaitReconciliationV2` (`issuer_signature_mldsa65_b64url`). Live verification requires current timestamps (`expires_at_unix >= now` and `grant.enrolled_at_unix <= authorization.issued_at_unix <= now`):
 
 ```json
 {
@@ -134,7 +138,7 @@ Both `dual-transition` and `strict-pqc-only` require a PQC-signed `chinwag.bus.w
   "admission_request_id": "<held-admission-request-id>",
   "expected_cursor_version": 4,
   "original_witnesses": [
-    { "id": "<original-msg-id>", "digest_sha256": "<64-hex-digest>" }
+    { "id": "<original-msg-id>", "digest": "<64-hex-original-digest-sha256>" }
   ],
   "expires_at_unix": 1766707200,
   "outcome": "NEVER_RECEIVED",
@@ -149,7 +153,7 @@ Both `dual-transition` and `strict-pqc-only` require a PQC-signed `chinwag.bus.w
     "reconciled_digest_sha256": "<64-hex-decision-digest>",
     "issued_at_unix": 1766620800,
     "issuer_key_id_sha256_hex": "<64-hex-enrollment-authority-key-id>",
-    "signature_mldsa65_b64url": "<base64url-mldsa65-signature>"
+    "issuer_signature_mldsa65_b64url": "<base64url-mldsa65-signature>"
   }
 }
 ```
