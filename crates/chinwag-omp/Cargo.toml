@@ -1,3 +1,6 @@
+# Copyright 2026 Emun Labs, Inc.
+# 1401 Lavaca St STE 81335, Austin, TX 78701
+# SPDX-License-Identifier: Apache-2.0
 [package]
 name = "chinwag-omp"
 version.workspace = true
@@ -7,6 +10,10 @@ license.workspace = true
 repository.workspace = true
 publish = false
 description = "CHWG-PAT-10 coherence-penalized orthogonal matching pursuit quorum sizer, zero-smalltalk cwcard gate, and fail-closed merge gate. Synchronous, no async or network dependencies."
+
+[features]
+# Classical Ed25519 v1 quorum verifier. Off unless a test build or an explicit opt-in.
+legacy-ed25519-quorum = []
 
 [dependencies]
 base64 = "=0.22.1"

@@ -43,12 +43,20 @@ pub use error::OmpError;
 pub use extractor::{RiskTier, classify_risk_tier, fuse_risk_vector};
 pub use linalg::MIN_BASIS_NORM;
 pub use merge_gate::{
-    AllowedSigners, CwKeyDescriptorV1, KeyPurposeV1, MergeGateInputs, MergeGatePolicy,
-    OmpQuorumManifestV1, OmpQuorumReceiptV1, VerifiedRepoKeysMirrorV1, derive_cwkey1_id,
-    verify_omp_quorum_merge_gate,
+    AllowedSigners, CwKeyDescriptorV1, KeyPurposeV1, MergeGatePolicy, OmpQuorumManifestV1,
+    OmpQuorumReceiptV1, VerifiedRepoKeysMirrorV1, derive_cwkey1_id,
 };
+#[cfg(any(test, feature = "legacy-ed25519-quorum"))]
+pub use merge_gate::{MergeGateInputs, verify_omp_quorum_merge_gate};
 pub use scrutinizer::{AttributionRegime, DeltaD0ExportV1};
 pub use solver::{
     CpOmpConfig, CpOmpRequest, CpOmpSolution, CreditTier, QuorumShape, ResidualProjectionMode,
     SubscriptionWaterfall, SubscriptionWaterfallSeatBudget, solve_cp_omp, solve_nnls_residual,
 };
+
+// The known-answer suite calls the v1 verifier through the public API. `cfg(test)` is set
+// for this crate only when the vectors live here; an integration-test crate would not see it.
+#[cfg(test)]
+extern crate self as chinwag_omp;
+#[cfg(test)]
+mod pat10_vectors;

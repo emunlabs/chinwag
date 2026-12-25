@@ -94,6 +94,9 @@ pub fn ingest(manifest: &Manifest, input: &Path, root: &Path) -> Result<serde_js
     if fs::read_dir(root).map_err(error)?.next().is_some() {
         return Err("dataset root must be empty; archives are immutable".into());
     }
+    // A missing library must fail before any directory or object is created, or the
+    // empty root becomes a partial archive and the next ingest is refused forever.
+    crate::duckdb_ffi::ensure_loaded()?;
     crate::namespace::mkdir_private(&root.join("objects"))?;
     crate::namespace::mkdir_private(&root.join("cache"))?;
     let jsonl_sha256 = digest(canonical.as_bytes());
@@ -193,5 +196,163 @@ impl Archive {
         let event: Event = serde_json::from_str(&row[0]).map_err(error)?;
         self.manifest.approve(&event)?;
         Ok(event)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ingest;
+    use crate::model::{Channel, Role};
+    use crate::{Archive, Event, Manifest, digest};
+    use std::collections::BTreeMap;
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const EVENT_LINE: &str = r#"{"id":"event-1","chat_id":"fixture","timestamp_utc":"2026-12-24T00:00:00Z","role":"assistant","channel":"final","text":"local fixture","evidence":[],"supersedes":null}"#;
+    const EVENT_HASH: &str = "f96e29ebc6e3532f2d153c080fdac63e6ae62c9d8b8174bda66d2cb873b3b6d9";
+    const CASE: &str = "store::tests::missing_duckdb_does_not_write_and_reingest_stays_immutable";
+
+    fn snapshot(root: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut files = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let mut children: Vec<PathBuf> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            children.sort();
+            for path in children {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                if path.is_dir() {
+                    files.push((format!("{rel}/"), Vec::new()));
+                    stack.push(path);
+                } else {
+                    files.push((rel, fs::read(&path).unwrap()));
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    fn paths(scratch: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        (
+            scratch.join("root"),
+            scratch.join("manifest.json"),
+            scratch.join("events.jsonl"),
+        )
+    }
+
+    fn run_case(case: &str, duckdb: &Path, scratch: &Path) -> std::process::Output {
+        Command::new(std::env::current_exe().unwrap())
+            .env("CHINWAG_ARCHIVE_PREFLIGHT", case)
+            .env("CHINWAG_DUCKDB_LIB", duckdb)
+            .env("CHINWAG_ARCHIVE_SCRATCH", scratch)
+            .args(["--exact", CASE])
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn missing_duckdb_does_not_write_and_reingest_stays_immutable() {
+        if let Ok(case) = std::env::var("CHINWAG_ARCHIVE_PREFLIGHT") {
+            let scratch = PathBuf::from(std::env::var("CHINWAG_ARCHIVE_SCRATCH").unwrap());
+            let (root, manifest_path, events_path) = paths(&scratch);
+            let manifest: Manifest =
+                serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+            let result = ingest(&manifest, &events_path, &root);
+            if case == "missing" {
+                let error = result.expect_err("missing DuckDB must fail");
+                assert!(
+                    error.contains("DuckDB") && error.contains("CHINWAG_DUCKDB_LIB"),
+                    "{error}"
+                );
+                assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+                return;
+            }
+            assert_eq!(case, "present");
+            result.expect("DuckDB present must ingest into the same root");
+            let archive = Archive::open(&root).unwrap();
+            let found = archive.search("local fixture", 1).unwrap();
+            assert_eq!(found["results"][0]["id"], "event-1");
+            let event = archive.read_event("event-1").unwrap();
+            assert_eq!(event.text, "local fixture");
+            assert_eq!(event.chat_id, "fixture");
+            let before = snapshot(&root);
+            let again = ingest(&manifest, &events_path, &root).unwrap_err();
+            assert!(again.contains("immutable"), "{again}");
+            assert_eq!(snapshot(&root), before);
+            return;
+        }
+
+        assert_eq!(digest(EVENT_LINE.as_bytes()), EVENT_HASH);
+        let event: Event = serde_json::from_str(EVENT_LINE).unwrap();
+        assert_eq!(event.canonical().unwrap(), EVENT_LINE);
+        assert_eq!(event.role, Role::Assistant);
+        assert_eq!(event.channel, Channel::Final);
+
+        let tmp = PathBuf::from(std::env::var("TMPDIR").expect("TMPDIR"))
+            .canonicalize()
+            .unwrap();
+        let scratch = tmp.join(format!(
+            "archive-preflight-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&scratch).unwrap();
+        let (root, manifest_path, events_path) = paths(&scratch);
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        fs::write(&events_path, format!("{EVENT_LINE}\n")).unwrap();
+        let manifest = Manifest {
+            schema: 1,
+            dataset_id: "fixture".into(),
+            bucket: "chinwag-coordinator-history".into(),
+            account_id: "a9dce15ce0193da7d7f1d5dd3a53022b".into(),
+            coordinator_chat_id: "fixture".into(),
+            approved_events: BTreeMap::from([("event-1".into(), EVENT_HASH.into())]),
+        };
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        let missing = scratch.join("missing-libduckdb");
+        let missing_run = run_case("missing", &missing, &scratch);
+        assert!(
+            missing_run.status.success(),
+            "missing library: {}",
+            String::from_utf8_lossy(&missing_run.stderr)
+        );
+        assert_eq!(
+            fs::read_dir(&root).unwrap().count(),
+            0,
+            "root must stay empty"
+        );
+
+        let duckdb = [
+            "/opt/homebrew/opt/duckdb/lib/libduckdb.dylib",
+            "/opt/homebrew/lib/libduckdb.dylib",
+            "/usr/local/opt/duckdb/lib/libduckdb.dylib",
+            "/usr/local/lib/libduckdb.dylib",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+        .expect("a DuckDB shared library");
+        let present = run_case("present", &duckdb, &scratch);
+        assert!(
+            present.status.success(),
+            "present library: {}",
+            String::from_utf8_lossy(&present.stderr)
+        );
+        assert!(fs::read_dir(&root).unwrap().next().is_some());
+        let _ = fs::remove_dir_all(&scratch);
     }
 }
