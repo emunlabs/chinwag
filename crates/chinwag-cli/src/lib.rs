@@ -37,6 +37,8 @@ pub mod bus_network;
 #[cfg(target_os = "macos")]
 pub mod bus_observation;
 #[cfg(target_os = "macos")]
+pub mod bus_pqc_ingress;
+#[cfg(target_os = "macos")]
 pub mod bus_recovery;
 #[cfg(target_os = "macos")]
 pub mod bus_recovery_run;
@@ -65,6 +67,8 @@ pub mod cursor_import;
 pub mod execution_binding;
 #[cfg(target_os = "macos")]
 pub mod live_coord;
+#[cfg(target_os = "macos")]
+pub mod omp_merge_gate;
 #[cfg(target_os = "macos")]
 pub mod regression_ratchet;
 #[cfg(target_os = "macos")]
@@ -111,6 +115,8 @@ pub mod task_write_journal;
 pub mod task_writer;
 #[cfg(target_os = "macos")]
 pub mod tool_grammar_gate;
+#[cfg(target_os = "macos")]
+mod trust_file;
 #[cfg(target_os = "macos")]
 pub mod ui_delivery2_voice;
 #[cfg(target_os = "macos")]

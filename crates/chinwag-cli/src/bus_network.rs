@@ -2,6 +2,8 @@
 //! processing, task-start, mesh-license or production K2 authority.
 #![forbid(unsafe_code)]
 
+use crate::bus_pqc_ingress::BusSecurityPolicy;
+use chinwag_swarm::transport_pqc::BLIND_PQC_V3_ALPN;
 use chinwag_swarm::{
     relay_policy::RelayPolicy,
     room::RoomClient,
@@ -154,7 +156,7 @@ impl NetworkSelection {
         gate.check_peer(connection.remote_id())
             .map_err(|_| NetworkUnavailable)?;
         if !same_endpoint(connection.remote_id(), self.peer)
-            || connection.alpn() != b"chinwag/bus/1"
+            || !matches!(connection.alpn(), LEGACY_BUS_ALPN | BLIND_PQC_V3_ALPN)
         {
             return Err(NetworkUnavailable);
         }
@@ -208,14 +210,37 @@ pub fn local_publisher_path(connection: &Connection) -> bool {
     })
 }
 
+const LEGACY_BUS_ALPN: &[u8] = b"chinwag/bus/1";
+
+/// Which ALPNs a networked daemon may dial or serve. Under `StrictPqcOnly` this also stops the
+/// legacy forwarder from sending plaintext bus frames.
+fn alpn_permitted(policy: Option<BusSecurityPolicy>, alpn: &[u8]) -> bool {
+    match policy {
+        None => alpn == LEGACY_BUS_ALPN,
+        Some(BusSecurityPolicy::DualTransition) => {
+            alpn == LEGACY_BUS_ALPN || alpn == BLIND_PQC_V3_ALPN
+        }
+        Some(BusSecurityPolicy::StrictPqcOnly) => alpn == BLIND_PQC_V3_ALPN,
+    }
+}
+
 #[derive(Clone)]
 pub struct NativeBusHooks {
     selection: NetworkSelection,
     gate: DaemonPeerGate,
+    policy: Option<BusSecurityPolicy>,
 }
 impl NativeBusHooks {
-    pub fn new(selection: NetworkSelection, gate: DaemonPeerGate) -> Self {
-        Self { selection, gate }
+    pub fn new(
+        selection: NetworkSelection,
+        gate: DaemonPeerGate,
+        policy: Option<BusSecurityPolicy>,
+    ) -> Self {
+        Self {
+            selection,
+            gate,
+            policy,
+        }
     }
 }
 impl std::fmt::Debug for NativeBusHooks {
@@ -234,7 +259,7 @@ impl EndpointHooks for NativeBusHooks {
             TransportAddr::Ip(_) => !self.selection.relay_only,
             _ => false,
         });
-        if alpn == b"chinwag/bus/1"
+        if alpn_permitted(self.policy, alpn)
             && same_endpoint(remote.id, self.selection.peer)
             && !remote.addrs.is_empty()
             && route_allowed
@@ -246,7 +271,7 @@ impl EndpointHooks for NativeBusHooks {
         }
     }
     async fn after_handshake<'a>(&'a self, connection: &'a Connection) -> AfterHandshakeOutcome {
-        if connection.alpn() == b"chinwag/bus/1"
+        if alpn_permitted(self.policy, connection.alpn())
             && (local_publisher_path(connection)
                 || self.selection.remote_path(connection, &self.gate).is_ok())
         {
@@ -265,6 +290,19 @@ mod tests {
     use super::*;
     fn public_id() -> String {
         iroh::SecretKey::generate().public().to_string()
+    }
+    #[test]
+    fn alpn_permission_follows_security_policy() {
+        use BusSecurityPolicy::{DualTransition, StrictPqcOnly};
+        for (policy, legacy, pqc) in [
+            (None, true, false),
+            (Some(DualTransition), true, true),
+            (Some(StrictPqcOnly), false, true),
+        ] {
+            assert_eq!(alpn_permitted(policy, LEGACY_BUS_ALPN), legacy);
+            assert_eq!(alpn_permitted(policy, BLIND_PQC_V3_ALPN), pqc);
+            assert!(!alpn_permitted(policy, b"chinwag/agent-dispatch/1"));
+        }
     }
     #[test]
     fn selected_data_cannot_mint_peer_admission_or_accept_public_relay_fallback() {

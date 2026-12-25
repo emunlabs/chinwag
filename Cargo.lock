@@ -918,6 +918,7 @@ dependencies = [
  "chinwag-history-archive",
  "chinwag-host-process",
  "chinwag-mcp-private-anchored",
+ "chinwag-omp",
  "chinwag-pqc",
  "chinwag-seed",
  "chinwag-signing",
@@ -933,12 +934,14 @@ dependencies = [
  "rand 0.9.5",
  "rand_core 0.6.4",
  "rustix",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "ssh-key",
  "subtle",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "toml",
  "url",
@@ -1018,6 +1021,25 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tower-service",
+ "zeroize",
+]
+
+[[package]]
+name = "chinwag-omp"
+version = "0.0.1"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "ml-dsa",
+ "ryu",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
  "zeroize",
 ]
 
