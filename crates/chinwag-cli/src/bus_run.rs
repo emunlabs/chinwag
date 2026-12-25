@@ -13,6 +13,8 @@
 //! - `CHWG-CONTINUOUS-LOOP-01` & `CHWG-DYNAMIC-TASKS-PARSER-01`: Autonomous 45s governor that
 //!   dynamically parses `[IN_PROGRESS]` and `[READY]` items from `TASKS.md`.
 
+#[path = "bus_pqc_client.rs"]
+mod pqc_client;
 use chinwag_cli::agent_instance::{self, ActorAddress, InstanceError};
 pub use chinwag_cli::bus_federation::BusMessage;
 use chinwag_cli::bus_network::{
@@ -44,6 +46,7 @@ use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, Signature, TransportAddr, Watcher,
     address_lookup::memory::MemoryLookup, endpoint::presets,
 };
+use pqc_client::{LocalPqc, Options as PqcOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -369,8 +372,12 @@ async fn forward_original_pqc_v3(
 /// An operation whose carrier, origin, and (for bus frames) inner signature have all verified.
 #[allow(clippy::large_enum_variant)]
 enum VerifiedPqcOperation {
-    /// `BusForward` or `ReleaseSync`: a bus original ready for the journal.
-    Publish(BusMessage),
+    /// Only a local publish may enter the peer queue.
+    Publish {
+        message: BusMessage,
+        local: bool,
+    },
+    LocalQuery(BusFrame),
     /// The other four operations. No handler applies them yet, so the ACK claims receipt only.
     Receipt(PqcOperationAck),
 }
@@ -385,11 +392,20 @@ fn verify_opened_pqc_operation(
 ) -> Result<VerifiedPqcOperation, &'static str> {
     match envelope.operation {
         ActiveOperationKind::BusForward | ActiveOperationKind::ReleaseSync => {
-            let BusFrame::Federate { mut message } =
-                serde_json::from_slice::<BusFrame>(&envelope.payload)
-                    .map_err(|_| "malformed_inner_federate_frame")?
-            else {
-                return Err("expected_federate_frame");
+            let frame = serde_json::from_slice::<BusFrame>(&envelope.payload)
+                .map_err(|_| "malformed_inner_frame")?;
+            let (mut message, local) = match frame {
+                BusFrame::Federate { message } => (message, false),
+                BusFrame::Publish { message } => (message, true),
+                query
+                    if envelope.operation == ActiveOperationKind::BusForward
+                        && envelope.room_or_topic == pqc_client::QUERY_TOPIC
+                        && envelope.correlation_id
+                            == hex::encode(Sha256::digest(&*envelope.payload)) =>
+                {
+                    return Ok(VerifiedPqcOperation::LocalQuery(query));
+                }
+                _ => return Err("expected_federate_frame"),
             };
             if envelope.room_or_topic != message.room || envelope.correlation_id != message.id {
                 return Err("envelope_metadata_mismatch");
@@ -405,7 +421,7 @@ fn verify_opened_pqc_operation(
             if !message.sig_verified {
                 return Err("bus_v4_signature_rejected");
             }
-            Ok(VerifiedPqcOperation::Publish(message))
+            Ok(VerifiedPqcOperation::Publish { message, local })
         }
         ActiveOperationKind::RoomAdvertisement
         | ActiveOperationKind::ClaimDispatch
@@ -486,7 +502,13 @@ where
         legacy_verify,
     )?;
     let ack = match verified {
-        VerifiedPqcOperation::Publish(message) => {
+        VerifiedPqcOperation::LocalQuery(_) | VerifiedPqcOperation::Publish { local: true, .. } => {
+            return Err("expected_federate_frame");
+        }
+        VerifiedPqcOperation::Publish {
+            message,
+            local: false,
+        } => {
             let (seq, subscribers) = publications
                 .publish(&message, local_tx, None)
                 .map_err(|_| "native_publication_refused")?;
@@ -505,6 +527,7 @@ struct PqcConnectionContext<'a> {
     daemon_ep: &'a str,
     publications: &'a Mutex<NativePublication>,
     local_tx: &'a broadcast::Sender<BusMessage>,
+    peer: Option<&'a tokio::sync::mpsc::Sender<BusMessage>>,
 }
 
 impl PqcConnectionContext<'_> {
@@ -524,7 +547,7 @@ impl PqcConnectionContext<'_> {
         &self,
         conn: &iroh::endpoint::Connection,
         on_journaled: impl FnOnce(&BusMessage, u64) -> Result<(), ()>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<Option<(iroh::endpoint::SendStream, BusFrame)>, &'static str> {
         // Before `accept_bi`: a connection without the hybrid key exchange gets no stream.
         verify_iroh_connection_pq_kx(conn).map_err(|_| PQC_KX_REQUIRED)?;
         let relay_carried = self.admit(conn)?;
@@ -554,20 +577,42 @@ impl PqcConnectionContext<'_> {
             |m| valid_federation_original(self.repo_root, &mut m.clone()),
         )?;
         let ack = match verified {
-            VerifiedPqcOperation::Publish(message) => {
+            VerifiedPqcOperation::LocalQuery(query) => {
+                if !local_publisher_path(conn) {
+                    return Err("pqc_query_not_local");
+                }
+                return Ok(Some((send, query)));
+            }
+            VerifiedPqcOperation::Publish { message, local } => {
+                if local
+                    && (!local_publisher_path(conn)
+                        || message.sender_key_id_mldsa65.as_deref()
+                            != Some(hex::encode(opened.sender_key_id).as_str()))
+                {
+                    return Err("pqc_local_publisher_refused");
+                }
                 let (seq, subscribers) = {
                     let mut ingress = self
                         .publications
                         .lock()
                         .map_err(|_| "native_publication_refused")?;
                     // Taking the lock can block, so check admission again at the write.
-                    self.admit(conn)?;
+                    if self.admit(conn)? != relay_carried || (local && !local_publisher_path(conn))
+                    {
+                        return Err("pqc_path_changed");
+                    }
                     ingress
-                        .publish(&message, self.local_tx, None)
+                        .publish(
+                            &message,
+                            self.local_tx,
+                            if local { self.peer } else { None },
+                        )
                         .map_err(|_| "native_publication_refused")?
                 };
                 on_journaled(&message, seq).map_err(|_| "daemon_state_unavailable")?;
-                self.admit(conn)?;
+                if self.admit(conn)? != relay_carried || (local && !local_publisher_path(conn)) {
+                    return Err("pqc_path_changed");
+                }
                 serde_json::to_vec(&pqc_publication_ack(
                     &message,
                     seq,
@@ -584,7 +629,7 @@ impl PqcConnectionContext<'_> {
             send.stopped().await.map_err(|_| ())
         })
         .await;
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -597,6 +642,7 @@ impl Drop for OwnedBusConnection {
 
 #[derive(Debug, Clone, Copy)]
 enum FederationFailure {
+    PqcRefused,
     PeerUnavailable,
     ConnectDeadline,
     ConnectFailed,
@@ -606,6 +652,7 @@ enum FederationFailure {
 impl FederationFailure {
     fn category(self) -> &'static str {
         match self {
+            Self::PqcRefused => "pqc_forward_refused",
             Self::PeerUnavailable => "peer_unavailable",
             Self::ConnectDeadline => "connect_deadline",
             Self::ConnectFailed => "connect_failed",
@@ -615,42 +662,149 @@ impl FederationFailure {
     }
 }
 
+#[derive(Clone)]
+enum ForwardRoute {
+    Room(NetworkSelection, DaemonPeerGate),
+    // Only discovery is substituted. Both daemons run the normal queue, KX, v3 and ACK paths.
+    #[cfg(test)]
+    Loopback(PathBuf),
+}
+
+impl ForwardRoute {
+    fn address(&self) -> Result<EndpointAddr, FederationFailure> {
+        match self {
+            Self::Room(selection, gate) => selection
+                .current_address(gate)
+                .map_err(|_| FederationFailure::PeerUnavailable),
+            #[cfg(test)]
+            Self::Loopback(root) => {
+                let state = read_daemon_state(root).ok_or(FederationFailure::PeerUnavailable)?;
+                let socket = state
+                    .bound_sockets
+                    .iter()
+                    .filter_map(|s| s.parse::<SocketAddr>().ok())
+                    .find(|s| s.ip().is_loopback())
+                    .ok_or(FederationFailure::PeerUnavailable)?;
+                Ok(EndpointAddr::from_parts(
+                    state
+                        .endpoint_id
+                        .parse()
+                        .map_err(|_| FederationFailure::PeerUnavailable)?,
+                    [TransportAddr::Ip(socket)],
+                ))
+            }
+        }
+    }
+
+    fn path(&self, connection: &iroh::endpoint::Connection) -> Result<PathObservation, ()> {
+        match self {
+            Self::Room(selection, gate) => selection.remote_path(connection, gate).map_err(|_| ()),
+            #[cfg(test)]
+            Self::Loopback(_) => chinwag_cli::bus_network::loopback_path(connection).ok_or(()),
+        }
+    }
+
+    fn configuration(&self) -> (&str, u64) {
+        match self {
+            Self::Room(selection, _) => (selection.configuration_id(), selection.generation()),
+            #[cfg(test)]
+            Self::Loopback(_) => ("loopback", 1),
+        }
+    }
+}
+
 async fn forward_original(
     endpoint: &Endpoint,
-    selection: &NetworkSelection,
-    gate: &DaemonPeerGate,
+    route: &ForwardRoute,
+    root: &Path,
+    pqc: Option<&PqcIngress>,
     message: &BusMessage,
 ) -> Result<(PathObservation, u64), FederationFailure> {
-    let address = selection
-        .current_address(gate)
-        .map_err(|_| FederationFailure::PeerUnavailable)?;
-    let connection = tokio::time::timeout(
-        FEDERATION_CONNECT_TIMEOUT,
-        endpoint.connect(address, BUS_ALPN),
-    )
-    .await
-    .map_err(|_| FederationFailure::ConnectDeadline)?
-    .map_err(|_| FederationFailure::ConnectFailed)?;
+    let mut address = route.address()?;
+    let peer = address.id;
+    if let Some(ingress) = pqc
+        && ingress.policy() == BusSecurityPolicy::StrictPqcOnly
+    {
+        let now = unix_now();
+        let roster = ingress
+            .current_roster(now)
+            .map_err(|_| FederationFailure::PqcRefused)?;
+        chinwag_cli::bus_v4::verify_bus_message_v4_with_roster(
+            message,
+            roster,
+            ingress.policy(),
+            now,
+        )
+        .map_err(|_| FederationFailure::PqcRefused)?;
+    }
+    let recipient = pqc
+        .map(|ingress| ingress.outbound_key(root, peer, unix_now()))
+        .transpose()
+        .map_err(|_| FederationFailure::PqcRefused)?
+        .flatten();
+    let alpn = if recipient.is_some() {
+        // An ordinary iroh relay cannot countersign K2 inside an encrypted QUIC stream.
+        // Only dial the selected peer's signed IP candidates for a direct K1 frame.
+        address.addrs.retain(|a| matches!(a, TransportAddr::Ip(_)));
+        if address.addrs.is_empty() {
+            return Err(FederationFailure::PqcRefused);
+        }
+        BLIND_PQC_V3_ALPN
+    } else {
+        BUS_ALPN
+    };
+    let connection =
+        tokio::time::timeout(FEDERATION_CONNECT_TIMEOUT, endpoint.connect(address, alpn))
+            .await
+            .map_err(|_| FederationFailure::ConnectDeadline)?
+            .map_err(|_| FederationFailure::ConnectFailed)?;
     let result = tokio::time::timeout(Duration::from_secs(5), async {
-        selection.remote_path(&connection, gate).map_err(|_| ())?;
-        let (mut send, mut recv) = connection.open_bi().await.map_err(|_| ())?;
-        let payload = serde_json::to_vec(&BusFrame::Federate {
-            message: message.clone(),
-        })
-        .map_err(|_| ())?;
-        if payload.len() > MAX_FRAME_BYTES {
+        if connection.remote_id() != peer || connection.alpn() != alpn {
             return Err(());
         }
-        gate.check_peer(connection.remote_id()).map_err(|_| ())?;
+        let path = route.path(&connection)?;
+        let frame = BusFrame::Federate {
+            message: message.clone(),
+        };
+        // A descriptor may expire or rotate during the dial. Recheck before sealing,
+        // and never switch carriers after a connection attempt.
+        let current = pqc
+            .map(|ingress| ingress.outbound_key(root, peer, unix_now()))
+            .transpose()
+            .map_err(|_| ())?
+            .flatten();
+        if current.is_some() != recipient.is_some() {
+            return Err(());
+        }
+        let payload = if let Some((seed, key)) = current {
+            verify_iroh_connection_pq_kx(&connection).map_err(|_| ())?;
+            // Direct K1 frames cannot stand in for a relay countersignature.
+            if path.selected_transport != "direct" {
+                return Err(());
+            }
+            pqc_client::seal_frame(root, peer, seed, &key, &frame).map_err(|_| ())?
+        } else {
+            let bytes = serde_json::to_vec(&frame).map_err(|_| ())?;
+            if bytes.len() > MAX_FRAME_BYTES {
+                return Err(());
+            }
+            bytes
+        };
+        let (mut send, mut recv) = connection.open_bi().await.map_err(|_| ())?;
+        if route.path(&connection)?.selected_transport != path.selected_transport {
+            return Err(());
+        }
         send.write_all(&payload).await.map_err(|_| ())?;
         send.finish().map_err(|_| ())?;
         let bytes = recv.read_to_end(MAX_FRAME_BYTES).await.map_err(|_| ())?;
         let ack: FederationAck = serde_json::from_slice(&bytes).map_err(|_| ())?;
         let publication = &ack.publication;
-        if !valid_remote_publication_ack(selection.peer(), message, &ack) {
+        if !valid_remote_publication_ack(peer, message, &ack)
+            || (alpn == BLIND_PQC_V3_ALPN && publication.transport != PQC_V3_TRANSPORT_LABEL)
+        {
             return Err(());
         }
-        let path = selection.remote_path(&connection, gate).map_err(|_| ())?;
+        let path = route.path(&connection)?;
         Ok((path, publication.seq))
     })
     .await
@@ -987,7 +1141,17 @@ fn read_all_messages_unlocked(repo_root: &Path, trust: &JournalTrust) -> Vec<Bus
             msg.sig_verified = trust.accepts(&msg, unix_now(), |m| {
                 verify_detached_bus_signature(repo_root, &mut m.clone())
             });
-            out.push(msg);
+            if msg.sig_verified
+                || !matches!(
+                    trust,
+                    JournalTrust::Pqc {
+                        policy: BusSecurityPolicy::StrictPqcOnly,
+                        ..
+                    }
+                )
+            {
+                out.push(msg);
+            }
         }
     }
     out
@@ -1152,6 +1316,12 @@ fn is_zombie_or_gone_process(pid: u32) -> bool {
 }
 
 fn is_live_positive_daemon_pid(pid: u32) -> bool {
+    // A daemon running inside this test process is alive by construction. External
+    // process inspection can be unavailable in a sandboxed test runner.
+    #[cfg(test)]
+    if pid == std::process::id() {
+        return true;
+    }
     let Ok(raw_pid) = i32::try_from(pid) else {
         return false;
     };
@@ -1348,10 +1518,20 @@ fn valid_publication_ack(daemon: &DaemonState, message: &BusMessage, ack: &BusAc
         )
 }
 
+#[cfg(test)]
 async fn publish_over_iroh_quic(
     daemon: &DaemonState,
     actor_secret: SecretKey,
     msg: &BusMessage,
+) -> Result<BusAck, String> {
+    publish_configured(daemon, actor_secret, msg, None).await
+}
+
+async fn publish_configured(
+    daemon: &DaemonState,
+    actor_secret: SecretKey,
+    msg: &BusMessage,
+    pqc: Option<&LocalPqc>,
 ) -> Result<BusAck, String> {
     let bytes = exchange_local_frame(
         daemon,
@@ -1359,14 +1539,37 @@ async fn publish_over_iroh_quic(
         &BusFrame::Publish {
             message: msg.clone(),
         },
-        false,
+        pqc.is_some(),
+        pqc,
     )
     .await?;
+    if pqc.is_some() {
+        let ack: FederationAck = serde_json::from_slice(&bytes).map_err(|_| "invalid PQC ACK")?;
+        let peer = daemon
+            .endpoint_id
+            .parse()
+            .map_err(|_| "invalid daemon id")?;
+        if ack.publication.transport != PQC_V3_TRANSPORT_LABEL
+            || !valid_remote_publication_ack(peer, msg, &ack)
+        {
+            return Err("PQC ACK mismatch".into());
+        }
+        return Ok(ack.publication);
+    }
     serde_json::from_slice::<BusAck>(&bytes).map_err(|_| "invalid ACK".to_owned())
 }
 
+#[cfg(test)]
 async fn query_local_daemon(daemon: &DaemonState, frame: &BusFrame) -> Result<Value, String> {
-    let bytes = exchange_local_frame(daemon, SecretKey::generate(), frame, true).await?;
+    query_configured(daemon, frame, None).await
+}
+
+async fn query_configured(
+    daemon: &DaemonState,
+    frame: &BusFrame,
+    pqc: Option<&LocalPqc>,
+) -> Result<Value, String> {
+    let bytes = exchange_local_frame(daemon, SecretKey::generate(), frame, true, pqc).await?;
     let value: Value =
         serde_json::from_slice(&bytes).map_err(|_| "invalid local observation".to_owned())?;
     if value["daemon_endpoint_id"].as_str() != Some(daemon.endpoint_id.as_str()) {
@@ -1452,6 +1655,7 @@ async fn exchange_local_frame(
     actor_secret: SecretKey,
     frame: &BusFrame,
     loopback_only: bool,
+    pqc: Option<&LocalPqc>,
 ) -> Result<Vec<u8>, String> {
     let daemon_id: EndpointId = daemon
         .endpoint_id
@@ -1488,6 +1692,12 @@ async fn exchange_local_frame(
     let addr = EndpointAddr::from_parts(daemon_id, [TransportAddr::Ip(sock)]);
     lookup.set_endpoint_info(addr.clone());
 
+    let alpn = if let Some(client) = pqc {
+        client.recipient(daemon_id)?;
+        BLIND_PQC_V3_ALPN
+    } else {
+        BUS_ALPN
+    };
     let client = bind_bus_endpoint(actor_secret, 0, lookup).await?;
     let timeout = match frame {
         BusFrame::JournalChanged { timeout_secs, .. } => timeout_secs.saturating_add(8).min(3608),
@@ -1495,19 +1705,30 @@ async fn exchange_local_frame(
     };
     let result = tokio::time::timeout(Duration::from_secs(timeout), async {
         let connection = client
-            .connect(addr, BUS_ALPN)
+            .connect(addr, alpn)
             .await
             .map_err(|_| "iroh QUIC connect failed".to_owned())?;
         let result = async {
+            if connection.remote_id() != daemon_id || connection.alpn() != alpn {
+                return Err("daemon mismatch".into());
+            }
+            let payload = if let Some(local) = pqc {
+                verify_iroh_connection_pq_kx(&connection).map_err(|_| PQC_KX_REQUIRED)?;
+                if !local_publisher_path(&connection) {
+                    return Err("non-local PQC path".into());
+                }
+                local.seal(daemon_id, frame)?
+            } else {
+                let bytes = serde_json::to_vec(frame).map_err(|_| "frame serialization failed")?;
+                if bytes.len() > MAX_FRAME_BYTES {
+                    return Err("frame exceeds bound".into());
+                }
+                bytes
+            };
             let (mut send, mut recv) = connection
                 .open_bi()
                 .await
                 .map_err(|_| "open_bi failed".to_owned())?;
-            let payload =
-                serde_json::to_vec(frame).map_err(|_| "frame serialization failed".to_owned())?;
-            if payload.len() > MAX_FRAME_BYTES {
-                return Err("frame exceeds bound".to_owned());
-            }
             send.write_all(&payload)
                 .await
                 .map_err(|_| "frame write failed".to_owned())?;
@@ -2189,6 +2410,7 @@ fn process_release_daemon_event(
     repo_root: &Path,
     endpoint_id: &str,
     has_network: bool,
+    pqc: Option<&PqcIngress>,
     forward_tx: &tokio::sync::mpsc::Sender<BusMessage>,
     publications: &Mutex<NativePublication>,
     tx: &broadcast::Sender<BusMessage>,
@@ -2220,6 +2442,10 @@ fn process_release_daemon_event(
                 let _ = stdout.flush();
                 if let Some(mut receipt) = receipt_message.map(|b| *b)
                     && verify_detached_bus_signature(repo_root, &mut receipt)
+                    && pqc.is_none_or(|p| {
+                        p.sign_local_install_receipt(&mut receipt, unix_now())
+                            .is_ok()
+                    })
                 {
                     let peer = if has_network { Some(forward_tx) } else { None };
                     if let Ok(mut ingress) = publications.lock()
@@ -2277,6 +2503,7 @@ fn process_release_daemon_event(
                                 endpoint_id,
                             )
                             && verify_detached_bus_signature(repo_root, &mut receipt)
+                    && pqc.is_none_or(|p|p.sign_local_install_receipt(&mut receipt,unix_now()).is_ok())
                         {
                             let peer = if has_network { Some(forward_tx) } else { None };
                             if let Ok(mut ingress) = publications.lock()
@@ -2637,6 +2864,7 @@ async fn run_daemon_loop_inner(
         shutdown,
         controlled_local_driver,
         None,
+        None,
     )
     .await
     {
@@ -2659,6 +2887,7 @@ async fn run_daemon_loop_reexecable(
     shutdown: impl std::future::Future<Output = ()>,
     controlled_local_driver: Option<RoomOwnerFuture<'static>>,
     pqc: Option<Arc<PqcIngress>>,
+    #[cfg(test)] loopback_peer: Option<PathBuf>,
 ) -> DaemonOutcome {
     // This private seam exercises responsiveness under a pending owner. It
     // cannot replace the real owner or create authority on a networked daemon.
@@ -2760,15 +2989,31 @@ async fn run_daemon_loop_reexecable(
                 return DaemonOutcome::Exit(1);
             }
         };
-        let addresses = if selection.relay_only() {
-            Vec::new()
-        } else {
-            endpoint
-                .bound_sockets()
-                .into_iter()
-                .filter(|socket| !socket.ip().is_unspecified() && !socket.ip().is_loopback())
-                .collect()
-        };
+        let addresses =
+            if selection.relay_only() {
+                Vec::new()
+            } else {
+                let sockets = endpoint.bound_sockets();
+                let mut addresses: Vec<_> = sockets
+                    .iter()
+                    .copied()
+                    .filter(|socket| !socket.ip().is_unspecified() && !socket.ip().is_loopback())
+                    .collect();
+                // A wildcard socket is a bind address, never a dialable room candidate.
+                // Use the actual ephemeral IPv4 port for the direct PQC rehearsal.
+                if pqc.is_some()
+                    && let Some(bound) = sockets
+                        .iter()
+                        .find(|s| s.is_ipv4() && s.ip().is_unspecified())
+                {
+                    addresses.extend(discover_non_loopback_ipv4().into_iter().filter_map(|ip| {
+                        ip.parse().ok().map(|ip| SocketAddr::new(ip, bound.port()))
+                    }));
+                    addresses.sort_unstable();
+                    addresses.dedup();
+                }
+                addresses
+            };
         match client
             .open_daemon(
                 &identity,
@@ -2808,6 +3053,13 @@ async fn run_daemon_loop_reexecable(
         None
     };
 
+    if let Some(ingress) = &pqc
+        && let Err(reason) = ingress.publish_descriptor(&repo_root, endpoint.id(), unix_now())
+    {
+        let _ = writeln!(stdout, "chinwag bus daemon HELD: {reason}");
+        endpoint.close().await;
+        return DaemonOutcome::Exit(1);
+    }
     let endpoint_id = endpoint.id().to_string();
     let actual_sockets = endpoint.bound_sockets();
     let actual_port = actual_sockets.first().map(|s| s.port()).unwrap_or(port);
@@ -2899,7 +3151,7 @@ async fn run_daemon_loop_reexecable(
         repo_root.display()
     );
     if let Some(pqc) = &pqc {
-        // Senders need this public key to seal to the daemon. Nothing distributes it yet.
+        // Public diagnostic only. Senders verify the signed descriptor independently.
         let recipient = pqc.recipient_public_key();
         let _ = writeln!(
             stdout,
@@ -2924,6 +3176,12 @@ async fn run_daemon_loop_reexecable(
     // No consumer has subscribed through this daemon path. Keeping an unread
     // internal receiver would inflate subscribers_notified without delivery.
     drop(unused_receiver);
+    let route = network
+        .clone()
+        .map(|(selection, gate)| ForwardRoute::Room(selection, gate));
+    #[cfg(test)]
+    let route = route.or_else(|| loopback_peer.map(ForwardRoute::Loopback));
+    let has_peer = route.is_some();
     let (forward_tx, mut forward_rx) = tokio::sync::mpsc::channel::<BusMessage>(128);
     let incoming_slots = Arc::new(tokio::sync::Semaphore::new(32));
     let mut handlers = tokio::task::JoinSet::new();
@@ -3109,7 +3367,8 @@ async fn run_daemon_loop_reexecable(
                     stdout,
                     &repo_root,
                     &endpoint_id,
-                    network.is_some(),
+                    has_peer,
+                    pqc.as_deref(),
                     &forward_tx,
                     &publications,
                     &tx,
@@ -3195,12 +3454,14 @@ async fn run_daemon_loop_reexecable(
                     ReexecPrepStepOutcome::StayOnlineDisarmed => {}
                 }
             }
-            original = forward_rx.recv(), if network.is_some() && forwards.is_empty() => {
-                if let (Some(message), Some((selection, gate))) = (original, &network) {
+            original = forward_rx.recv(), if has_peer && forwards.is_empty() => {
+                if let (Some(message), Some(route)) = (original, route.clone()) {
                     forwarding_original = Some((message.id.clone(), message.digest_sha256.clone()));
-                    let endpoint = endpoint.clone(); let selection = selection.clone(); let gate = gate.clone();
+                    let endpoint = endpoint.clone();
+                    let pqc = pqc.clone();
+                    let root = repo_root.clone();
                     forwards.spawn(async move {
-                        let result = forward_original(&endpoint, &selection, &gate, &message).await;
+                        let result = forward_original(&endpoint, &route, &root, pqc.as_deref(), &message).await;
                         (message, result)
                     });
                 }
@@ -3216,11 +3477,12 @@ async fn run_daemon_loop_reexecable(
                     let digest = &message.digest_sha256;
                     let outcome = match &result {
                         Ok((path, seq)) => {
-                            let Some((selection, _)) = &network else { continue; };
+                            let Some(route) = &route else { continue; };
+                            let (configuration, generation) = route.configuration();
                             FederationObservation::RemoteJournalAcknowledged { receipt: RemotePublication {
                                 peer_endpoint_id: path.peer_endpoint_id.clone(), remote_sequence: *seq,
-                                room: message.room.clone(), configuration_id: selection.configuration_id().into(),
-                                configuration_generation: selection.generation(), acknowledged_at_unix: unix_now(),
+                                room: message.room.clone(), configuration_id: configuration.into(),
+                                configuration_generation: generation, acknowledged_at_unix: unix_now(),
                                 selected_transport: path.selected_transport.into(), remote_address: path.remote_address.clone(),
                             } }
                         }
@@ -3320,7 +3582,9 @@ async fn run_daemon_loop_reexecable(
                     };
                     let owned_connection = OwnedBusConnection(conn);
                     let conn = &owned_connection.0;
-                    if conn.alpn() == BLIND_PQC_V3_ALPN && let Some(pqc) = &pqc {
+                    #[cfg(test)]
+                    pqc_daemon_tests::observe_alpn(conn.alpn());
+                    let (mut send, frame) = if conn.alpn() == BLIND_PQC_V3_ALPN && let Some(pqc) = &pqc {
                         let context = PqcConnectionContext {
                             pqc,
                             network: network.as_ref(),
@@ -3328,6 +3592,7 @@ async fn run_daemon_loop_reexecable(
                             daemon_ep: &daemon_ep,
                             publications: &publications,
                             local_tx: &tx_clone,
+                            peer: has_peer.then_some(&peer_queue),
                         };
                         let served = context.serve(conn, |message, seq| {
                             let update = state_clone.lock().map_err(|_| ()).and_then(|mut guard| {
@@ -3352,37 +3617,48 @@ async fn run_daemon_loop_reexecable(
                             }
                             Ok(())
                         }).await;
-                        if let Err(reason) = served {
-                            eprintln!("{}", json!({"event":"native_pqc_frame_refused", "reason":reason}));
-                            // Peers learn the exact reason only for the handshake check. Frame
-                            // failures look alike so they cannot be used to probe the verifier.
-                            let wire_reason = if reason == PQC_KX_REQUIRED { reason } else { "pqc_frame_refused" };
-                            conn.close(0x403u32.into(), wire_reason.as_bytes());
+                        match served {
+                            Ok(None) => return,
+                            Ok(Some(query)) => query,
+                            Err(reason) => {
+                                eprintln!("{}", json!({"event":"native_pqc_frame_refused", "reason":reason}));
+                                // Peers learn the exact reason only for the handshake check. Frame
+                                // failures look alike so they cannot be used to probe the verifier.
+                                let wire_reason = if reason == PQC_KX_REQUIRED { reason } else { "pqc_frame_refused" };
+                                conn.close(0x403u32.into(), wire_reason.as_bytes());
+                                return;
+                            }
                         }
-                        return;
-                    }
-                    // Decided from the ALPN alone, before any stream is accepted or read.
-                    if conn.alpn() != BUS_ALPN {
-                        conn.close(0x403u32.into(), b"wrong_bus_alpn");
-                        return;
-                    }
-                    if pqc.as_ref().is_some_and(|pqc| pqc.policy() == BusSecurityPolicy::StrictPqcOnly) {
-                        conn.close(0x403u32.into(), b"legacy_bus_refused_strict_pqc");
-                        return;
-                    }
-                    let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await else {
-                        return;
+                    } else {
+                        // Decided from the ALPN alone, before any stream is accepted or read.
+                        if conn.alpn() != BUS_ALPN {
+                            conn.close(0x403u32.into(), b"wrong_bus_alpn");
+                            return;
+                        }
+                        if pqc.as_ref().is_some_and(|pqc| pqc.policy() == BusSecurityPolicy::StrictPqcOnly) {
+                            conn.close(0x403u32.into(), b"legacy_bus_refused_strict_pqc");
+                            return;
+                        }
+                        let Ok(Ok((send, mut recv))) = tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await else {
+                            return;
+                        };
+                        let Ok(Ok(bytes)) = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            recv.read_to_end(MAX_FRAME_BYTES),
+                        ).await else {
+                            return;
+                        };
+                        let Ok(frame) = serde_json::from_slice::<BusFrame>(&bytes) else {
+                            conn.close(0x403u32.into(), b"bus_frame_refused");
+                            return;
+                        };
+                        (send, frame)
                     };
-                    let Ok(Ok(bytes)) = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        recv.read_to_end(MAX_FRAME_BYTES),
-                    ).await else {
-                        return;
-                    };
-                    let (mut message, federated) = match serde_json::from_slice::<BusFrame>(&bytes) {
-                        Ok(BusFrame::Publish { message }) => (message, false),
-                        Ok(BusFrame::Federate { message }) => (message, true),
-                        Ok(BusFrame::FederationReceipt { original_id, original_digest_sha256 }) => {
+                    // Both authenticated PQC and legacy observations use the same local-only handler.
+                    let (mut message, federated) = match frame {
+                        BusFrame::Publish { message } => (message, false),
+                        BusFrame::Federate { message } => (message, true),
+                        BusFrame::FederationReceipt { original_id, original_digest_sha256 } => {
                             if !local_publisher_path(conn) || !valid_receipt_query(&original_id, &original_digest_sha256) {
                                 conn.close(0x403u32.into(), b"local_query_refused"); return;
                             }
@@ -3395,7 +3671,7 @@ async fn run_daemon_loop_reexecable(
                                 "work_started":"UNKNOWN", "automatic_retry":false});
                             send_local_observation(&mut send, response).await; return;
                         }
-                        Ok(BusFrame::NetworkPosture) => {
+                        BusFrame::NetworkPosture => {
                             if !local_publisher_path(conn) { conn.close(0x403u32.into(), b"local_query_refused"); return; }
                             let posture = network.as_ref().map(|(selection, gate)| selection.posture(gate))
                                 .unwrap_or_else(|| json!({"mode":"LEGACY_LOCAL_ONLY"}));
@@ -3405,7 +3681,7 @@ async fn run_daemon_loop_reexecable(
                                 "processing":"UNKNOWN", "work_started":"UNKNOWN"});
                             send_local_observation(&mut send, response).await; return;
                         }
-                        Ok(BusFrame::JournalSubscribe { subscription_id, timeout_secs }) => {
+                        BusFrame::JournalSubscribe { subscription_id, timeout_secs } => {
                             if !local_publisher_path(conn) || !(1..=3600).contains(&timeout_secs) {
                                 conn.close(0x403u32.into(), b"local_wait_refused"); return;
                             }
@@ -3416,14 +3692,14 @@ async fn run_daemon_loop_reexecable(
                                 "daemon_endpoint_id":daemon_ep,"subscription_id":subscription_id,"subscribed":subscribed})).await;
                             return;
                         }
-                        Ok(BusFrame::JournalUnsubscribe { subscription_id }) => {
+                        BusFrame::JournalUnsubscribe { subscription_id } => {
                             if !local_publisher_path(conn) { conn.close(0x403u32.into(), b"local_wait_refused"); return; }
                             if let Ok(mut table) = subscriptions.lock() { table.cancel(&subscription_id); }
                             send_local_observation(&mut send, json!({"schema":"chinwag.bus.journal-subscription.v1",
                                 "daemon_endpoint_id":daemon_ep,"subscription_id":subscription_id,"cancelled":true})).await;
                             return;
                         }
-                        Ok(BusFrame::JournalChanged { observed_len, observed_inode, timeout_secs, subscription_id }) => {
+                        BusFrame::JournalChanged { observed_len, observed_inode, timeout_secs, subscription_id } => {
                             if !local_publisher_path(conn) || !(1..=3600).contains(&timeout_secs) {
                                 conn.close(0x403u32.into(), b"local_wait_refused"); return;
                             }
@@ -3559,7 +3835,8 @@ async fn run_daemon_loop_reexecable(
                 stdout,
                 &repo_root,
                 &endpoint_id,
-                network.is_some(),
+                has_peer,
+                pqc.as_deref(),
                 &forward_tx,
                 &publications,
                 &tx,
@@ -3642,6 +3919,18 @@ pub fn send_bus_message_sync(
     task_id: Option<String>,
     body: &str,
 ) -> Result<(BusMessage, BusAck), InstanceError> {
+    send_with_options(repo_root, from, room, to, task_id, body, &PqcOptions::new())
+}
+
+fn send_with_options(
+    repo_root: &Path,
+    from: &str,
+    room: &str,
+    to: Option<String>,
+    task_id: Option<String>,
+    body: &str,
+    flags: &PqcOptions,
+) -> Result<(BusMessage, BusAck), InstanceError> {
     let address = ActorAddress::parse(from)?.require_instance()?;
     let (sender, sender_cast) = normalize_actor(&address.to_string())?;
     let to = to
@@ -3656,9 +3945,15 @@ pub fn send_bus_message_sync(
         })
         .transpose()?;
     let room_norm = normalize_room(room);
-    let signing_secret = actor_signing_secret(&sender)?;
-    let transport_secret = actor_transport_secret(&sender);
-    let sender_endpoint_id = signing_secret.public().to_string();
+    let pqc =
+        LocalPqc::load(repo_root, flags).map_err(|_| InstanceError::SigningIdentityUnavailable)?;
+    let transport_secret = SecretKey::generate();
+    let (sender_endpoint_id, legacy) = if let Some(client) = &pqc {
+        (client.sender_id(), None)
+    } else {
+        let secret = actor_signing_secret(&sender)?;
+        (secret.public().to_string(), Some(secret))
+    };
     let ts_unix = unix_now();
     let ts_iso = iso_now();
     let digest = compute_message_digest(
@@ -3692,17 +3987,22 @@ pub fn send_bus_message_sync(
         signature_mldsa65_b64url: None,
         sig_verified: false,
     };
-    sign_bus_message(&mut msg, &signing_secret);
+    if let Some(client) = &pqc {
+        client.sign(&mut msg)?;
+    } else if let Some(secret) = legacy {
+        sign_bus_message(&mut msg, &secret);
+    }
     let explicit_route = std::env::var_os("CHINWAG_BUS_ADDR").is_some()
         || std::env::var_os("CHINWAG_BUS_ENDPOINT_ID").is_some();
     let daemon =
         read_daemon_state_strict(repo_root).map_err(|_| InstanceError::PublicationRejected)?;
-    publish_prebuilt_bus_message_sync_over_resolved_route(
+    publish_configured_message(
         repo_root,
         msg,
         transport_secret,
         daemon,
         explicit_route,
+        pqc.as_ref(),
     )
 }
 
@@ -3822,12 +4122,34 @@ fn resolve_release_publish_daemon_route_with_env(
 
 fn publish_prebuilt_bus_message_sync_over_resolved_route(
     repo_root: &Path,
-    mut msg: BusMessage,
+    msg: BusMessage,
     transport_secret: SecretKey,
     daemon: Option<DaemonState>,
     explicit_route: bool,
 ) -> Result<(BusMessage, BusAck), InstanceError> {
-    if !verify_detached_bus_signature(repo_root, &mut msg) {
+    let pqc = LocalPqc::load(repo_root, &PqcOptions::new())
+        .map_err(|_| InstanceError::SigningIdentityUnavailable)?;
+    publish_configured_message(
+        repo_root,
+        msg,
+        transport_secret,
+        daemon,
+        explicit_route,
+        pqc.as_ref(),
+    )
+}
+
+fn publish_configured_message(
+    repo_root: &Path,
+    mut msg: BusMessage,
+    transport_secret: SecretKey,
+    daemon: Option<DaemonState>,
+    explicit_route: bool,
+    pqc: Option<&LocalPqc>,
+) -> Result<(BusMessage, BusAck), InstanceError> {
+    if let Some(client) = pqc {
+        client.prepare_original(&mut msg)?;
+    } else if !verify_detached_bus_signature(repo_root, &mut msg) {
         return Err(InstanceError::SigningIdentityUnavailable);
     }
 
@@ -3836,13 +4158,13 @@ fn publish_prebuilt_bus_message_sync_over_resolved_route(
     complete_publication(
         msg,
         daemon.as_ref(),
-        explicit_route,
+        explicit_route || pqc.is_some(),
         |daemon, msg| {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|_| "local transport runtime unavailable".to_owned())?;
-            rt.block_on(publish_over_iroh_quic(daemon, transport_secret, msg))
+            rt.block_on(publish_configured(daemon, transport_secret, msg, pqc))
         },
         |msg| {
             let fallback_daemon_endpoint_id = load_or_create_daemon_secret(repo_root)
@@ -3879,6 +4201,10 @@ fn print_bus_help(stdout: &mut dyn Write) -> u8 {
   chinwag bus daemon [--port <44330>] [--repo <path>] [--no-governors] [--no-release-sync]
   chinwag bus daemon --bus-security-policy <dual-transition|strict-pqc-only> --pqc-root-pin <ABS_JSON>
     --pqc-roster <ABS_JSON> --pqc-kem-seed <ABS_0600_FILE> [--pqc-relay-k2-pub <ABS_B64URL_FILE>]
+    [--pqc-kem-suite <xwing-0x647a|ml-kem-768>] [--pqc-sign-seed <ABS_0600_FILE>] [--pqc-peer-kem-dir <ABS_DIR>]
+  PQC send, receipt and network-status accept --bus-security-policy, --pqc-root-pin, --pqc-roster,
+    --pqc-sign-seed and optional --pqc-peer-kem <ABS_JSON>. For wait use CHINWAG_PQC_SECURITY_POLICY,
+    CHINWAG_PQC_ROOT_PIN, CHINWAG_PQC_ROSTER, CHINWAG_PQC_SIGN_SEED and optional CHINWAG_PQC_PEER_KEM.
   chinwag bus daemon --network-room-origin <HTTPS> --network-coordinator <PUBLIC-ID> --network-peer <PUBLIC-ID>
     --relay-origin <HTTPS> --expected-relay-origin <HTTPS> --network-configuration <ID> --network-generation <U64> [--relay-only]
   chinwag bus send --from <SEAT#INSTANCE> [--room <ROOM>] [--to <ADDRESS,...>] [--task <TASK-ID>] [--json] --message <BODY>
@@ -3960,28 +4286,38 @@ pub(crate) fn invoke_admitted_bus_task(
 
 #[derive(Default)]
 struct NativeWaitSubscription {
-    active: std::cell::RefCell<Option<(DaemonState, String)>>,
+    active: std::cell::RefCell<Option<(DaemonState, String, Option<LocalPqc>)>>,
 }
-fn wait_query(daemon: &DaemonState, frame: &BusFrame) -> Result<Value, String> {
+fn wait_query(
+    daemon: &DaemonState,
+    pqc: Option<&LocalPqc>,
+    frame: &BusFrame,
+) -> Result<Value, String> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| "WAKE_UNSUPPORTED")?;
-    rt.block_on(query_local_daemon(daemon, frame))
+    rt.block_on(query_configured(daemon, frame, pqc))
         .map_err(|e| format!("WAKE_HOST_OFFLINE_OR_UNSUPPORTED: {e}"))
 }
 impl NativeWaitSubscription {
     fn cancel(&self) {
-        if let Some((daemon, subscription_id)) = self.active.borrow_mut().take() {
-            let _ = wait_query(&daemon, &BusFrame::JournalUnsubscribe { subscription_id });
+        if let Some((daemon, subscription_id, pqc)) = self.active.borrow_mut().take() {
+            let _ = wait_query(
+                &daemon,
+                pqc.as_ref(),
+                &BusFrame::JournalUnsubscribe { subscription_id },
+            );
         }
     }
     fn register(&self, repo: &Path, timeout_secs: u64) -> Result<(), String> {
         self.cancel();
         let daemon = read_daemon_state(repo).ok_or("WAKE_HOST_OFFLINE")?;
+        let pqc = LocalPqc::load(repo, &PqcOptions::new())?;
         let subscription_id = SecretKey::generate().public().to_string();
         let value = wait_query(
             &daemon,
+            pqc.as_ref(),
             &BusFrame::JournalSubscribe {
                 subscription_id: subscription_id.clone(),
                 timeout_secs,
@@ -3990,7 +4326,7 @@ impl NativeWaitSubscription {
         if value["subscribed"] != true {
             return Err("WAKE_SUBSCRIPTION_REFUSED".into());
         }
-        *self.active.borrow_mut() = Some((daemon, subscription_id));
+        *self.active.borrow_mut() = Some((daemon, subscription_id, pqc));
         Ok(())
     }
     fn changed(
@@ -3999,13 +4335,14 @@ impl NativeWaitSubscription {
         observed_inode: u64,
         timeout_secs: u64,
     ) -> Result<bool, String> {
-        let (daemon, id) = self
+        let (daemon, id, pqc) = self
             .active
             .borrow_mut()
             .take()
             .ok_or("WAKE_SUBSCRIPTION_MISSING")?;
         let value = wait_query(
             &daemon,
+            pqc.as_ref(),
             &BusFrame::JournalChanged {
                 observed_len,
                 observed_inode,
@@ -4054,10 +4391,25 @@ fn load_pqc_ingress(
             .transpose()?,
         repo_root,
     };
-    let binary = std::env::current_exe()
-        .ok()
-        .and_then(|exe| chinwag_cli::release_sync::local_binary_sha256(&exe));
-    PqcIngress::load(policy, &files, binary, unix_now()).map(Some)
+    let suite = match args.get("--pqc-kem-suite").map(String::as_str) {
+        None | Some("xwing-0x647a") => chinwag_pqc::kem::HpkeKemSuite::XWing,
+        Some("ml-kem-768") => chinwag_pqc::kem::HpkeKemSuite::MlKem768,
+        _ => return Err("invalid_pqc_kem_suite"),
+    };
+    let mut ingress = PqcIngress::load_with_suite(
+        policy,
+        &files,
+        pqc_client::running_digest,
+        unix_now(),
+        suite,
+    )?;
+    let optional = |flag: &str| args.contains_key(flag).then(|| path(flag)).transpose();
+    ingress.configure_sender(
+        optional("--pqc-sign-seed")?,
+        optional("--pqc-peer-kem-dir")?,
+        unix_now(),
+    )?;
+    Ok(Some(ingress))
 }
 
 pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
@@ -4161,9 +4513,25 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
             | "--pqc-root-pin"
             | "--pqc-roster"
             | "--pqc-kem-seed"
+            | "--pqc-kem-suite"
+            | "--pqc-sign-seed"
+            | "--pqc-peer-kem-dir"
+            | "--pqc-peer-kem"
             | PQC_RELAY_K2_FLAG => {
                 let value = args.get(i + 1).filter(|value| !value.starts_with("--"));
-                let Some(value) = value.filter(|_| sub == "daemon") else {
+                let allowed = match sub {
+                    "daemon" => a != "--pqc-peer-kem",
+                    "send" | "pub" | "publish" | "post" | "network-status" | "receipt" => matches!(
+                        a,
+                        "--bus-security-policy"
+                            | "--pqc-root-pin"
+                            | "--pqc-roster"
+                            | "--pqc-sign-seed"
+                            | "--pqc-peer-kem"
+                    ),
+                    _ => false,
+                };
+                let Some(value) = value.filter(|_| allowed) else {
                     let _ = writeln!(stderr, "chinwag bus: invalid_pqc_configuration");
                     return 2;
                 };
@@ -4815,7 +5183,14 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
             else {
                 return 2;
             };
-            match runtime.block_on(query_local_daemon(&daemon, &frame)) {
+            let pqc = match LocalPqc::load(&repo_root, &pqc_args) {
+                Ok(client) => client,
+                Err(reason) => {
+                    let _ = writeln!(stderr, "chinwag bus HELD: {reason}");
+                    return 2;
+                }
+            };
+            match runtime.block_on(query_configured(&daemon, &frame, pqc.as_ref())) {
                 Ok(observation) => {
                     let _ = writeln!(
                         stdout,
@@ -4832,7 +5207,9 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
         }
         "worker" => scheduler_admission_required(stderr),
         "daemon" => {
-            let pqc = match load_pqc_ingress(&pqc_args, &repo_root) {
+            let pqc = match pqc_client::with_environment(&pqc_args, true)
+                .and_then(|args| load_pqc_ingress(&args, &repo_root))
+            {
                 Ok(pqc) => pqc.map(Arc::new),
                 Err(reason) => {
                     let _ = writeln!(stderr, "chinwag bus daemon HELD: {reason}");
@@ -4858,6 +5235,8 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
                 },
                 None,
                 pqc,
+                #[cfg(test)]
+                None,
             ));
             drop(rt);
             match outcome {
@@ -4922,13 +5301,14 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
                 }
             };
             let room = room_arg.unwrap_or_else(|| "#mgmt".to_string());
-            let result = send_bus_message_sync(
+            let result = send_with_options(
                 &repo_root,
                 &sender,
                 &room,
                 to_arg.clone(),
                 task_arg.clone(),
                 &body,
+                &pqc_args,
             );
             let (msg, ack) = match result {
                 Ok(value) => value,
@@ -4990,6 +5370,9 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
                 .filter(|r| *r != "all" && *r != "#all")
                 .map(normalize_room);
             let trust = journal_trust(stderr);
+            if matches!(trust, JournalTrust::Unavailable) {
+                return 2;
+            }
             let all = read_all_messages(&repo_root, &trust);
             let filtered: Vec<BusMessage> = all
                 .into_iter()
@@ -5482,7 +5865,22 @@ pub fn run_release_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn
             // Preflight daemon route before R2 upload or local `~/.local/bin` mutation so
             // invalid explicit env routes, tampered/symlinked `daemon.json`, or offline
             // linked worktrees fail closed before any side effect.
-            if let Err(err) = resolve_release_publish_daemon_route(&selected) {
+            let preflight = resolve_release_publish_daemon_route(&selected).and_then(|route| {
+                if let Some(client) = LocalPqc::load(&route.publication_root, &PqcOptions::new())
+                    .map_err(|_| InstanceError::SigningIdentityUnavailable)?
+                {
+                    let state = route.daemon.ok_or(InstanceError::PublicationRejected)?;
+                    let peer = state
+                        .endpoint_id
+                        .parse()
+                        .map_err(|_| InstanceError::PublicationRejected)?;
+                    client
+                        .recipient(peer)
+                        .map_err(|_| InstanceError::PublicationRejected)?;
+                }
+                Ok(())
+            });
+            if let Err(err) = preflight {
                 let _ = writeln!(
                     stderr,
                     "chinwag release publish: daemon route refused: {err}"
@@ -5515,7 +5913,11 @@ pub fn run_release_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn
                 match bus_res {
                     Ok((_, ack)) => Ok(ack.seq),
                     Err(err) => {
-                        if route.daemon.is_none() && !route.explicit_route && has_crdb {
+                        if route.daemon.is_none()
+                            && !route.explicit_route
+                            && has_crdb
+                            && matches!(pqc_client::with_environment(&PqcOptions::new(),false), Ok(opts) if opts.is_empty())
+                        {
                             let beacon = chinwag_cli::live_coord::emit_transactional_beacon(
                                 pub_root,
                                 &chinwag_cli::live_coord::AutoBeaconRequest {
@@ -7093,6 +7495,7 @@ mod tests {
                 &repo_dir,
                 "ep",
                 false,
+                None,
                 &fwd_tx,
                 &publications,
                 &bcast_tx,
@@ -7136,6 +7539,7 @@ mod tests {
                         &repo_dir,
                         "ep",
                         false,
+                        None,
                         &fwd_tx,
                         &publications,
                         &bcast_tx,
@@ -7170,6 +7574,7 @@ mod tests {
                 &repo_dir,
                 "ep",
                 false,
+                None,
                 &fwd_tx,
                 &publications,
                 &bcast_tx,
@@ -7198,6 +7603,7 @@ mod tests {
                 &repo_dir,
                 "ep",
                 false,
+                None,
                 &fwd_tx,
                 &publications,
                 &bcast_tx,
@@ -7399,6 +7805,7 @@ mod tests {
                             &repo_dir,
                             "ep",
                             false,
+                            None,
                             &fwd_tx,
                             &publications,
                             &bcast_tx,
@@ -7795,6 +8202,7 @@ mod tests {
                 &repo_dir,
                 "ep",
                 false,
+                None,
                 &fwd_tx,
                 &publications,
                 &bcast_tx,

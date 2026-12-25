@@ -4,8 +4,8 @@
 
 //! `BLIND_PQC_V3_ALPN` against the real daemon accept loop over loopback `iroh` QUIC.
 //!
-//! These use fixture keys and temporary repositories. They do not cover a relay path, a networked
-//! peer, or any installed daemon.
+//! These use fixture keys and temporary repositories. They do not cover a relay path, a live
+//! room coordinator, or any installed daemon.
 
 use super::network_tests::wait_for_owned_daemon;
 use super::*;
@@ -243,6 +243,7 @@ impl Fixture {
             },
             None,
             Some(pqc.clone()),
+            None,
         );
         let client = async {
             let state = wait_for_owned_daemon(&self.root).await.unwrap();
@@ -373,7 +374,8 @@ fn isolated_root() -> Option<PathBuf> {
         .env(MARKER, &root)
         .env("CHINWAG_PQC_ROOT_PIN", root.join("pin.json"))
         .env("CHINWAG_PQC_ROSTER", root.join("roster.json"))
-        .env("CHINWAG_BUS_SIG_POLICY", "strict_pqc")
+        .env("CHINWAG_PQC_SECURITY_POLICY", "strict-pqc-only")
+        .env("CHINWAG_PQC_SIGN_SEED", root.join("client.seed"))
         .output()
         .unwrap();
     let log = String::from_utf8_lossy(&output.stdout);
@@ -654,43 +656,9 @@ fn incomplete_or_untrusted_pqc_configuration_is_held() {
     assert_eq!(load(&|_| {}), Err("pqc_kem_seed_custody_refused"));
 }
 
-#[tokio::test]
-async fn strict_message_survives_reopen_and_reaches_inbox_and_wait() {
+fn prepare_wait_grant(fx: &Fixture) -> PathBuf {
     use chinwag_pqc::trust::{CustodyMode, HostAuthorityV2, HostEnrollmentV4};
     const ACTOR: &str = "QA#fixture";
-    let Some(root) = isolated_root() else {
-        return;
-    };
-    let fx = Fixture::at(root);
-    let repo = fx.root.to_str().unwrap();
-
-    let wait = |command: &str, flags: &[&str]| -> Value {
-        let args: Vec<String> = [command, "--repo", repo, "--for", ACTOR, "--json"]
-            .iter()
-            .chain(flags)
-            .map(|arg| (*arg).to_owned())
-            .collect();
-        let (mut out, mut err) = (vec![], vec![]);
-        // `chinwag bus wait` subscribes over the legacy ALPN, which a strict daemon refuses, so
-        // this drives the same cursor code without the wake subscription.
-        let code = chinwag_cli::bus_wait_cli::run(
-            &args,
-            &mut out,
-            &mut err,
-            |_, _| Ok(()),
-            |_, _, _, _| Ok(false),
-        );
-        assert_eq!(code, 0, "{command}: {}", String::from_utf8_lossy(&err));
-        serde_json::from_slice(&out).unwrap()
-    };
-    let inbox = || -> Vec<BusMessage> {
-        let args = ["inbox", "--repo", repo, "--for", ACTOR, "--json"].map(str::to_owned);
-        let (mut out, mut err) = (vec![], vec![]);
-        let code = run_bus_cli(&args, &mut out, &mut err);
-        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
-        serde_json::from_slice(&out).unwrap()
-    };
-
     let enrollments = fx.root.join(".chinwag/bus/enrollments");
     chinwag_cli::bus_wait_store::PrivateStore::open(&fx.root, "enrollments", ACTOR).unwrap();
     let authority = HostAuthorityV2::sign_new(&root_signer(), 1, vec![], vec![]).unwrap();
@@ -725,6 +693,46 @@ async fn strict_message_survives_reopen_and_reaches_inbox_and_wait() {
     grant.sign_in_place(&fx.owner).unwrap();
     let grant_path = fx.root.join("grant.json");
     write_private(&grant_path, &grant);
+    grant_path
+}
+
+#[tokio::test]
+async fn strict_message_survives_reopen_and_reaches_inbox_and_wait() {
+    const ACTOR: &str = "QA#fixture";
+    let Some(root) = isolated_root() else {
+        return;
+    };
+    let fx = Fixture::at(root);
+    let repo = fx.root.to_str().unwrap();
+
+    let wait = |command: &str, flags: &[&str]| -> Value {
+        let args: Vec<String> = [command, "--repo", repo, "--for", ACTOR, "--json"]
+            .iter()
+            .chain(flags)
+            .map(|arg| (*arg).to_owned())
+            .collect();
+        let (mut out, mut err) = (vec![], vec![]);
+        // `chinwag bus wait` subscribes over the legacy ALPN, which a strict daemon refuses, so
+        // this drives the same cursor code without the wake subscription.
+        let code = chinwag_cli::bus_wait_cli::run(
+            &args,
+            &mut out,
+            &mut err,
+            |_, _| Ok(()),
+            |_, _, _, _| Ok(false),
+        );
+        assert_eq!(code, 0, "{command}: {}", String::from_utf8_lossy(&err));
+        serde_json::from_slice(&out).unwrap()
+    };
+    let inbox = || -> Vec<BusMessage> {
+        let args = ["inbox", "--repo", repo, "--for", ACTOR, "--json"].map(str::to_owned);
+        let (mut out, mut err) = (vec![], vec![]);
+        let code = run_bus_cli(&args, &mut out, &mut err);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        serde_json::from_slice(&out).unwrap()
+    };
+
+    let grant_path = prepare_wait_grant(&fx);
     wait(
         "enroll-host",
         &[
@@ -970,4 +978,460 @@ fn unbound_pin_survives_an_upgrade_and_a_bound_pin_does_not() {
     assert_eq!(load(None, 1, ROSTER_RELEASE), None);
     assert_eq!(load(None, 1, upgraded), None);
     assert_eq!(load(None, 2, upgraded), Some("pqc_roster_refused"));
+}
+
+#[test]
+fn signed_descriptor_binds_endpoint_roster_and_private_file() {
+    use chinwag_cli::bus_pqc_descriptor::*;
+    let fx = Fixture::new();
+    let pqc = load_pqc_ingress(&fx.flags("strict-pqc-only"), &fx.root)
+        .unwrap()
+        .unwrap();
+    let now = unix_now();
+    let roster = pqc.current_roster(now).unwrap();
+    let ep = SecretKey::generate().public();
+    let path = fx.root.join(LOCAL_DESCRIPTOR);
+    let load = |id, time| load_and_verify_peer_kem_descriptor(&path, roster, id, time);
+    for suite in [HpkeKemSuite::XWing, HpkeKemSuite::MlKem768] {
+        let key = KemSeed::generate(suite).unwrap().public_key();
+        publish_peer_kem_descriptor(&fx.root, roster, ep, &fx.rust, &key, now).unwrap();
+        assert_eq!(load(ep, now).unwrap().as_bytes(), key.as_bytes());
+        assert!(load(SecretKey::generate().public(), now).is_err());
+        assert!(load(ep, now - 1).is_err());
+        assert!(load(ep, fx.expires).is_err());
+        let mut revoked = roster.clone();
+        revoked.revoked_ids.insert(fx.rust.verifying_key().key_id());
+        assert!(load_and_verify_peer_kem_descriptor(&path, &revoked, ep, now).is_err());
+        let original: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for (field, bad) in [
+            ("roster_epoch", json!(2)),
+            ("seat", json!("QA")),
+            ("kem_pubkey_b64u", json!("AA")),
+            ("schema", json!("wrong")),
+        ] {
+            let mut modified = original.clone();
+            modified[field] = bad;
+            // Even a genuine signer cannot make a malformed KEM key or wrong epoch acceptable.
+            let bytes = chinwag_pqc::trust::canonical_signing_payload(
+                b"chinwag-pqc-peer-kem/v1\n",
+                &modified,
+                "signature_mldsa65_b64u",
+            )
+            .unwrap();
+            modified["signature_mldsa65_b64u"] =
+                json!(fx.rust.sign_raw(&bytes).unwrap().to_b64url());
+            write_private(&path, &modified);
+            assert!(load(ep, now).is_err());
+        }
+        write_private(&path, &original);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load(ep, now).is_err());
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(fx.root.join("absent"), &path).unwrap();
+        assert!(load(ep, now).is_err());
+        fs::remove_file(&path).unwrap();
+    }
+    assert!(
+        publish_peer_kem_descriptor(&fx.root, roster, ep, &fx.owner, &fx.recipient, now).is_err()
+    );
+}
+
+thread_local! {
+    static ALPNS: std::cell::Cell<(usize,usize)> = const {std::cell::Cell::new((0,0))};
+}
+
+pub(super) fn observe_alpn(alpn: &[u8]) {
+    let (pqc, other) = ALPNS.get();
+    ALPNS.set(if alpn == BLIND_PQC_V3_ALPN {
+        (pqc + 1, other)
+    } else {
+        (pqc, other + 1)
+    });
+}
+
+fn invoke_cli(root: &Path, argv: &[&str]) -> Value {
+    let args = argv
+        .iter()
+        .copied()
+        .chain(["--repo", root.to_str().unwrap(), "--json"])
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run_bus_cli(&args, &mut out, &mut err);
+    assert_eq!(code, 0, "{}: {}", argv[0], String::from_utf8_lossy(&err));
+    serde_json::from_slice(&out).unwrap()
+}
+
+async fn cli(root: &Path, argv: &[&str]) -> Value {
+    let root = root.to_owned();
+    let args = argv.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    tokio::task::spawn_blocking(move || {
+        invoke_cli(&root, &args.iter().map(String::as_str).collect::<Vec<_>>())
+    })
+    .await
+    .unwrap()
+}
+
+fn exchange_descriptor(source: &Path, dest: &Path, state: &DaemonState) -> PathBuf {
+    let path = dest
+        .join("peers")
+        .join(format!("{}.json", state.endpoint_id));
+    fs::copy(
+        source.join(chinwag_cli::bus_pqc_descriptor::LOCAL_DESCRIPTOR),
+        &path,
+    )
+    .unwrap();
+    path
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn strict_two_daemons_forward_both_ways_and_wake_native_cursor() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let Some(root) = isolated_root() else {
+        return;
+    };
+    let fx = Fixture::at(root);
+    let b = &fx.root;
+    let a = b.with_file_name("repo-a");
+    assert!(
+        Command::new("/usr/bin/git")
+            .args(["init", "-q"])
+            .arg(&a)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fx.qa
+        .write_new_0600_file_nofollow(&b.join("client.seed"))
+        .unwrap();
+    let grant = prepare_wait_grant(&fx);
+    let actor = "QA#fixture";
+    cli(
+        b,
+        &[
+            "enroll-host",
+            "--for",
+            actor,
+            "--grant-file",
+            grant.to_str().unwrap(),
+            "--current-tail",
+        ],
+    )
+    .await;
+    let make = |root: &Path, signer: &MlDsa65Seed, suite: &str| {
+        let peers = root.join("peers");
+        fs::create_dir(&peers).unwrap();
+        let seed = root.join("daemon.seed");
+        signer.write_new_0600_file_nofollow(&seed).unwrap();
+        let kem = root.join("recipient.seed");
+        MlDsa65Seed::generate()
+            .unwrap()
+            .write_new_0600_file_nofollow(&kem)
+            .unwrap();
+        let mut flags = fx.flags("strict-pqc-only");
+        for (flag, path) in [
+            ("--pqc-sign-seed", seed),
+            ("--pqc-kem-seed", kem),
+            ("--pqc-peer-kem-dir", peers),
+        ] {
+            flags.insert(flag.into(), path.to_str().unwrap().into());
+        }
+        flags.insert("--pqc-kem-suite".into(), suite.into());
+        Arc::new(load_pqc_ingress(&flags, root).unwrap().unwrap())
+    };
+    let pa = make(&a, &fx.rust, "xwing-0x647a");
+    let pb = make(b, &fx.qa, "ml-kem-768");
+    let (stop_a, rx_a) = tokio::sync::oneshot::channel::<()>();
+    let (stop_b, rx_b) = tokio::sync::oneshot::channel::<()>();
+    let (mut out_a, mut out_b) = (SharedOutput::default(), SharedOutput::default());
+    let (log_a, log_b) = (out_a.clone(), out_b.clone());
+    let daemon_a = run_daemon_loop_reexecable(
+        a.clone(),
+        0,
+        None,
+        true,
+        false,
+        &mut out_a,
+        async {
+            let _ = rx_a.await;
+        },
+        None,
+        Some(pa.clone()),
+        Some(b.clone()),
+    );
+    let daemon_b = run_daemon_loop_reexecable(
+        b.clone(),
+        0,
+        None,
+        true,
+        false,
+        &mut out_b,
+        async {
+            let _ = rx_b.await;
+        },
+        None,
+        Some(pb.clone()),
+        Some(a.clone()),
+    );
+    ALPNS.set((0, 0));
+    let exercise = async {
+        let sa = wait_for_owned_daemon(&a).await.unwrap();
+        let sb = wait_for_owned_daemon(b).await.unwrap();
+        let key_b = exchange_descriptor(b, &a, &sb);
+        exchange_descriptor(&a, b, &sa);
+        let peer = sb.endpoint_id.parse().unwrap();
+        assert_eq!(
+            pa.outbound_key(&a, peer, unix_now())
+                .unwrap()
+                .unwrap()
+                .1
+                .suite(),
+            HpkeKemSuite::MlKem768
+        );
+        let waiter_root = b.clone();
+        let waiter = tokio::task::spawn_blocking(move || {
+            invoke_cli(
+                &waiter_root,
+                &["wait", "--for", actor, "--timeout-secs", "30"],
+            )
+        });
+        // Subscribe and consume JournalChanged before the original arrives.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while pb.decap_count() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let body = r#"{"event_kind":"chat_message","reply_policy":"ReplyRequired","schema":"chinwag.bus.body.v1","text":"strict wake"}"#;
+        let sent = cli(
+            &a,
+            &[
+                "send",
+                "--pqc-sign-seed",
+                a.join("daemon.seed").to_str().unwrap(),
+                "--from",
+                "RUST#fixture",
+                "--room",
+                "#eng",
+                "--task",
+                "NATIVE-CONTROLLED",
+                "--to",
+                actor,
+                "--message",
+                body,
+            ],
+        )
+        .await;
+        assert_eq!(sent["ack"]["transport"], PQC_V3_TRANSPORT_LABEL);
+        let msg = &sent["message"];
+        assert!(msg.get("pubkey_ed25519").is_none() && msg.get("signature_ed25519").is_none());
+        assert_eq!(msg["sig_version"], "chinwag-bus-sig-v4");
+        log_a.wait_for("native_federation_ack").await;
+        let receipt = cli(
+            &a,
+            &[
+                "receipt",
+                "--pqc-sign-seed",
+                a.join("daemon.seed").to_str().unwrap(),
+                "--id",
+                msg["id"].as_str().unwrap(),
+                "--digest",
+                msg["digest_sha256"].as_str().unwrap(),
+            ],
+        )
+        .await;
+        assert_eq!(
+            receipt["federation"]["receipt"]["peer_endpoint_id"],
+            sb.endpoint_id
+        );
+        let delivery = waiter.await.unwrap();
+        assert_eq!(delivery["messages"][0]["id"], msg["id"]);
+        let reverse = cli(
+            b,
+            &[
+                "send",
+                "--from",
+                actor,
+                "--to",
+                "RUST#fixture",
+                "--room",
+                "#all",
+                "--message",
+                "RELEASE_INSTALLED fixture",
+            ],
+        )
+        .await;
+        log_b.wait_for("native_federation_ack").await;
+        assert_eq!(
+            cli(&a, &["inbox", "--for", "RUST#fixture"]).await[0]["id"],
+            reverse["message"]["id"]
+        );
+        assert_eq!(count_parseable_journal_messages(&a), 2);
+        assert_eq!(fx.journal_rows(), 2);
+        let mut modified: Value = serde_json::from_slice(&fs::read(&key_b).unwrap()).unwrap();
+        let mut sig = URL_SAFE_NO_PAD
+            .decode(modified["signature_mldsa65_b64u"].as_str().unwrap())
+            .unwrap();
+        sig[0] ^= 1;
+        modified["signature_mldsa65_b64u"] = json!(URL_SAFE_NO_PAD.encode(sig));
+        write_private(&key_b, &modified);
+        let sequence = a.join(".chinwag/bus").join(format!(
+            "pqc-seq-{}-{peer}",
+            hex::encode(fx.rust.verifying_key().key_id())
+        ));
+        let before = fs::read(&sequence).unwrap();
+        let decaps = pb.decap_count();
+        cli(
+            &a,
+            &[
+                "send",
+                "--pqc-sign-seed",
+                a.join("daemon.seed").to_str().unwrap(),
+                "--from",
+                "RUST#fixture",
+                "--message",
+                "must stay local",
+            ],
+        )
+        .await;
+        log_a.wait_for("pqc_forward_refused").await;
+        assert_eq!(fs::read(sequence).unwrap(), before);
+        assert_eq!(pb.decap_count(), decaps);
+        assert_eq!(fx.journal_rows(), 2);
+        let (pqc, other) = ALPNS.get();
+        assert!(pqc >= 9);
+        assert_eq!(other, 0);
+        stop_a.send(()).unwrap();
+        stop_b.send(()).unwrap();
+        msg["id"].clone()
+    };
+    let (exit_a, exit_b, id) = tokio::join!(daemon_a, daemon_b, exercise);
+    assert!(matches!(exit_a, DaemonOutcome::Exit(0)) && matches!(exit_b, DaemonOutcome::Exit(0)));
+    drop(NativePublication::open(b).unwrap());
+    let inbox = cli(b, &["inbox", "--for", actor]).await;
+    assert_eq!(inbox[0]["id"], id);
+    assert_eq!(inbox[0]["sig_verified"], true);
+    assert_eq!(cli(b, &["tail", "--room", "#eng"]).await[0]["id"], id);
+}
+
+#[test]
+fn dual_outbound_allows_only_absence_and_strict_never_downgrades() {
+    let fx = Fixture::new();
+    let dir = fx.root.join(".chinwag/pqc-peer-kems");
+    fs::create_dir(&dir).unwrap();
+    let peer = SecretKey::generate().public();
+    let path = dir.join(format!("{peer}.json"));
+    let seed = fx.root.join("sign.seed");
+    fx.rust.write_new_0600_file_nofollow(&seed).unwrap();
+    for policy in ["dual-transition", "strict-pqc-only"] {
+        let mut flags = fx.flags(policy);
+        flags.insert("--pqc-sign-seed".into(), seed.to_str().unwrap().into());
+        let ingress = load_pqc_ingress(&flags, &fx.root).unwrap().unwrap();
+        let mut receipt = fx.message("RELEASE_INSTALLED fixture", true, false);
+        assert!(verify_detached_bus_signature(&fx.root, &mut receipt));
+        ingress
+            .sign_local_install_receipt(&mut receipt, unix_now())
+            .unwrap();
+        assert_eq!(
+            receipt.signature_ed25519.is_some(),
+            policy == "dual-transition"
+        );
+        assert!(receipt.signature_mldsa65_b64url.is_some());
+        let key = || ingress.outbound_key(&fx.root, peer, unix_now());
+        if policy == "dual-transition" {
+            assert!(key().unwrap().is_none());
+        } else {
+            assert!(key().is_err());
+        }
+        std::os::unix::fs::symlink(dir.join("missing"), &path).unwrap();
+        assert!(key().is_err());
+        fs::remove_file(&path).unwrap();
+        ingress
+            .publish_descriptor(&fx.root, peer, unix_now())
+            .unwrap();
+        fs::copy(
+            fx.root
+                .join(chinwag_cli::bus_pqc_descriptor::LOCAL_DESCRIPTOR),
+            &path,
+        )
+        .unwrap();
+        assert!(key().unwrap().is_some());
+        fs::write(&path, b"{}").unwrap();
+        assert!(key().is_err());
+        fs::remove_file(&path).unwrap();
+    }
+}
+
+#[test]
+fn strict_production_client_seals_publishes_releases_and_queries_without_legacy() {
+    let fx = Fixture::new();
+    let mut flags = fx.flags("strict-pqc-only");
+    let seed = fx.root.join("sign.seed");
+    fx.rust.write_new_0600_file_nofollow(&seed).unwrap();
+    flags.insert("--pqc-sign-seed".into(), seed.to_str().unwrap().into());
+    let ingress = load_pqc_ingress(&flags, &fx.root).unwrap().unwrap();
+    flags.remove("--pqc-kem-seed");
+    let client = LocalPqc::load(&fx.root, &flags).unwrap().unwrap();
+    let ep = SecretKey::generate().public();
+    assert!(client.seal(ep, &BusFrame::NetworkPosture).is_err());
+    ingress
+        .publish_descriptor(&fx.root, ep, unix_now())
+        .unwrap();
+    assert!(
+        client
+            .seal(SecretKey::generate().public(), &BusFrame::NetworkPosture)
+            .is_err()
+    );
+    assert_eq!(ingress.decap_count(), 0);
+    let mut message = fx.unsigned("RUST", "#eng", None, "strict");
+    client.sign(&mut message).unwrap();
+    client.prepare_original(&mut message).unwrap();
+    let mut release = fx.release_notice("RUST", &fx.rust);
+    sign_bus_message(&mut release, &fx.ed25519);
+    client.prepare_original(&mut release).unwrap();
+    assert!(release.signature_ed25519.is_none() && release.pubkey_ed25519.is_none());
+    for (frame, kind) in [
+        (
+            BusFrame::Publish { message },
+            ActiveOperationKind::BusForward,
+        ),
+        (
+            BusFrame::Publish { message: release },
+            ActiveOperationKind::ReleaseSync,
+        ),
+        (BusFrame::NetworkPosture, ActiveOperationKind::BusForward),
+    ] {
+        let query = matches!(frame, BusFrame::NetworkPosture);
+        let wire = client.seal(ep, &frame).unwrap();
+        let now = unix_now();
+        let opened = ingress.open(&wire, false, now * 1_000_000).unwrap();
+        assert_eq!(opened.envelope.operation, kind);
+        let verified = verify_opened_pqc_operation(
+            opened.envelope,
+            ingress.current_roster(now).unwrap(),
+            ingress.policy(),
+            now,
+            &ep.to_string(),
+            |_| panic!("legacy verification attempted"),
+        )
+        .unwrap();
+        if query {
+            assert!(matches!(
+                verified,
+                VerifiedPqcOperation::LocalQuery(BusFrame::NetworkPosture)
+            ));
+        } else {
+            assert!(matches!(
+                verified,
+                VerifiedPqcOperation::Publish { local: true, .. }
+            ));
+        }
+    }
+    assert_eq!(ingress.decap_count(), 3);
+    fs::set_permissions(&seed, fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(LocalPqc::load(&fx.root, &flags).is_err());
+    fs::remove_file(&seed).unwrap();
+    std::os::unix::fs::symlink(fx.root.join("kem.seed"), &seed).unwrap();
+    assert!(LocalPqc::load(&fx.root, &flags).is_err());
 }

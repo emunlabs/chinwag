@@ -37,6 +37,8 @@ pub mod bus_network;
 #[cfg(target_os = "macos")]
 pub mod bus_observation;
 #[cfg(target_os = "macos")]
+pub mod bus_pqc_descriptor;
+#[cfg(target_os = "macos")]
 pub mod bus_pqc_ingress;
 #[cfg(target_os = "macos")]
 mod bus_pqc_replay;

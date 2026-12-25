@@ -65,6 +65,20 @@ pub enum BusV4Policy {
 }
 
 impl BusV4Policy {
+    pub fn configured_bus_policy() -> Result<Option<Self>, &'static str> {
+        let legacy = Self::configured("CHINWAG_BUS_SIG_POLICY")?;
+        const NAME: &str = "CHINWAG_PQC_SECURITY_POLICY";
+        let policy = match std::env::var(NAME) {
+            Err(std::env::VarError::NotPresent) => return Ok(legacy),
+            Ok(value) => crate::bus_pqc_ingress::parse_bus_security_policy(&value).ok_or(NAME)?,
+            _ => return Err(NAME),
+        };
+        if legacy.is_some_and(|other| other != policy) {
+            return Err("conflicting PQC policies");
+        }
+        Ok(Some(policy))
+    }
+
     pub(crate) fn configured(name: &'static str) -> Result<Option<Self>, &'static str> {
         match std::env::var(name) {
             Err(std::env::VarError::NotPresent) => Ok(None),
@@ -157,7 +171,7 @@ pub enum JournalTrust {
 impl JournalTrust {
     /// Reads the same configuration as `chinwag bus wait`, so both show the same messages.
     pub fn configured(now_unix: u64) -> Result<Self, &'static str> {
-        let policy = BusV4Policy::configured("CHINWAG_BUS_SIG_POLICY")?;
+        let policy = BusV4Policy::configured_bus_policy()?;
         if policy.is_none() && !PqcTrust::configured() {
             return Ok(Self::Legacy);
         }
