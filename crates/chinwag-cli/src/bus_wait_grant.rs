@@ -53,17 +53,16 @@ pub(crate) enum Enrollment {
     V3(HostGrant),
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum WaitTrust<'a> {
+pub(crate) enum WaitTrust {
     Legacy(EndpointId),
-    Pqc(&'a PqcTrust, BusV4Policy),
+    Pqc(Box<PqcTrust>, BusV4Policy),
 }
 
 impl Enrollment {
     pub fn verify(
         &self,
         authority: &[u8],
-        trust: WaitTrust<'_>,
+        trust: &WaitTrust,
         actor: &str,
         now: u64,
         legacy_pin: impl FnOnce() -> Result<EndpointId, String>,
@@ -74,7 +73,7 @@ impl Enrollment {
             }
             (Self::V3(grant), _) => {
                 let pin = match trust {
-                    WaitTrust::Legacy(pin) => pin,
+                    WaitTrust::Legacy(pin) => *pin,
                     WaitTrust::Pqc(..) => legacy_pin()?,
                 };
                 let authority: Authority =

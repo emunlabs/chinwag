@@ -790,7 +790,14 @@ pub fn emit_dual_signed_release_built(
 /// Exercise real environment selection in isolated children. Test threads
 /// never race on process-global configuration or access the operator's keys.
 #[cfg(test)]
-pub(crate) fn run_policy_cases(policy_var: &str) -> Option<std::path::PathBuf> {
+pub(crate) enum PolicyCases {
+    Wait,
+    Publisher,
+    Receiver,
+}
+
+#[cfg(test)]
+pub(crate) fn run_policy_cases(cases: PolicyCases) -> Option<std::path::PathBuf> {
     use chinwag_pqc::slhdsa::SlhDsa192sSigningKey;
     use chinwag_pqc::trust::{
         HostAuthorityV2, OfflineRosterBundleV2, RootTrustPinFile, RosterEntryV2,
@@ -824,12 +831,26 @@ pub(crate) fn run_policy_cases(policy_var: &str) -> Option<std::path::PathBuf> {
         now + 3600,
         None,
         None,
-        entries,
+        entries.clone(),
         vec![],
     )
     .unwrap();
     fs::write(dir.join("roster"), roster).unwrap();
-    if policy_var == "CHINWAG_BUS_SIG_POLICY" {
+    if matches!(cases, PolicyCases::Wait) {
+        entries.retain(|entry| entry.role == "enrollment_authority");
+        let (_, revoked) = OfflineRosterBundleV2::sign_new(
+            &root,
+            3,
+            2,
+            now - 1,
+            now + 3600,
+            None,
+            None,
+            entries,
+            vec![],
+        )
+        .unwrap();
+        fs::write(dir.join("sender-removed"), revoked).unwrap();
         let authority = HostAuthorityV2::sign_new(&root, 3, vec![], vec![]).unwrap();
         fs::write(
             dir.join("authority"),
@@ -837,20 +858,48 @@ pub(crate) fn run_policy_cases(policy_var: &str) -> Option<std::path::PathBuf> {
         )
         .unwrap();
     }
-    for policy in ["dual_transition", "strict_pqc"] {
+    let policies: &[&str] = match cases {
+        PolicyCases::Receiver => &["unset"],
+        PolicyCases::Publisher => &["dual_transition", "strict_pqc", "missing_transition"],
+        PolicyCases::Wait => &["dual_transition", "strict_pqc"],
+    };
+    for &policy in policies {
         let home = dir.join(policy);
         fs::create_dir(&home).unwrap();
-        let output = Command::new(std::env::current_exe().unwrap())
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
             .args(["--exact", std::thread::current().name().unwrap()])
             .env("HOME", &home)
             .env("CHINWAG_TEST_POLICY_DIR", &dir)
             .env("CHINWAG_PQC_ROOT_PIN", dir.join("pin"))
             .env("CHINWAG_PQC_ROSTER", dir.join("roster"))
-            .env("CHINWAG_RELEASE_MLDSA65_SEED", home.join("publisher.seed"))
-            .env("CHINWAG_RELEASE_COHORT", r#"{"studio":"INFRAJR"}"#)
-            .env(policy_var, policy)
-            .output()
-            .unwrap();
+            .env_remove("CHINWAG_RELEASE_MLDSA65_SEED")
+            .env_remove("CHINWAG_RELEASE_SIG_POLICY")
+            .env_remove("CHINWAG_RELEASE_TRANSITION_SHA");
+        match cases {
+            PolicyCases::Wait => {
+                let roster = home.join("roster");
+                fs::copy(dir.join("roster"), &roster).unwrap();
+                child
+                    .env("CHINWAG_PQC_ROSTER", roster)
+                    .env("CHINWAG_BUS_SIG_POLICY", policy);
+            }
+            PolicyCases::Publisher => {
+                child
+                    .env("CHINWAG_RELEASE_MLDSA65_SEED", home.join("publisher.seed"))
+                    .env("CHINWAG_RELEASE_COHORT", r#"{"studio":"INFRAJR"}"#);
+                if policy == "missing_transition" {
+                    child.env("CHINWAG_RELEASE_SIG_POLICY", "strict_pqc");
+                } else {
+                    child.env("CHINWAG_RELEASE_SIG_POLICY", policy).env(
+                        "CHINWAG_RELEASE_TRANSITION_SHA",
+                        "525acf5de04899824bf55fffcab561247ba94e1c",
+                    );
+                }
+            }
+            PolicyCases::Receiver => {}
+        }
+        let output = child.output().unwrap();
         let log = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success() && log.contains("1 passed"),
