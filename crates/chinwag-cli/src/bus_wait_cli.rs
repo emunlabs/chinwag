@@ -1,9 +1,10 @@
 //! Native, local-only durable wait control. This module never calls an LLM.
 #![forbid(unsafe_code)]
 use crate::{
+    bus_v4::{BusV4Policy, PqcTrust},
     bus_wait_core::{Cursor, DeliveryState},
-    bus_wait_grant::{Authority, HostGrant, owner_payload},
-    bus_wait_journal::{anchored_snapshot, snapshot},
+    bus_wait_grant::{Enrollment, HostGrant, WaitTrust, owner_payload},
+    bus_wait_journal::{anchored_snapshot_checked, snapshot},
     bus_wait_message::{decode, hash},
     bus_wait_store::{PrivateStore, Witness, random_token, read_private_path},
 };
@@ -154,21 +155,49 @@ fn owner_public() -> Result<EndpointId> {
     }
     EndpointId::from_bytes(&keys[0].1).map_err(|_| "OWNER_KEY_ENCODING".into())
 }
-fn authority(repo: &Path, actor: &str, pin: EndpointId) -> Result<Authority> {
-    let store = PrivateStore::open(repo, "enrollments", actor)?;
-    let a: Authority =
-        serde_json::from_slice(&store.read_named_bytes("authority-state.json", 256 * 1024)?)
-            .map_err(|_| "INVALID_OWNER_AUTHORITY")?;
-    a.verify(pin)?;
-    Ok(a)
-}
-fn grant(repo: &Path, actor: &str, pin: EndpointId) -> Result<(HostGrant, String)> {
-    let store = PrivateStore::open(repo, "enrollments", actor)?;
-    let grant: HostGrant = store.read()?.ok_or("HOST_NOT_ENROLLED")?;
-    grant.verify(&authority(repo, actor, pin)?, pin, actor, now())?;
-    let digest = hash(&serde_json::to_vec(&grant).map_err(|_| "GRANT_ENCODING")?);
+fn verify_enrollment(
+    store: &PrivateStore,
+    enrollment: &Enrollment,
+    actor: &str,
+    trust: WaitTrust<'_>,
+) -> Result<(HostGrant, String)> {
+    let authority = store.read_named_bytes("authority-state.json", 256 * 1024)?;
+    let grant = enrollment.verify(&authority, trust, actor, now(), owner_public)?;
+    let digest = hash(&serde_json::to_vec(enrollment).map_err(|_| "GRANT_ENCODING")?);
     Ok((grant, digest))
 }
+
+fn grant(repo: &Path, actor: &str, trust: WaitTrust<'_>) -> Result<(HostGrant, String)> {
+    let store = PrivateStore::open(repo, "enrollments", actor)?;
+    let enrollment = store.read()?.ok_or("HOST_NOT_ENROLLED")?;
+    verify_enrollment(&store, &enrollment, actor, trust)
+}
+
+fn recheck(
+    repo: &Path,
+    actor: &str,
+    trust: WaitTrust<'_>,
+    digest: &str,
+    cursor: &Cursor,
+) -> Result<()> {
+    let (_, current_digest) = grant(repo, actor, trust)?;
+    if current_digest != digest {
+        return Err("ENROLLMENT_CHANGED".into());
+    }
+    // A pending delivery may have been collected under a less restrictive policy.
+    let time = now();
+    if matches!(trust, WaitTrust::Pqc(..))
+        && cursor
+            .pending_deliveries
+            .iter()
+            .flat_map(|delivery| &delivery.messages)
+            .any(|m| !trust.accepts(m, time))
+    {
+        return Err("PENDING_MESSAGE_POLICY_REJECTED".into());
+    }
+    Ok(())
+}
+
 fn load(store: &PrivateStore, g: &HostGrant, digest: &str) -> Result<Cursor> {
     let c: Cursor = store.read()?.ok_or("CURSOR_NOT_ENROLLED")?;
     c.validate(g, digest)?;
@@ -188,11 +217,16 @@ fn save(store: &PrivateStore, expected: u64, c: &mut Cursor) -> Result<()> {
     c.version = expected.checked_add(1).ok_or("CURSOR_VERSION_OVERFLOW")?;
     lock.write(c)
 }
-fn enroll(repo: &Path, actor: &str, flags: &Flags, pin: EndpointId) -> Result<serde_json::Value> {
+fn enroll(
+    repo: &Path,
+    actor: &str,
+    flags: &Flags,
+    trust: WaitTrust<'_>,
+) -> Result<serde_json::Value> {
     let raw = read_private_path(Path::new(required(flags, "--grant-file")?), 256 * 1024)?;
-    let g: HostGrant = serde_json::from_slice(&raw).map_err(|_| "INVALID_ENROLLMENT")?;
-    g.verify(&authority(repo, actor, pin)?, pin, actor, now())?;
-    let digest = hash(&serde_json::to_vec(&g).map_err(|_| "GRANT_ENCODING")?);
+    let enrollment: Enrollment = serde_json::from_slice(&raw).map_err(|_| "INVALID_ENROLLMENT")?;
+    let enrollments = PrivateStore::open(repo, "enrollments", actor)?;
+    let (g, digest) = verify_enrollment(&enrollments, &enrollment, actor, trust)?;
     let journal = snapshot(repo)?;
     let mut c = Cursor::new(
         &g,
@@ -233,17 +267,16 @@ fn enroll(repo: &Path, actor: &str, flags: &Flags, pin: EndpointId) -> Result<se
     }
     c.last_scanned_inode = journal.inode;
     c.last_scanned_line1_digest = journal.first_digest;
-    let enrollments = PrivateStore::open(repo, "enrollments", actor)?;
     let cursors = PrivateStore::open(repo, "cursors", actor)?;
     // Enrollment is create-only. An interrupted two-file creation is held,
     // never repaired by resetting existing quota/cursor state.
     let enrollment_lock = enrollments.lock()?;
     let cursor_lock = cursors.lock()?;
-    if enrollments.read::<HostGrant>()?.is_some() || cursors.read::<Cursor>()?.is_some() {
+    if enrollments.read::<Enrollment>()?.is_some() || cursors.read::<Cursor>()?.is_some() {
         return Err("ENROLLMENT_ALREADY_EXISTS_OR_INCOMPLETE".into());
     }
     cursor_lock.write(&c)?;
-    enrollment_lock.write(&g)?;
+    enrollment_lock.write(&enrollment)?;
     Ok(
         json!({"schema":"chinwag.host.enrollment-receipt.v1","actor":actor,"grant_id":g.grant_id,"grant_digest_sha256":c.grant_digest_sha256,
         "backlog_policy":c.backlog_policy,"enrolled_at_seq":c.last_scanned_seq,"enrolled_at_id":c.last_scanned_id,"scope":"LOCAL_ENROLLMENT_ONLY"}),
@@ -270,8 +303,8 @@ fn token(flags: &Flags) -> Result<String> {
     decode::<32>(text).map_err(|_| "UNAUTHORIZED_WAIT_ACK")?;
     Ok(text.into())
 }
-fn ack(repo: &Path, actor: &str, f: &Flags, pin: EndpointId) -> Result<serde_json::Value> {
-    let (g, digest) = grant(repo, actor, pin)?;
+fn ack(repo: &Path, actor: &str, f: &Flags, trust: WaitTrust<'_>) -> Result<serde_json::Value> {
+    let (g, digest) = grant(repo, actor, trust)?;
     let secret = token(f)?;
     let token_hash = hash(secret.as_bytes());
     let store = PrivateStore::open(repo, "cursors", actor)?;
@@ -320,8 +353,19 @@ fn ack(repo: &Path, actor: &str, f: &Flags, pin: EndpointId) -> Result<serde_jso
                     c.last_scanned_seq,
                     c.last_scanned_id.clone(),
                 );
-                let journal = anchored_snapshot(repo, &mut c)?;
-                c.coalesce_active(index, &journal.rows, &g, now())?;
+                let time = now();
+                let journal = anchored_snapshot_checked(repo, &mut c, |m| trust.accepts(m, time))?;
+                match trust {
+                    WaitTrust::Legacy(_) => c.coalesce_active(index, &journal.rows, &g, time)?,
+                    WaitTrust::Pqc(pqc, policy) => c.coalesce_with_v4_policy(
+                        index,
+                        &journal.rows,
+                        &g,
+                        &pqc.roster,
+                        policy,
+                        time,
+                    )?,
+                };
                 c.last_scanned_inode = journal.inode;
                 c.last_scanned_line1_digest = journal.first_digest;
                 if c.pending_deliveries[index].messages.len() == 16
@@ -337,7 +381,7 @@ fn ack(repo: &Path, actor: &str, f: &Flags, pin: EndpointId) -> Result<serde_jso
             }
         }
         // Recheck current signed authority immediately before committing.
-        grant(repo, actor, pin)?;
+        recheck(repo, actor, trust, &digest, &c)?;
         save(&store, version, &mut c)?;
         if state == "PROCESSED" {
             store.remove_token(delivery)?;
@@ -391,7 +435,8 @@ struct Reconciliation {
     issuer_signature_ed25519: String,
 }
 fn reconcile(repo: &Path, actor: &str, f: &Flags, pin: EndpointId) -> Result<serde_json::Value> {
-    let (g, digest) = grant(repo, actor, pin)?;
+    let trust = WaitTrust::Legacy(pin);
+    let (g, digest) = grant(repo, actor, trust)?;
     let proof: Reconciliation = serde_json::from_slice(&read_private_path(
         Path::new(required(f, "--owner-proof-file")?),
         64 * 1024,
@@ -499,7 +544,7 @@ fn reconcile(repo: &Path, actor: &str, f: &Flags, pin: EndpointId) -> Result<ser
         _ => return Err("INVALID_OWNER_PROOF".into()),
     }
     c.validate(&g, &digest)?;
-    grant(repo, actor, pin)?;
+    recheck(repo, actor, trust, &digest, &c)?;
     if proof.expires_at_unix < now() {
         return Err("INVALID_OWNER_PROOF".into());
     }
@@ -518,7 +563,7 @@ fn wait_subscribed<S, F>(
     repo: &Path,
     actor: &str,
     f: &Flags,
-    pin: EndpointId,
+    trust: WaitTrust<'_>,
     mut subscribe: S,
     mut changed: F,
 ) -> Result<(u8, serde_json::Value)>
@@ -538,7 +583,7 @@ where
     let deadline = Instant::now() + Duration::from_secs(timeout);
     let store = PrivateStore::open(repo, "cursors", actor)?;
     loop {
-        let (g, digest) = grant(repo, actor, pin)?;
+        let (g, digest) = grant(repo, actor, trust)?;
         let mut c = {
             let _lock = store.lock()?;
             load(&store, &g, &digest)?
@@ -563,8 +608,14 @@ where
                 .as_secs()
                 .clamp(1, 3600),
         )?;
-        let journal = anchored_snapshot(repo, &mut c)?;
-        c.scan(&journal.rows, &g, now())?;
+        let time = now();
+        let journal = anchored_snapshot_checked(repo, &mut c, |m| trust.accepts(m, time))?;
+        match trust {
+            WaitTrust::Legacy(_) => c.scan(&journal.rows, &g, time)?,
+            WaitTrust::Pqc(pqc, policy) => {
+                c.scan_with_v4_policy(&journal.rows, &g, &pqc.roster, policy, time)?
+            }
+        };
         c.last_scanned_inode = journal.inode;
         c.last_scanned_line1_digest = journal.first_digest;
         if let Some(index) = c
@@ -586,7 +637,7 @@ where
             {
                 return Err("BACKPRESSURE_PENDING_FULL".into());
             }
-            grant(repo, actor, pin)?;
+            recheck(repo, actor, trust, &digest, &c)?;
             {
                 let lock = store.lock()?;
                 let current = load(&store, &g, &digest)?;
@@ -637,7 +688,14 @@ fn wait<F>(
 where
     F: FnMut(&Path, u64, u64, u64) -> Result<bool>,
 {
-    wait_subscribed(repo, actor, flags, pin, |_, _| Ok(()), changed)
+    wait_subscribed(
+        repo,
+        actor,
+        flags,
+        WaitTrust::Legacy(pin),
+        |_, _| Ok(()),
+        changed,
+    )
 }
 pub fn run<S, F>(
     args: &[String],
@@ -660,12 +718,27 @@ where
         crate::agent_instance::ActorAddress::parse(actor)
             .and_then(crate::agent_instance::ActorAddress::require_instance)
             .map_err(|_| "QUALIFIED_ACTOR_REQUIRED")?;
-        let pin = owner_public()?;
+        let policy = BusV4Policy::configured("CHINWAG_BUS_SIG_POLICY")?;
+        let pqc;
+        let trust = if policy.is_some() || PqcTrust::configured() {
+            pqc = PqcTrust::load(now())?;
+            WaitTrust::Pqc(&pqc, policy.unwrap_or(BusV4Policy::DualTransition))
+        } else {
+            WaitTrust::Legacy(owner_public()?)
+        };
         match args[0].as_str() {
-            "enroll-host" => Ok((0, enroll(repo, actor, &f, pin)?)),
-            "wait-ack" => Ok((0, ack(repo, actor, &f, pin)?)),
-            "wait-reconcile" => Ok((0, reconcile(repo, actor, &f, pin)?)),
-            "wait" => wait_subscribed(repo, actor, &f, pin, subscribe, changed),
+            "enroll-host" => Ok((0, enroll(repo, actor, &f, trust)?)),
+            "wait-ack" => Ok((0, ack(repo, actor, &f, trust)?)),
+            "wait-reconcile" => match trust {
+                WaitTrust::Pqc(_, BusV4Policy::StrictPqcOnly) => {
+                    Err("LEGACY_RECONCILIATION_REJECTED".into())
+                }
+                WaitTrust::Pqc(_, BusV4Policy::DualTransition) => {
+                    Ok((0, reconcile(repo, actor, &f, owner_public()?)?))
+                }
+                WaitTrust::Legacy(pin) => Ok((0, reconcile(repo, actor, &f, pin)?)),
+            },
+            "wait" => wait_subscribed(repo, actor, &f, trust, subscribe, changed),
             _ => Err("UNKNOWN_WAIT_COMMAND".into()),
         }
     })();
@@ -695,6 +768,7 @@ mod tests {
     use super::*;
     use crate::bus_federation::BusMessage;
     use crate::bus_wait_core::Delivery;
+    use crate::bus_wait_grant::Authority;
     use crate::bus_wait_message::hex;
     use iroh::SecretKey;
     use std::os::unix::fs::PermissionsExt;
@@ -812,6 +886,219 @@ mod tests {
                 ),
             ])
         }
+    }
+
+    #[test]
+    fn native_wait_v4_enrollment_scan_rotation_and_active_coalescing() {
+        use crate::bus_v4::{run_policy_cases, sign_bus_message_v4};
+        use chinwag_pqc::{
+            mldsa::MlDsa65Seed,
+            trust::{CustodyMode, HostAuthorityV2, HostEnrollmentV4},
+        };
+        use std::fs;
+        let Some(dir) = run_policy_cases("CHINWAG_BUS_SIG_POLICY") else {
+            return;
+        };
+        let strict = std::env::var("CHINWAG_BUS_SIG_POLICY").unwrap() == "strict_pqc";
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert!(home.starts_with(&dir));
+        let actor = "WORKHORSE#fixture";
+        let invoke = |repo: &Path, command: &str, flags: &[&str], expected: u8| {
+            let args = [
+                command,
+                "--repo",
+                repo.to_str().unwrap(),
+                "--for",
+                actor,
+                "--json",
+            ]
+            .into_iter()
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+            let (mut out, mut err) = (vec![], vec![]);
+            let code = run(
+                &args,
+                &mut out,
+                &mut err,
+                |_, _| Ok(()),
+                |_, _, _, _| Ok(false),
+            );
+            assert_eq!(
+                code,
+                expected,
+                "{command}: {}",
+                String::from_utf8_lossy(&err)
+            );
+            if out.is_empty() {
+                return json!(String::from_utf8(err).unwrap());
+            }
+            serde_json::from_slice(&out).unwrap()
+        };
+        // A correctly signed v3/v1 pair remains usable only in transition.
+        let legacy = Fixture::new(actor, "#eng", "TEST");
+        let signing = home.join(".chinwag/signing");
+        fs::create_dir_all(&signing).unwrap();
+        fs::write(
+            signing.join("owner_ed25519.pub"),
+            legacy.owner.public().to_string(),
+        )
+        .unwrap();
+        let result = invoke(&legacy.root, "wait", &[], if strict { 2 } else { 124 });
+        if strict {
+            assert!(
+                result
+                    .as_str()
+                    .unwrap()
+                    .contains("LEGACY_ENROLLMENT_REJECTED")
+            );
+        }
+
+        // A v4-only enrollment must not depend on the old owner pin.
+        fs::remove_file(signing.join("owner_ed25519.pub")).unwrap();
+        let repo = home.join("repo");
+        fs::create_dir(&repo).unwrap();
+        PrivateStore::open(&repo, "enrollments", actor).unwrap();
+        let authority_path = repo.join(".chinwag/bus/enrollments/authority-state.json");
+        let grant_path = home.join("grant.json");
+        let write = |path: &Path, bytes: &[u8]| {
+            fs::write(path, bytes).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let authority = fs::read(dir.join("authority")).unwrap();
+        write(&authority_path, &authority);
+        let owner = MlDsa65Seed::load_from_0600_file_nofollow(&dir.join("owner.seed")).unwrap();
+        let sender = MlDsa65Seed::load_from_0600_file_nofollow(&dir.join("bus.seed")).unwrap();
+        let mut g = HostEnrollmentV4 {
+            schema: String::new(),
+            grant_id: "grant-4".into(),
+            authority_epoch: 3,
+            actor: actor.into(),
+            host_kind: "codex_app_server".into(),
+            host_version: "fixture".into(),
+            host_node: None,
+            conversation_id: "fixture".into(),
+            device_pubkey_mldsa65_b64url: MlDsa65Seed::generate()
+                .unwrap()
+                .verifying_key()
+                .to_b64url(),
+            custody_mode: CustodyMode::SecureEnclave {
+                key_reference_id: "device".into(),
+            },
+            supports_idempotent_admission_lookup: false,
+            owner: "fixture".into(),
+            granted_capabilities: vec!["bus_wait".into(), "same_chat_wake".into()],
+            allowed_rooms: vec!["#eng".into()],
+            allowed_tasks: vec!["TEST".into()],
+            max_turns_quota: 3,
+            enrolled_at_unix: now() - 1,
+            expires_at_unix: now() + 3600,
+            issuer_key_id_sha256_hex: String::new(),
+            issuer_signature_mldsa65_b64url: String::new(),
+        };
+        g.sign_in_place(&owner).unwrap();
+        let flags = [
+            "--grant-file",
+            grant_path.to_str().unwrap(),
+            "--current-tail",
+        ];
+        let mut forged = g.clone();
+        forged.max_turns_quota = 4;
+        write(&grant_path, &serde_json::to_vec(&forged).unwrap());
+        invoke(&repo, "enroll-host", &flags, 2);
+        write(&grant_path, &serde_json::to_vec(&g).unwrap());
+        let receipt = invoke(&repo, "enroll-host", &flags, 0);
+        assert_eq!(
+            receipt["grant_digest_sha256"],
+            hash(&serde_json::to_vec(&g).unwrap())
+        );
+        let mut invalid: HostAuthorityV2 = serde_json::from_slice(&authority).unwrap();
+        invalid.revoked_grant_ids.push("unrelated".into());
+        write(&authority_path, &serde_json::to_vec(&invalid).unwrap());
+        invoke(&repo, "wait", &[], 2);
+        write(&authority_path, &authority);
+
+        let row = |seq: u64| {
+            let mut m: BusMessage = serde_json::from_value(json!({
+                "id":"pending","seq":seq,"ts_unix":now()+seq,"ts_iso":"fixture","room":"#eng",
+                "sender":"INFRAJR#fixture","sender_cast":"INFRAJR","sender_endpoint_id":"a".repeat(64),
+                "to":actor,"task_id":"TEST","digest_sha256":"",
+                "body":format!(r#"{{"event_kind":"chat_message","reply_policy":"ReplyRequired","schema":"chinwag.bus.body.v1","text":"wake 🦀 {seq}"}}"#)
+            })).unwrap();
+            sign_bus_message_v4(&mut m, &sender).unwrap();
+            m
+        };
+        let batch = |start| {
+            let mut forged = row(start);
+            // Preserve the digest, id, and all fields except the v4 signature.
+            let signature = forged.signature_mldsa65_b64url.as_mut().unwrap();
+            let replacement = if signature.starts_with('A') { "B" } else { "A" };
+            signature.replace_range(..1, replacement);
+            forged.sig_verified = true;
+            let mut downgrade = row(start + 1);
+            downgrade.sig_version = None;
+            downgrade.signature_mldsa65_b64url = None;
+            downgrade.sender_key_id_mldsa65 = None;
+            let ed = SecretKey::generate();
+            downgrade.sender_endpoint_id = ed.public().to_string();
+            downgrade.pubkey_ed25519 = Some(downgrade.sender_endpoint_id.clone());
+            downgrade.digest_sha256 = crate::bus_wait_message::message_digest(&downgrade);
+            downgrade.id = format!(
+                "bus-{}-{}",
+                downgrade.ts_unix,
+                &downgrade.digest_sha256[..8]
+            );
+            let payload = crate::bus_wait_message::signing_payload(&downgrade);
+            downgrade.signature_ed25519 = Some(hex(&ed.sign(payload.as_bytes()).to_bytes()));
+            downgrade.sig_verified = true;
+            [forged, downgrade, row(start + 2)]
+        };
+        let journal = repo.join(".chinwag/bus/messages.jsonl");
+        let lines = |rows: &[BusMessage]| {
+            rows.iter()
+                .map(|m| format!("{}\n", serde_json::to_string(m).unwrap()))
+                .collect::<String>()
+        };
+        let first = batch(1);
+        write(&journal, lines(&first).as_bytes());
+        let delivery = invoke(&repo, "wait", &[], 0);
+        assert_eq!(delivery["messages"], json!([first[2]]));
+        fs::rename(&journal, journal.with_extension("jsonl.1")).unwrap();
+        let mut overlap = first[2].clone();
+        overlap.seq = 1;
+        let second = batch(2);
+        write(&journal, (lines(&[overlap]) + &lines(&second)).as_bytes());
+        let ack = invoke(
+            &repo,
+            "wait-ack",
+            &[
+                "--delivery-id",
+                delivery["delivery_id"].as_str().unwrap(),
+                "--admission-request-id",
+                delivery["admission_request_id"].as_str().unwrap(),
+                "--handoff-token-file",
+                delivery["handoff_token_file"].as_str().unwrap(),
+                "--msg-id",
+                &first[2].id,
+                "--digest-sha256",
+                &first[2].digest_sha256,
+                "--state",
+                "PENDING_ACTIVE_TURN",
+                "--admission-id",
+                "active",
+            ],
+            0,
+        );
+        assert_eq!(ack["pending_messages"], json!([first[2], second[2]]));
+        let c: Cursor = PrivateStore::open(&repo, "cursors", actor)
+            .unwrap()
+            .read()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (c.turns_reserved, c.turns_used, c.last_scanned_seq),
+            (1, 0, 4)
+        );
     }
 
     #[test]
@@ -949,9 +1236,14 @@ mod tests {
         let mut wrong = args.clone();
         wrong.insert("--msg-id".into(), "wrong".into());
         assert!(
-            ack(&f.root, &f.grant.actor, &wrong, f.owner.public())
-                .unwrap_err()
-                .contains("UNAUTHORIZED")
+            ack(
+                &f.root,
+                &f.grant.actor,
+                &wrong,
+                WaitTrust::Legacy(f.owner.public())
+            )
+            .unwrap_err()
+            .contains("UNAUTHORIZED")
         );
         let wrong_file = f.root.join("wrong-token");
         std::fs::write(&wrong_file, "c".repeat(64)).unwrap();
@@ -962,20 +1254,39 @@ mod tests {
             wrong_file.to_string_lossy().into(),
         );
         assert!(
-            ack(&f.root, &f.grant.actor, &wrong, f.owner.public())
-                .unwrap_err()
-                .contains("UNAUTHORIZED")
+            ack(
+                &f.root,
+                &f.grant.actor,
+                &wrong,
+                WaitTrust::Legacy(f.owner.public())
+            )
+            .unwrap_err()
+            .contains("UNAUTHORIZED")
         );
         let mut premature = args.clone();
         premature.insert("--turn-id".into(), "premature".into());
-        assert!(ack(&f.root, &f.grant.actor, &premature, f.owner.public()).is_err());
+        assert!(
+            ack(
+                &f.root,
+                &f.grant.actor,
+                &premature,
+                WaitTrust::Legacy(f.owner.public())
+            )
+            .is_err()
+        );
         for state in [
             "HOST_CALL_DISPATCHING",
             "PENDING_ACTIVE_TURN",
             "HOST_ADMITTED",
         ] {
             args.insert("--state".into(), state.into());
-            ack(&f.root, &f.grant.actor, &args, f.owner.public()).unwrap();
+            ack(
+                &f.root,
+                &f.grant.actor,
+                &args,
+                WaitTrust::Legacy(f.owner.public()),
+            )
+            .unwrap();
         }
         assert_eq!((f.cursor().turns_reserved, f.cursor().turns_used), (0, 1));
         assert!(
@@ -985,9 +1296,21 @@ mod tests {
         );
         args.insert("--state".into(), "HOST_TURN_STARTED".into());
         args.insert("--turn-id".into(), "turn".into());
-        ack(&f.root, &f.grant.actor, &args, f.owner.public()).unwrap();
+        ack(
+            &f.root,
+            &f.grant.actor,
+            &args,
+            WaitTrust::Legacy(f.owner.public()),
+        )
+        .unwrap();
         args.insert("--state".into(), "PROCESSED".into());
-        ack(&f.root, &f.grant.actor, &args, f.owner.public()).unwrap();
+        ack(
+            &f.root,
+            &f.grant.actor,
+            &args,
+            WaitTrust::Legacy(f.owner.public()),
+        )
+        .unwrap();
         assert!(!token_file.exists());
         assert!(f.cursor().pending_deliveries.is_empty());
         assert_eq!(f.cursor().completed_recent_digests.len(), 1);
@@ -1196,7 +1519,7 @@ mod tests {
             &f.root,
             &f.grant.actor,
             &Flags::new(),
-            f.owner.public(),
+            WaitTrust::Legacy(f.owner.public()),
             |_, _| Ok(()),
             |_, _, _, _| panic!("an existing generation must resolve before idle"),
         )
@@ -1212,7 +1535,7 @@ mod tests {
             &f.root,
             &f.grant.actor,
             &Flags::new(),
-            f.owner.public(),
+            WaitTrust::Legacy(f.owner.public()),
             |_, _| {
                 assert!(f.store().lock().is_ok());
                 let mut c = f.cursor();
@@ -1258,7 +1581,7 @@ mod tests {
             &f.root,
             &f.grant.actor,
             &Flags::new(),
-            f.owner.public(),
+            WaitTrust::Legacy(f.owner.public()),
             |_, _| {
                 assert_eq!(registrations, 0);
                 registrations += 1;
@@ -1282,7 +1605,7 @@ mod tests {
             &f.root,
             &f.grant.actor,
             &Flags::new(),
-            f.owner.public(),
+            WaitTrust::Legacy(f.owner.public()),
             |_, _| panic!("held recovery precedes subscriptions"),
             |_, _, _, _| Ok(false),
         )
