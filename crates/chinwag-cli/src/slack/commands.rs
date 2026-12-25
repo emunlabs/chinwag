@@ -29,9 +29,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const DEFAULT_SLACK_WEB_ORIGIN: &str = "https://slack.chinwag.sh";
-pub const DEFAULT_SLACK_RELAY_INGRESS: &str = "https://relay.chinwag.sh/v1/slack/beats";
-
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -53,18 +50,65 @@ fn default_state_dir() -> PathBuf {
     PathBuf::from(".chinwag/slack")
 }
 
-fn default_relay_endpoint() -> String {
-    std::env::var("CHINWAG_SLACK_RELAY_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_SLACK_RELAY_INGRESS.to_owned())
+fn read_slack_toml_string(path: &Path, key: &str) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    let doc = toml::from_str::<toml::Value>(&raw).ok()?;
+    doc.get(key)
+        .and_then(toml::Value::as_str)
+        .or_else(|| {
+            doc.get("slack")
+                .and_then(toml::Value::as_table)
+                .and_then(|t| t.get(key))
+                .and_then(toml::Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
 }
 
-fn default_connect_origin() -> String {
-    std::env::var("CHINWAG_SLACK_CONNECT_ORIGIN")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_SLACK_WEB_ORIGIN.to_owned())
+fn load_configured_slack_url(state_dir: &Path, env_var: &str, toml_key: &str) -> Option<String> {
+    if let Ok(val) = std::env::var(env_var) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    if let Some(val) = read_slack_toml_string(&state_dir.join("slack.toml"), toml_key) {
+        return Some(val);
+    }
+    if let Ok(cwd) = std::env::current_dir()
+        && let Some(val) = read_slack_toml_string(&cwd.join(".chinwag").join("slack.toml"), toml_key)
+    {
+        return Some(val);
+    }
+    None
+}
+
+fn resolve_relay_endpoint(args: &[String], state_dir: &Path) -> Result<String, String> {
+    if let Some(u) = extract_flag_value(args, "--endpoint")? {
+        return Ok(u);
+    }
+    load_configured_slack_url(state_dir, "CHINWAG_SLACK_RELAY_URL", "relay_endpoint").ok_or_else(
+        || {
+            "missing required --endpoint <https://...> (or set CHINWAG_SLACK_RELAY_URL or .chinwag/slack.toml `relay_endpoint`)"
+                .to_owned()
+        },
+    )
+}
+
+fn resolve_connect_origin(args: &[String], state_dir: &Path) -> Result<String, String> {
+    if let Some(u) = extract_flag_value(args, "--connect-origin")? {
+        return Ok(u);
+    }
+    load_configured_slack_url(state_dir, "CHINWAG_SLACK_CONNECT_ORIGIN", "connect_origin")
+        .ok_or_else(|| {
+            "missing required --connect-origin <https://...> (or set CHINWAG_SLACK_CONNECT_ORIGIN or .chinwag/slack.toml `connect_origin`)"
+                .to_owned()
+        })
 }
 
 fn allow_loopback_http_from_env_or_flag(args: &[String]) -> bool {
@@ -158,9 +202,9 @@ fn print_usage(json_mode: bool, stdout: &mut dyn Write, _stderr: &mut dyn Write,
             json!({
                 "ok": code == EXIT_OK,
                 "commands": [
-                    "chinwag slack connect [--org <org_id>] [--metadata-mode strict_zk|rich_symbols] [--json]",
+                    "chinwag slack connect --org <org_id> --connect-origin <url> [--metadata-mode strict_zk|rich_symbols] [--json]",
                     "chinwag slack status [--json]",
-                    "chinwag slack test [--channel <C...>] [--endpoint <url>] [--json]",
+                    "chinwag slack test --endpoint <url> [--channel <C...>] [--json]",
                     "chinwag slack channel-map list|set|clear [--json]"
                 ],
                 "exit_codes": {
@@ -177,9 +221,9 @@ fn print_usage(json_mode: bool, stdout: &mut dyn Write, _stderr: &mut dyn Write,
         let _ = writeln!(
             stdout,
             "Usage:\n  \
-             chinwag slack connect [--org <org_id>] [--metadata-mode strict_zk|rich_symbols] [--json]\n  \
+             chinwag slack connect --org <org_id> --connect-origin <url> [--metadata-mode strict_zk|rich_symbols] [--json]\n  \
              chinwag slack status [--json]\n  \
-             chinwag slack test [--channel <C...>] [--endpoint <url>] [--json]\n  \
+             chinwag slack test --endpoint <url> [--channel <C...>] [--json]\n  \
              chinwag slack channel-map <list|set|clear> [args] [--json]"
         );
     }
@@ -475,10 +519,18 @@ fn cmd_connect(
             stderr,
         );
     };
-    let connect_origin = extract_flag_value(args, "--connect-origin")
-        .ok()
-        .flatten()
-        .unwrap_or_else(default_connect_origin);
+    let connect_origin = match resolve_connect_origin(args, state_dir) {
+        Ok(origin) => origin,
+        Err(e) => {
+            return emit_error(
+                json_mode,
+                EXIT_INVALID_ARGS_OR_ARGV_SECRET,
+                &e,
+                stdout,
+                stderr,
+            );
+        }
+    };
 
     match begin_browser_oauth_handoff(
         state_dir,
@@ -772,9 +824,8 @@ fn cmd_test(
         }
     };
 
-    let endpoint = match extract_flag_value(args, "--endpoint") {
-        Ok(Some(u)) => u,
-        Ok(None) => default_relay_endpoint(),
+    let endpoint = match resolve_relay_endpoint(args, state_dir) {
+        Ok(u) => u,
         Err(e) => {
             return emit_error(
                 json_mode,
@@ -1101,5 +1152,41 @@ fn cmd_channel_map(
             stdout,
             stderr,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn slack_connect_and_test_require_explicit_customer_endpoints() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("slack");
+
+        let connect_err = resolve_connect_origin(&[], &state_dir)
+            .expect_err("unconfigured connect origin must fail closed");
+        assert!(connect_err.contains("--connect-origin"), "{connect_err}");
+
+        let relay_err = resolve_relay_endpoint(&[], &state_dir)
+            .expect_err("unconfigured relay endpoint must fail closed");
+        assert!(relay_err.contains("--endpoint"), "{relay_err}");
+
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(
+            state_dir.join("slack.toml"),
+            "connect_origin = \"https://slack.acme.internal\"\nrelay_endpoint = \"https://relay.acme.internal/v1/slack/beats\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_connect_origin(&[], &state_dir).unwrap(),
+            "https://slack.acme.internal"
+        );
+        assert_eq!(
+            resolve_relay_endpoint(&[], &state_dir).unwrap(),
+            "https://relay.acme.internal/v1/slack/beats"
+        );
     }
 }

@@ -766,38 +766,46 @@ mod tests {
     }
 
     #[test]
-    fn committed_workspace_policy_loads_and_fully_enforces_the_ledger() {
-        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let policy = BoardPolicyTomlV1::load(&workspace_root).expect("committed board.toml loads");
+    fn workspace_policy_loads_from_disk_and_fully_enforces_the_ledger() {
+        let dir = std::env::temp_dir().join(format!(
+            "chinwag-board-policy-load-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".chinwag")).unwrap();
+        let mut expected = starter();
+        expected.board.linked_repos = vec![
+            "acme-co/product".to_string(),
+            "acme-co/tasks".to_string(),
+            "acme-co/docs".to_string(),
+        ];
+        expected.board.privacy.private_locked_seats = vec!["LEGAL".to_string()];
+        fs::write(
+            BoardPolicyTomlV1::policy_path(&dir),
+            expected.to_toml_string(),
+        )
+        .unwrap();
+
+        let policy = BoardPolicyTomlV1::load(&dir).expect("synthetic board.toml loads");
         assert_eq!(policy.schema, "chinwag.board.policy.v1");
-        assert_eq!(policy.board.org, "emunlabs");
-        assert_eq!(policy.board.project_number, 1);
-        assert_eq!(
-            policy.board.project_id.as_deref(),
-            Some("PVT_kwDOFJPsXM4BrFUV")
-        );
-        assert_eq!(policy.board.public_repo, "emunlabs/chinwag");
-        assert_eq!(
-            policy.board.private_repo.as_deref(),
-            Some("emunlabs/chinwag-tasks")
-        );
+        assert_eq!(policy.board.org, "acme-co");
+        assert_eq!(policy.board.project_number, 7);
+        assert_eq!(policy.board.project_id.as_deref(), Some("PVT_example"));
+        assert_eq!(policy.board.public_repo, "acme-co/product");
+        assert_eq!(policy.board.private_repo.as_deref(), Some("acme-co/tasks"));
         assert_eq!(
             policy.board.linked_repos,
-            [
-                "emunlabs/chinwag",
-                "emunlabs/chinwag-tasks",
-                "emunlabs/chinwag-website",
-                "emunlabs/chinwag-edge-proxy"
-            ]
+            ["acme-co/product", "acme-co/tasks", "acme-co/docs"]
         );
-        assert_eq!(policy.board.ticket_prefix, "CHWG");
+        assert_eq!(policy.board.ticket_prefix, "ACME");
         assert!(policy.board.disallow_raw_bypass);
         assert_eq!(
             policy.ledger().allow_deliverable_kinds,
             ["code", "artifact"]
         );
         assert_eq!(policy.ledger_tracking_gaps(), Vec::<String>::new());
-        assert!(policy.locks_seat_private("PATENT"));
+        assert!(policy.locks_seat_private("LEGAL"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

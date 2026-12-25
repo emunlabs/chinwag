@@ -29,46 +29,39 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn user_home() -> String {
-    std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_owned())
+const MAX_CRDB_TEXT_BYTES: usize = 60_000;
+const UNKNOWN_COMMIT: &str = "unknown";
+
+fn memory_fts_db_path(repo_root: &Path) -> PathBuf {
+    repo_root.join(".chinwag").join("memory_fts.sqlite")
 }
-fn default_repo_root() -> String {
-    format!("{}/WORKSPACE/chinwag", user_home())
+
+fn leann_index_path(repo_root: &Path) -> PathBuf {
+    repo_root.join(".chinwag").join("memory.crdb.leann")
 }
-fn default_planner_db_for_repo(repo_root: &Path, explicit_repo: bool) -> String {
-    if explicit_repo {
-        return repo_root
-            .join(".chinwag")
-            .join("memory_fts.sqlite")
-            .to_string_lossy()
-            .into_owned();
-    }
-    let legacy = format!(
-        "{}/WORKSPACE/delivery-planner/data/planner.sqlite",
-        user_home()
-    );
-    if Path::new(&legacy)
-        .parent()
-        .is_some_and(|parent| parent.is_dir())
-    {
-        legacy
-    } else {
-        repo_root
-            .join(".chinwag")
-            .join("memory_fts.sqlite")
-            .to_string_lossy()
-            .into_owned()
-    }
-}
-fn default_planner_db() -> String {
-    default_planner_db_for_repo(&PathBuf::from(default_repo_root()), false)
-}
-fn infer_repo_id(repo_root: &Path) -> String {
-    let git_bin = std::env::var("CHINWAG_GIT_BIN")
+
+fn git_binary() -> String {
+    std::env::var("CHINWAG_GIT_BIN")
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "git".to_owned());
-    if let Ok(out) = Command::new(git_bin)
+        .unwrap_or_else(|| "git".to_owned())
+}
+
+fn infer_configured_repo_slug(repo_root: &Path) -> Option<String> {
+    let memory_toml = repo_root.join(".chinwag/memory.toml");
+    if let Ok(raw) = fs::read_to_string(&memory_toml)
+        && let Ok(parsed) = toml::from_str::<toml::Value>(&raw)
+        && let Some(bank) = parsed
+            .get("bank")
+            .or_else(|| parsed.get("repo_slug"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Some(bank.to_owned());
+    }
+
+    if let Ok(out) = Command::new(git_binary())
         .args([
             "-C",
             &repo_root.to_string_lossy(),
@@ -84,29 +77,67 @@ fn infer_repo_id(repo_root: &Path) -> String {
         if let Some(idx) = trimmed.rfind(':') {
             let tail = &trimmed[idx + 1..];
             if !tail.starts_with("//") && tail.contains('/') {
-                return tail.to_owned();
+                return Some(tail.to_owned());
             }
         }
         let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
         if parts.len() >= 2 {
-            return format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+            return Some(format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]));
         }
     }
-    repo_root
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("local/repo")
-        .to_owned()
+    None
 }
-fn default_leann_path() -> String {
-    format!(
-        "{}/WORKSPACE/chinwag/.chinwag/memory.crdb.leann",
-        user_home()
-    )
+
+fn infer_repo_id(repo_root: &Path) -> String {
+    infer_configured_repo_slug(repo_root).unwrap_or_else(|| {
+        repo_root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
+            .to_owned()
+    })
 }
-const DEFAULT_COMMIT_SHA: &str = "b1745094d9cb9014361fca30c7de3535c140dd20";
-const MAX_CRDB_TEXT_BYTES: usize = 60_000;
+
+fn infer_head_commit(repo_root: &Path) -> String {
+    if let Ok(out) = Command::new(git_binary())
+        .args(["-C", &repo_root.to_string_lossy(), "rev-parse", "HEAD"])
+        .output()
+        && out.status.success()
+    {
+        let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !sha.is_empty() {
+            return sha;
+        }
+    }
+    UNKNOWN_COMMIT.to_owned()
+}
+
+fn resolve_memory_bank(explicit: Option<String>, repo_root: &Path) -> Option<String> {
+    if let Some(b) = explicit.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        return Some(b);
+    }
+    if let Ok(env_bank) = std::env::var("CHINWAG_MEMORY_BANK") {
+        let trimmed = env_bank.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    infer_configured_repo_slug(repo_root)
+}
+
+fn resolve_memory_author(explicit: Option<String>) -> Option<String> {
+    if let Some(a) = explicit.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        return Some(a);
+    }
+    if let Ok(env_actor) = std::env::var("CHINWAG_ACTOR") {
+        let trimmed = env_actor.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -139,7 +170,7 @@ fn short_hash(parts: &[&str], ts_ms: i64) -> String {
 
 fn resolve_repo_root(crdb_path: Option<&Path>) -> PathBuf {
     let Some(path) = crdb_path else {
-        return PathBuf::from(default_repo_root());
+        return std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     };
     if path.file_name().is_some_and(|n| n == "state.crdb")
         && let Some(chinwag_dir) = path.parent()
@@ -366,6 +397,11 @@ fn read_crdb_snapshot(repo_root: &Path) -> Result<(Vec<Json>, Vec<Json>, Json), 
 }
 
 fn run_python_sqlite(script: &str, payload: &Json) -> Result<Json, String> {
+    if let Some(db_str) = payload.get("db_path").and_then(Json::as_str)
+        && let Some(parent) = Path::new(db_str).parent()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
     let input_str = serde_json::to_string(payload).map_err(|e| e.to_string())?;
     let mut child = Command::new("/usr/bin/python3")
         .arg("-c")
@@ -391,19 +427,19 @@ fn run_python_sqlite(script: &str, payload: &Json) -> Result<Json, String> {
 }
 
 const PY_SCHEMA_AND_OPS: &str = r#"
-import sys, json, sqlite3, re, os, time, urllib.request
+import sys, json, sqlite3, re, os
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS chinwag_memories (
   id TEXT PRIMARY KEY NOT NULL,
-  bank TEXT NOT NULL DEFAULT 'spector-fleet',
+  bank TEXT NOT NULL DEFAULT '',
   category TEXT NOT NULL DEFAULT 'observation',
   context TEXT NOT NULL DEFAULT '',
   content TEXT NOT NULL DEFAULT '',
   tombstone_reason TEXT NOT NULL DEFAULT '',
   file_scope TEXT NOT NULL DEFAULT '*',
-  source_commit TEXT NOT NULL DEFAULT 'b1745094d9cb9014361fca30c7de3535c140dd20',
-  author_agent TEXT NOT NULL DEFAULT 'GEMINI-PM',
+  source_commit TEXT NOT NULL DEFAULT '',
+  author_agent TEXT NOT NULL DEFAULT '',
   entities TEXT NOT NULL DEFAULT '',
   tags TEXT NOT NULL DEFAULT '',
   document_id TEXT NOT NULL DEFAULT '',
@@ -427,9 +463,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chinwag_memories_fts USING fts5(
 );
 CREATE TABLE IF NOT EXISTS chinwag_tombstones (
   id TEXT PRIMARY KEY NOT NULL,
-  repo_id TEXT NOT NULL DEFAULT 'emunlabs/chinwag',
+  repo_id TEXT NOT NULL DEFAULT '',
   branch_ref TEXT NOT NULL DEFAULT 'refs/heads/main',
-  source_commit TEXT NOT NULL DEFAULT 'b1745094d9cb9014361fca30c7de3535c140dd20',
+  source_commit TEXT NOT NULL DEFAULT '',
   file_scope TEXT NOT NULL DEFAULT '*',
   symbol_hash TEXT NOT NULL DEFAULT 'HEAD',
   attempted_action TEXT NOT NULL DEFAULT '',
@@ -513,7 +549,7 @@ if op == "retain":
         (
             mid, m["bank"], m.get("category", "observation"), m["context"], m["content"],
             m.get("tombstone_reason", ""), m["file_scope"], m["source_commit"],
-            m.get("author_agent", "GEMINI-PM"), m.get("entities", ""), m.get("tags", ""),
+            m.get("author_agent", ""), m.get("entities", ""), m.get("tags", ""),
             m.get("document_id", ""), m.get("origin", "native"), m["created_at_ms"],
             m.get("occurred_at", "")
         )
@@ -539,13 +575,16 @@ if op == "retain":
 elif op == "tombstone":
     t = req["tombstone"]
     tid = t["id"]
+    repo_id = t.get("repo_id", "")
+    bank = t.get("bank", "")
+    author_agent = t.get("author_agent", "")
     con.execute(
         """INSERT OR REPLACE INTO chinwag_tombstones
            (id, repo_id, branch_ref, source_commit, file_scope, symbol_hash,
             attempted_action, failure, reason, alternative, evidence_hash, created_at_ms)
            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
-            tid, "emunlabs/chinwag", "refs/heads/main", t["source_commit"], t["file_scope"],
+            tid, repo_id, "refs/heads/main", t["source_commit"], t["file_scope"],
             "HEAD", t["attempted_action"], t["failure"], t["reason"], t["alternative"],
             t["evidence_hash"], t["created_at_ms"]
         )
@@ -558,8 +597,8 @@ elif op == "tombstone":
             author_agent, entities, tags, document_id, origin, created_at_ms, occurred_at)
            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
-            tid, "spector-fleet", "tombstone", f"tombstone:{t['file_scope']}", content,
-            t["reason"], t["file_scope"], t["source_commit"], "GEMINI-PM",
+            tid, bank, "tombstone", f"tombstone:{t['file_scope']}", content,
+            t["reason"], t["file_scope"], t["source_commit"], author_agent,
             t["file_scope"], "tombstone,negative-memory,do-not-repeat", "", "native-tombstone",
             t["created_at_ms"], ""
         )
@@ -569,7 +608,7 @@ elif op == "tombstone":
            (id, bank, category, context, content, tombstone_reason, file_scope, entities, tags)
            VALUES (?,?,?,?,?,?,?,?,?)""",
         (
-            tid, "spector-fleet", "tombstone", f"tombstone:{t['file_scope']}", content,
+            tid, bank, "tombstone", f"tombstone:{t['file_scope']}", content,
             t["reason"], t["file_scope"], t["file_scope"], "tombstone,negative-memory,do-not-repeat"
         )
     )
@@ -589,7 +628,6 @@ elif op == "recall":
     file_scope = req.get("file_scope")
     crdb_tombstones = req.get("crdb_tombstones", [])
 
-    # Merge CRDB tombstones with chinwag_tombstones
     tmb_by_id = {}
     for ct in crdb_tombstones:
         tmb_by_id[ct["id"]] = ct
@@ -619,7 +657,6 @@ elif op == "recall":
 
     matched_tombstones.sort(key=lambda x: x.get("score", 0.0), reverse=True)
 
-    # FTS5 + CSR Graph query
     fts_terms = [re.sub(r'[^a-zA-Z0-9_]', '', w) for w in re.findall(r'[a-zA-Z0-9_]{2,}', query) if w.lower() not in STOPWORDS]
     results = []
     seen_ids = set()
@@ -628,7 +665,7 @@ elif op == "recall":
         seen_ids.add(tmb["id"])
         results.append({
             "id": tmb["id"],
-            "bank": "spector-fleet",
+            "bank": bank_filter or tmb.get("repo_id", ""),
             "tier": "tombstone",
             "category": "tombstone",
             "directive": "DO_NOT_REPEAT",
@@ -636,7 +673,7 @@ elif op == "recall":
             "source_commit": tmb.get("source_commit", ""),
             "tombstone_reason": tmb.get("reason", ""),
             "context": f"tombstone:{tmb.get('file_scope', '*')}",
-            "content": f"🪦 TOMBSTONE [DO NOT REPEAT] ({tmb.get('file_scope','*')}): {tmb.get('reason','')} (Alternative: {tmb.get('alternative','')})",
+            "content": f"TOMBSTONE [DO NOT REPEAT] ({tmb.get('file_scope','*')}): {tmb.get('reason','')} (Alternative: {tmb.get('alternative','')})",
             "score": tmb.get("score", 100.0)
         })
 
@@ -734,12 +771,10 @@ elif op == "recall":
 
 elif op == "stats":
     total = con.execute("SELECT count(*) FROM chinwag_memories").fetchone()[0]
-    migrated = con.execute("SELECT count(*) FROM chinwag_memories WHERE origin='hindsight-migrated'").fetchone()[0]
-    native_cnt = con.execute("SELECT count(*) FROM chinwag_memories WHERE origin!='hindsight-migrated'").fetchone()[0]
     tmb_cnt = con.execute("SELECT count(*) FROM chinwag_tombstones").fetchone()[0]
     fts_cnt = con.execute("SELECT count(*) FROM chinwag_memories_fts").fetchone()[0]
     csr_cnt = con.execute("SELECT count(*) FROM chinwag_csr_edges").fetchone()[0]
-    commit_cnt = con.execute("SELECT count(*) FROM chinwag_memories WHERE source_commit != ''").fetchone()[0]
+    commit_cnt = con.execute("SELECT count(*) FROM chinwag_memories WHERE source_commit != '' AND source_commit != 'unknown'").fetchone()[0]
     banks = {r[0]: r[1] for r in con.execute("SELECT bank, count(*) FROM chinwag_memories GROUP BY bank")}
     cats = {r[0]: r[1] for r in con.execute("SELECT category, count(*) FROM chinwag_memories GROUP BY category")}
     leann_path = req.get("leann_path", "")
@@ -747,8 +782,7 @@ elif op == "stats":
     print(json.dumps({
         "ok": True,
         "total_memories": total,
-        "hindsight_migrated_count": migrated,
-        "native_memories_count": native_cnt,
+        "native_memories_count": total,
         "tombstones_count": tmb_cnt,
         "fts5_indexed_count": fts_cnt,
         "csr_graph_edges": csr_cnt,
@@ -758,146 +792,14 @@ elif op == "stats":
         "leann_csr_index_path": leann_path,
         "leann_csr_index_bytes": leann_bytes
     }))
-
-elif op == "migrate_hindsight":
-    base_url = req.get("url", "http://127.0.0.1:8888").rstrip("/")
-    default_commit = req.get("source_commit", "b1745094d9cb9014361fca30c7de3535c140dd20")
-    leann_path = req.get("leann_path", "")
-    target_bank = req.get("bank")
-
-    if target_bank:
-        banks = [target_bank]
-    else:
-        try:
-            with urllib.request.urlopen(f"{base_url}/v1/default/banks", timeout=10) as resp:
-                bdata = json.loads(resp.read().decode("utf-8"))
-                banks = [b["bank_id"] for b in bdata.get("banks", [])]
-        except Exception:
-            banks = ["spector-fleet", "spector-fleet-canary"]
-
-    migrated_by_bank = {}
-    total_migrated = 0
-    now_ms_val = int(time.time() * 1000)
-
-    con.execute("BEGIN IMMEDIATE;")
-    # Clear old migrated rows so re-running migrate-hindsight is idempotent and exact
-    if target_bank:
-        con.execute("DELETE FROM chinwag_memories WHERE origin='hindsight-migrated' AND bank=?", (target_bank,))
-    else:
-        con.execute("DELETE FROM chinwag_memories WHERE origin='hindsight-migrated'")
-
-    csr_batch = []
-    for bank_id in banks:
-        offset = 0
-        page_size = 5000
-        bank_count = 0
-        while True:
-            url = f"{base_url}/v1/default/banks/{bank_id}/memories/list?limit={page_size}&offset={offset}"
-            with urllib.request.urlopen(url, timeout=30) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            items = data.get("items", [])
-            if not items:
-                break
-            mem_rows = []
-            for item in items:
-                mid = item.get("id") or f"hs-{bank_id}-{offset}"
-                text = item.get("text") or ""
-                ctx = item.get("context") or ""
-                ftype = item.get("fact_type") or "observation"
-                doc_id = item.get("document_id") or ""
-                entities_raw = item.get("entities") or ""
-                if isinstance(entities_raw, list):
-                    entities_str = ", ".join(str(x) for x in entities_raw)
-                else:
-                    entities_str = str(entities_raw)
-                tags_raw = item.get("tags") or []
-                if isinstance(tags_raw, list):
-                    tags_str = ",".join(str(x) for x in tags_raw)
-                else:
-                    tags_str = str(tags_raw)
-                occ = item.get("mentioned_at") or item.get("date") or ""
-                # Infer file_scope if path appears in context or text
-                fscope = "*"
-                if "hosted-relay" in ctx or "hosted-relay" in text:
-                    fscope = "hosted-relay/**"
-                elif "chinwag-mcp" in ctx or "chinwag-mcp" in text:
-                    fscope = "crates/chinwag-mcp/**"
-                elif "chinwag-claim" in ctx or "chinwag-claim" in text:
-                    fscope = "crates/chinwag-claim/**"
-                elif "chinwag-swarm" in ctx or "chinwag-swarm" in text:
-                    fscope = "crates/chinwag-swarm/**"
-                elif "wiki/" in ctx or "wiki/" in text:
-                    fscope = "wiki/**"
-                mem_rows.append((
-                    mid, bank_id, ftype, ctx, text, "", fscope, default_commit,
-                    "HINDSIGHT-CUTOVER", entities_str, tags_str, doc_id,
-                    "hindsight-migrated", now_ms_val, occ
-                ))
-                if entities_str:
-                    for ent in entities_str.split(","):
-                        ent_clean = ent.strip().lower()[:32]
-                        if len(ent_clean) >= 3 and ent_clean not in STOPWORDS:
-                            csr_batch.append((ent_clean, mid, 1.5))
-            con.executemany(
-                """INSERT OR REPLACE INTO chinwag_memories
-                   (id, bank, category, context, content, tombstone_reason, file_scope, source_commit,
-                    author_agent, entities, tags, document_id, origin, created_at_ms, occurred_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                mem_rows
-            )
-            bank_count += len(items)
-            total_migrated += len(items)
-            offset += len(items)
-            if offset >= data.get("total", 0):
-                break
-        migrated_by_bank[bank_id] = bank_count
-
-    # Rebuild FTS5 index from chinwag_memories in one fast C-level SQLite statement
-    con.execute("DELETE FROM chinwag_memories_fts;")
-    con.execute(
-        """INSERT INTO chinwag_memories_fts
-           (id, bank, category, context, content, tombstone_reason, file_scope, entities, tags)
-           SELECT id, bank, category, context, content, tombstone_reason, file_scope, entities, tags
-           FROM chinwag_memories;"""
-    )
-    if csr_batch:
-        con.executemany(
-            "INSERT OR REPLACE INTO chinwag_csr_edges(term, memory_id, weight) VALUES (?,?,?)",
-            csr_batch
-        )
-    con.commit()
-
-    # Write LEANN CSR graph snapshot header + top compressed sparse row offsets
-    if leann_path:
-        os.makedirs(os.path.dirname(leann_path), exist_ok=True)
-        top_terms = con.execute(
-            "SELECT term, count(*) as c FROM chinwag_csr_edges GROUP BY term ORDER BY c DESC LIMIT 2048"
-        ).fetchall()
-        csr_summary = {
-            "format": "CHINWAG-LEANN-CSR-v1",
-            "source_commit": default_commit,
-            "total_memories": total_migrated,
-            "banks": migrated_by_bank,
-            "csr_edge_count": len(csr_batch),
-            "top_terms": [{ "term": r[0], "degree": r[1] } for r in top_terms[:256]],
-            "generated_at_ms": now_ms_val
-        }
-        with open(leann_path, "wb") as f:
-            raw = json.dumps(csr_summary, separators=(',', ':')).encode("utf-8")
-            f.write(b"LEANNCSR\x00\x01" + raw)
-            os.chmod(leann_path, 0o600)
-
-    print(json.dumps({
-        "ok": True,
-        "total_migrated": total_migrated,
-        "banks": migrated_by_bank,
-        "csr_edges_built": len(csr_batch),
-        "leann_path": leann_path
-    }))
 "#;
 
 pub fn run_memory(request: MemoryRequest, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     let repo_root = resolve_repo_root(request.crdb.as_deref());
+    let db_path = memory_fts_db_path(&repo_root)
+        .to_string_lossy()
+        .into_owned();
+    let leann_path = leann_index_path(&repo_root).to_string_lossy().into_owned();
     let ts_ms = now_ms();
 
     match request.action {
@@ -911,13 +813,29 @@ pub fn run_memory(request: MemoryRequest, out: &mut dyn Write, err: &mut dyn Wri
             agent,
             tags,
         } => {
-            let source_commit = commit.unwrap_or_else(|| DEFAULT_COMMIT_SHA.to_owned());
+            let Some(resolved_bank) = resolve_memory_bank(bank, &repo_root) else {
+                let _ = writeln!(
+                    err,
+                    "chinwag memory retain: --bank is required (or configure bank in .chinwag/memory.toml or git remote origin)"
+                );
+                return 2;
+            };
+            let Some(author) = resolve_memory_author(agent) else {
+                let _ = writeln!(
+                    err,
+                    "chinwag memory retain: author is required (pass --author <ACTOR> or set CHINWAG_ACTOR)"
+                );
+                return 2;
+            };
+            let source_commit = commit
+                .map(|c| c.trim().to_owned())
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| infer_head_commit(&repo_root));
             let scope = file_scope.unwrap_or_else(|| "*".to_owned());
-            let author = agent.unwrap_or_else(|| "GEMINI-PM".to_owned());
             let mem_id = id.unwrap_or_else(|| {
                 format!(
                     "mem-{ts_ms}-{}",
-                    short_hash(&[&bank, &context, &content, &scope], ts_ms)
+                    short_hash(&[&resolved_bank, &context, &content, &scope], ts_ms)
                 )
             });
 
@@ -925,7 +843,7 @@ pub fn run_memory(request: MemoryRequest, out: &mut dyn Write, err: &mut dyn Wri
                 &repo_root,
                 &MemoryPinWrite {
                     id: &mem_id,
-                    bank: &bank,
+                    bank: &resolved_bank,
                     context: &context,
                     content: &content,
                     source_commit: &source_commit,
@@ -967,10 +885,10 @@ pub fn run_memory(request: MemoryRequest, out: &mut dyn Write, err: &mut dyn Wri
 
             let payload = json!({
                 "op": "retain",
-                "db_path": &default_planner_db(),
+                "db_path": &db_path,
                 "memory": {
                     "id": mem_id,
-                    "bank": bank,
+                    "bank": resolved_bank,
                     "category": "observation",
                     "context": context,
                     "content": content,
@@ -995,7 +913,8 @@ pub fn run_memory(request: MemoryRequest, out: &mut dyn Write, err: &mut dyn Wri
                 "ok": true,
                 "action": "retain",
                 "id": mem_id,
-                "bank": bank,
+                "bank": resolved_bank,
+                "author": author,
                 "context": context,
                 "content": content,
                 "file_scope": scope,
@@ -1013,6 +932,8 @@ pub fn run_memory(request: MemoryRequest, out: &mut dyn Write, err: &mut dyn Wri
 
         MemoryAction::Tombstone {
             id,
+            bank,
+            agent,
             file_scope,
             reason,
             commit,
@@ -1024,10 +945,13 @@ pub fn run_memory(request: MemoryRequest, out: &mut dyn Write, err: &mut dyn Wri
             required_patterns,
         } => {
             let explicit_repo = request.crdb.is_some();
-            let regression_commit = commit
-                .clone()
-                .unwrap_or_else(|| crate::regression_ratchet::infer_head_commit(&repo_root));
-            let source_commit = commit.unwrap_or_else(|| DEFAULT_COMMIT_SHA.to_owned());
+            let source_commit = commit
+                .map(|c| c.trim().to_owned())
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| infer_head_commit(&repo_root));
+            let resolved_bank = resolve_memory_bank(bank, &repo_root).unwrap_or_default();
+            let author = resolve_memory_author(agent).unwrap_or_default();
+            let repo_id = infer_repo_id(&repo_root);
             let raw_reason = reason;
             let raw_act = attempted_action
                 .unwrap_or_else(|| format!("Modifying {file_scope} with rejected pattern"));
@@ -1041,7 +965,7 @@ pub fn run_memory(request: MemoryRequest, out: &mut dyn Write, err: &mut dyn Wri
                     &repo_root,
                     &crate::regression_ratchet::PromoteRegressionInput {
                         id: &id,
-                        source_commit: &regression_commit,
+                        source_commit: &source_commit,
                         file_scope: &file_scope,
                         attempted_action: &raw_act,
                         failure: &raw_fail,
@@ -1092,12 +1016,14 @@ pub fn run_memory(request: MemoryRequest, out: &mut dyn Write, err: &mut dyn Wri
                 }
             };
 
-            let planner_db_path = default_planner_db_for_repo(&repo_root, explicit_repo);
             let payload = json!({
                 "op": "tombstone",
-                "db_path": &planner_db_path,
+                "db_path": &db_path,
                 "tombstone": {
                     "id": id,
+                    "repo_id": repo_id,
+                    "bank": resolved_bank,
+                    "author_agent": author,
                     "source_commit": source_commit,
                     "file_scope": file_scope,
                     "attempted_action": act,
@@ -1165,7 +1091,7 @@ pub fn run_memory(request: MemoryRequest, out: &mut dyn Write, err: &mut dyn Wri
                 read_crdb_snapshot(&repo_root).unwrap_or_default();
             let payload = json!({
                 "op": "recall",
-                "db_path": &default_planner_db(),
+                "db_path": &db_path,
                 "query": query,
                 "limit": limit,
                 "bank": bank,
@@ -1212,9 +1138,9 @@ pub fn run_memory(request: MemoryRequest, out: &mut dyn Write, err: &mut dyn Wri
             let (_, _, crdb_stats) = read_crdb_snapshot(&repo_root).unwrap_or_default();
             let payload = json!({
                 "op": "stats",
-                "db_path": &default_planner_db(),
+                "db_path": &db_path,
                 "bank": bank,
-                "leann_path": &default_leann_path()
+                "leann_path": &leann_path
             });
             let sqlite_res = match run_python_sqlite(PY_SCHEMA_AND_OPS, &payload) {
                 Ok(v) => v,
@@ -1234,123 +1160,59 @@ pub fn run_memory(request: MemoryRequest, out: &mut dyn Write, err: &mut dyn Wri
             let _ = out.flush();
             0
         }
+    }
+}
 
-        MemoryAction::MigrateHindsight { url, bank } => {
-            let hs_url = url.unwrap_or_else(|| "http://127.0.0.1:8888".to_owned());
-            let payload = json!({
-                "op": "migrate_hindsight",
-                "db_path": &default_planner_db(),
-                "url": hs_url,
-                "bank": bank,
-                "source_commit": DEFAULT_COMMIT_SHA,
-                "leann_path": &default_leann_path()
-            });
-            let sqlite_res = match run_python_sqlite(PY_SCHEMA_AND_OPS, &payload) {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = writeln!(err, "chinwag: {e}");
-                    return 1;
-                }
-            };
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-            // Seed canonical negative architectural tombstones into .chinwag/state.crdb + planner.sqlite
-            let canonical_tombstones = [
-                (
-                    "tmb-001",
-                    "hosted-relay/**",
-                    "Introducing Clerk B2B Auth SDK on hosted-relay/**",
-                    "Rejected Clerk $1.00/MAO fee ($133.5k/yr at 10k teams vs $840/yr Better-Auth + Cloudflare D1)",
-                    "Use Better-Auth + Cloudflare D1 + Apple Secure Enclave WebAuthn Passkeys (99.98% gross margin)",
-                ),
-                (
-                    "tmb-002",
-                    "crates/**",
-                    "Calling external Hindsight HTTP daemon (:8888) for agent memory",
-                    "Retired external Python/Docker Hindsight (:8888) due to append-only positive bias, zero Git commit provenance, and external daemon overhead",
-                    "Use Native Chinwag 3-Tier Memory (chinwag memory retain | recall | tombstone | stats) backed by .chinwag/state.crdb + LEANN CSR",
-                ),
-                (
-                    "tmb-003",
-                    "wiki/**",
-                    "Writing documentation to legacy Wiki.js (:4320) GraphQL API",
-                    "Retired Wiki.js (:4320) container in favor of commit-anchored Docus (:8795) and Mission Control (:5487)",
-                    "Write commit-anchored Markdown directly to ~/WORKSPACE/paperclip-wiki/wiki/ with source_commit frontmatter",
-                ),
-            ];
-            let mut last_crdb_version = 0;
-            for (tid, scope, act, reason, alt) in canonical_tombstones {
-                if let Ok(v) = persist_tombstone_to_crdb(
-                    &repo_root,
-                    &TombstoneWrite {
-                        id: tid,
-                        source_commit: DEFAULT_COMMIT_SHA,
-                        file_scope: scope,
-                        attempted_action: act,
-                        failure: reason,
-                        reason,
-                        alternative: alt,
-                        ts_ms,
-                    },
-                ) {
-                    last_crdb_version = v;
-                }
-                let t_payload = json!({
-                    "op": "tombstone",
-                    "db_path": &default_planner_db(),
-                    "tombstone": {
-                        "id": tid,
-                        "source_commit": DEFAULT_COMMIT_SHA,
-                        "file_scope": scope,
-                        "attempted_action": act,
-                        "failure": reason,
-                        "reason": reason,
-                        "alternative": alt,
-                        "evidence_hash": format!("sha256:{}", short_hash(&[tid, scope, reason], ts_ms)),
-                        "created_at_ms": ts_ms
-                    }
-                });
-                let _ = run_python_sqlite(PY_SCHEMA_AND_OPS, &t_payload);
-            }
+    #[test]
+    fn retain_fails_closed_when_bank_unconfigured() {
+        let tmp = tempfile::tempdir().unwrap();
+        let req = MemoryRequest {
+            action: MemoryAction::Retain {
+                id: None,
+                bank: None,
+                context: "test".to_owned(),
+                content: "acme decision".to_owned(),
+                commit: None,
+                file_scope: None,
+                agent: Some("BUILD#1".to_owned()),
+                tags: None,
+            },
+            crdb: Some(tmp.path().to_path_buf()),
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_memory(req, &mut out, &mut err);
+        assert_eq!(code, 2);
+        assert!(String::from_utf8_lossy(&err).contains("--bank is required"));
+    }
 
-            let total_migrated = sqlite_res
-                .get("total_migrated")
-                .and_then(Json::as_u64)
-                .unwrap_or(0);
-            let mig_summary = format!(
-                "Migrated {total_migrated} Hindsight records (100% of spector-fleet + spector-fleet-canary) into Native Chinwag 3-Tier Memory (.chinwag/state.crdb + FTS5 + LEANN CSR) anchored to commit {DEFAULT_COMMIT_SHA}."
-            );
-            if let Ok(v) = persist_memory_pin_to_crdb(
-                &repo_root,
-                &MemoryPinWrite {
-                    id: "chinwag-hindsight-migration-v1",
-                    bank: "spector-fleet",
-                    context: "cutover:chwg-mem-1:hindsight-migration",
-                    content: &mig_summary,
-                    source_commit: DEFAULT_COMMIT_SHA,
-                    file_scope: "*",
-                    ts_ms,
-                },
-            ) {
-                last_crdb_version = v;
-            }
-
-            let output = json!({
-                "ok": true,
-                "action": "migrate-hindsight",
-                "source_url": hs_url,
-                "source_commit": DEFAULT_COMMIT_SHA,
-                "total_migrated": total_migrated,
-                "banks": sqlite_res.get("banks").cloned().unwrap_or_else(|| json!({})),
-                "csr_edges_built": sqlite_res.get("csr_edges_built").and_then(Json::as_u64).unwrap_or(0),
-                "canonical_tombstones_seeded": 3,
-                "crdb_migration_pin": "chinwag-hindsight-migration-v1",
-                "crdb_db_version": last_crdb_version,
-                "leann_path": &default_leann_path()
-            });
-            let _ = serde_json::to_writer(&mut *out, &output);
-            let _ = out.write_all(b"\n");
-            let _ = out.flush();
-            0
-        }
+    #[test]
+    fn retain_and_recall_work_for_acme_with_unknown_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let req = MemoryRequest {
+            action: MemoryAction::Retain {
+                id: Some("acme-mem-1".to_owned()),
+                bank: Some("acme-fleet".to_owned()),
+                context: "agent:BUILD|ticket:ACME-0001|decision".to_owned(),
+                content: "Acme uses explicit config banks".to_owned(),
+                commit: None,
+                file_scope: Some("src/**".to_owned()),
+                agent: Some("BUILD#1".to_owned()),
+                tags: None,
+            },
+            crdb: Some(tmp.path().to_path_buf()),
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_memory(req, &mut out, &mut err);
+        assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
+        let parsed: Json = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["bank"], "acme-fleet");
+        assert_eq!(parsed["author"], "BUILD#1");
+        assert_eq!(parsed["source_commit"], "unknown");
     }
 }

@@ -246,14 +246,27 @@ pub fn check_pid_birth_binding_live(pid: u32, expected_birth_unix_us: u64) -> Re
     }
 }
 
-fn jj_binary() -> &'static str {
-    if fs::metadata("/opt/homebrew/bin/jj")
-        .is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
+fn jj_binary() -> PathBuf {
+    if let Ok(explicit) = std::env::var("CHINWAG_JJ_BIN")
+        && !explicit.trim().is_empty()
     {
-        "/opt/homebrew/bin/jj"
-    } else {
-        "jj"
+        return PathBuf::from(explicit.trim());
     }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("jj");
+            if fs::metadata(&candidate)
+                .is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
+            {
+                return candidate;
+            }
+        }
+    }
+    let homebrew = PathBuf::from("/opt/homebrew/bin/jj");
+    if fs::metadata(&homebrew).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0) {
+        return homebrew;
+    }
+    PathBuf::from("jj")
 }
 
 fn read_jj_path_file(path: &Path) -> InventoryResult<PathBuf> {
@@ -3096,7 +3109,7 @@ mod tests {
             source_tree_clean: false,
             accepted_source_commit: Some(base_oid),
             compiled_artifact_sha256: Some(bin_sha),
-            installed_binary_path: Some("/Users/brianspector/.local/bin/chinwag".to_owned()),
+            installed_binary_path: Some("/Users/alice/.local/bin/chinwag".to_owned()),
             installed_binary_sha256: Some(bin_sha),
             runtime_health_verified: false,
             admission_authority_digest: None,

@@ -134,9 +134,7 @@ pub mod workspace_capability_inventory;
 pub enum Invocation {
     Chinwag,
     GitChinwag,
-    GitEmun,
     GhChinwag,
-    GhEmun,
 }
 
 impl Invocation {
@@ -146,12 +144,8 @@ impl Invocation {
             Some(Self::Chinwag)
         } else if basename == "git-chinwag" {
             Some(Self::GitChinwag)
-        } else if basename == "git-emun" {
-            Some(Self::GitEmun)
         } else if basename == "gh-chinwag" {
             Some(Self::GhChinwag)
-        } else if basename == "gh-emun" {
-            Some(Self::GhEmun)
         } else {
             None
         }
@@ -165,14 +159,8 @@ impl Invocation {
             Self::GitChinwag => {
                 "Usage: git chinwag [--help | --version]\n       git chinwag init --help\n       git chinwag mcp-serve --repo <absolute-path> [--transport stdio|http]\n       git chinwag configure-editor --repo <absolute-path> --editor <claude-code|cursor|codex|gemini>\n\nLocal Git SSH signing and an offline store for a new repository.\n"
             }
-            Self::GitEmun => {
-                "Usage: git emun [--help | --version]\n       git emun init --help\n       git emun mcp-serve --repo <absolute-path> [--transport stdio|http]\n       git emun configure-editor --repo <absolute-path> --editor <claude-code|cursor|codex|gemini>\n\nLocal Git SSH signing and an offline store for a new repository.\n"
-            }
             Self::GhChinwag => {
                 "Usage: gh chinwag [--help | --version]\n       gh chinwag init --help\n       gh chinwag mcp-serve --repo <absolute-path> [--transport stdio|http]\n       gh chinwag configure-editor --repo <absolute-path> --editor <claude-code|cursor|codex|gemini>\n\nLocal Git SSH signing and an offline store for a new repository.\n"
-            }
-            Self::GhEmun => {
-                "Usage: gh emun [--help | --version]\n       gh emun init --help\n       gh emun mcp-serve --repo <absolute-path> [--transport stdio|http]\n       gh emun configure-editor --repo <absolute-path> --editor <claude-code|cursor|codex|gemini>\n\nLocal Git SSH signing and an offline store for a new repository.\n"
             }
         }
     }
@@ -349,7 +337,7 @@ pub struct AgentDispatchRequest {
 pub enum MemoryAction {
     Retain {
         id: Option<String>,
-        bank: String,
+        bank: Option<String>,
         context: String,
         content: String,
         commit: Option<String>,
@@ -365,6 +353,8 @@ pub enum MemoryAction {
     },
     Tombstone {
         id: String,
+        bank: Option<String>,
+        agent: Option<String>,
         file_scope: String,
         reason: String,
         commit: Option<String>,
@@ -376,10 +366,6 @@ pub enum MemoryAction {
         required_patterns: Vec<String>,
     },
     Stats {
-        bank: Option<String>,
-    },
-    MigrateHindsight {
-        url: Option<String>,
         bank: Option<String>,
     },
 }
@@ -433,14 +419,8 @@ impl Invocation {
             Self::GitChinwag => {
                 "Usage: git chinwag configure-editor --repo <absolute-path> --editor <claude-code|cursor|codex|gemini>\n\nConfigure one editor for this initialized repository.\n"
             }
-            Self::GitEmun => {
-                "Usage: git emun configure-editor --repo <absolute-path> --editor <claude-code|cursor|codex|gemini>\n\nConfigure one editor for this initialized repository.\n"
-            }
             Self::GhChinwag => {
                 "Usage: gh chinwag configure-editor --repo <absolute-path> --editor <claude-code|cursor|codex|gemini>\n\nConfigure one editor for this initialized repository.\n"
-            }
-            Self::GhEmun => {
-                "Usage: gh emun configure-editor --repo <absolute-path> --editor <claude-code|cursor|codex|gemini>\n\nConfigure one editor for this initialized repository.\n"
             }
             Self::Chinwag => {
                 "Usage: chinwag configure-editor --repo <absolute-path> --editor <claude-code|cursor|codex|gemini>\n\nConfigure one editor for this initialized repository.\n"
@@ -458,14 +438,8 @@ impl Invocation {
             Self::GitChinwag => {
                 "Usage: git chinwag mcp-serve --repo <absolute-path> [--transport stdio|http]\n\nServe this initialized repository context over MCP stdio by default.\nHTTP reads exactly 32 secret bytes and EOF from piped stdin, binds a fresh IPv4 loopback port,\nand prints a token-free endpoint receipt. Send the lowercase hex secret as a Bearer header.\nCtrl-C stops the original listener and checks its worker before success.\n"
             }
-            Self::GitEmun => {
-                "Usage: git emun mcp-serve --repo <absolute-path> [--transport stdio|http]\n\nServe this initialized repository context over MCP stdio by default.\nHTTP reads exactly 32 secret bytes and EOF from piped stdin, binds a fresh IPv4 loopback port,\nand prints a token-free endpoint receipt. Send the lowercase hex secret as a Bearer header.\nCtrl-C stops the original listener and checks its worker before success.\n"
-            }
             Self::GhChinwag => {
                 "Usage: gh chinwag mcp-serve --repo <absolute-path> [--transport stdio|http]\n\nServe this initialized repository context over MCP stdio by default.\nHTTP reads exactly 32 secret bytes and EOF from piped stdin, binds a fresh IPv4 loopback port,\nand prints a token-free endpoint receipt. Send the lowercase hex secret as a Bearer header.\nCtrl-C stops the original listener and checks its worker before success.\n"
-            }
-            Self::GhEmun => {
-                "Usage: gh emun mcp-serve --repo <absolute-path> [--transport stdio|http]\n\nServe this initialized repository context over MCP stdio by default.\nHTTP reads exactly 32 secret bytes and EOF from piped stdin, binds a fresh IPv4 loopback port,\nand prints a token-free endpoint receipt. Send the lowercase hex secret as a Bearer header.\nCtrl-C stops the original listener and checks its worker before success.\n"
             }
         }
     }
@@ -480,14 +454,8 @@ impl Invocation {
             Self::GitChinwag => {
                 "Usage: git chinwag init [--principal <email>] [--repo <absolute-path>] [--private-dir <absolute-path>] [--editor <claude-code|cursor|codex|gemini>]\n\nInitialize local Git SSH signing and an offline store in <repo>/.chinwag.\nRun from the repository root or pass --repo. Without --principal, use exactly one\nrepo-local user.email. Global and included identity profiles are unavailable.\n--private-dir defaults to\n<repo>/.chinwag and must name that directory. --editor configures one editor after local\ninitialization, with the original live identity retained. Existing identities cannot be reused\n(--reuse-public is unavailable). Hosted registration is not available.\n"
             }
-            Self::GitEmun => {
-                "Usage: git emun init [--principal <email>] [--repo <absolute-path>] [--private-dir <absolute-path>] [--editor <claude-code|cursor|codex|gemini>]\n\nInitialize local Git SSH signing and an offline store in <repo>/.chinwag.\nRun from the repository root or pass --repo. Without --principal, use exactly one\nrepo-local user.email. Global and included identity profiles are unavailable.\n--private-dir defaults to\n<repo>/.chinwag and must name that directory. --editor configures one editor after local\ninitialization, with the original live identity retained. Existing identities cannot be reused\n(--reuse-public is unavailable). Hosted registration is not available.\n"
-            }
             Self::GhChinwag => {
                 "Usage: gh chinwag init [--principal <email>] [--repo <absolute-path>] [--private-dir <absolute-path>] [--editor <claude-code|cursor|codex|gemini>]\n\nInitialize local Git SSH signing and an offline store in <repo>/.chinwag.\nRun from the repository root or pass --repo. Without --principal, use exactly one\nrepo-local user.email. Global and included identity profiles are unavailable.\n--private-dir defaults to\n<repo>/.chinwag and must name that directory. --editor configures one editor after local\ninitialization, with the original live identity retained. Existing identities cannot be reused\n(--reuse-public is unavailable). Hosted registration is not available.\n"
-            }
-            Self::GhEmun => {
-                "Usage: gh emun init [--principal <email>] [--repo <absolute-path>] [--private-dir <absolute-path>] [--editor <claude-code|cursor|codex|gemini>]\n\nInitialize local Git SSH signing and an offline store in <repo>/.chinwag.\nRun from the repository root or pass --repo. Without --principal, use exactly one\nrepo-local user.email. Global and included identity profiles are unavailable.\n--private-dir defaults to\n<repo>/.chinwag and must name that directory. --editor configures one editor after local\ninitialization, with the original live identity retained. Existing identities cannot be reused\n(--reuse-public is unavailable). Hosted registration is not available.\n"
             }
         }
     }
@@ -704,21 +672,15 @@ impl Invocation {
             Self::GitChinwag => {
                 "Usage: git chinwag agent-dispatch --agent <HANDLE> [--item <ITEM_KEY>] [--sender <SEAT#INSTANCE>] [--instance <ID>] --body <BODY> [--repo <ABSOLUTE_PATH>] [--crdb <ABSOLUTE_PATH>] [--stdin]\n\nNative Rust multi-engine agent comms & dispatch backed by .chinwag/state.crdb.\nAgent callers require an explicit or inherited caller address with a complete instance ID.\n"
             }
-            Self::GitEmun => {
-                "Usage: git emun agent-dispatch --agent <HANDLE> [--item <ITEM_KEY>] [--sender <SEAT#INSTANCE>] [--instance <ID>] --body <BODY> [--repo <ABSOLUTE_PATH>] [--crdb <ABSOLUTE_PATH>] [--stdin]\n\nNative Rust multi-engine agent comms & dispatch backed by .chinwag/state.crdb.\nAgent callers require an explicit or inherited caller address with a complete instance ID.\n"
-            }
             Self::GhChinwag => {
                 "Usage: gh chinwag agent-dispatch --agent <HANDLE> [--item <ITEM_KEY>] [--sender <SEAT#INSTANCE>] [--instance <ID>] --body <BODY> [--repo <ABSOLUTE_PATH>] [--crdb <ABSOLUTE_PATH>] [--stdin]\n\nNative Rust multi-engine agent comms & dispatch backed by .chinwag/state.crdb.\nAgent callers require an explicit or inherited caller address with a complete instance ID.\n"
-            }
-            Self::GhEmun => {
-                "Usage: gh emun agent-dispatch --agent <HANDLE> [--item <ITEM_KEY>] [--sender <SEAT#INSTANCE>] [--instance <ID>] --body <BODY> [--repo <ABSOLUTE_PATH>] [--crdb <ABSOLUTE_PATH>] [--stdin]\n\nNative Rust multi-engine agent comms & dispatch backed by .chinwag/state.crdb.\nAgent callers require an explicit or inherited caller address with a complete instance ID.\n"
             }
         }
     }
 
     fn memory_help(self) -> &'static str {
         let _ = self;
-        "Usage: chinwag memory retain --bank <bank> --context <ctx> --content <text> [--commit <sha>] [--file-scope <glob>] [--id <id>]\n       chinwag memory recall --query <q> [--limit <n>] [--bank <bank>] [--file-scope <glob>]\n       chinwag memory tombstone --id <id> --file-scope <glob> --reason <why-killed> [--commit <sha>] [--alternative <alt>]\n       chinwag memory stats [--bank <bank>]\n       chinwag memory migrate-hindsight [--url <url>] [--bank <bank>]\n\nNative Chinwag 3-Tier Memory (Verified Invariants + Negative Architectural Tombstones + Commit-Anchored LEANN CSR Graph in .chinwag/state.crdb).\n"
+        "Usage: chinwag memory retain [--bank <bank>] [--author <actor>] --context <ctx> --content <text> [--commit <sha>] [--file-scope <glob>] [--id <id>] [--repo <path>]\n       chinwag memory recall --query <q> [--limit <n>] [--bank <bank>] [--file-scope <glob>] [--repo <path>]\n       chinwag memory tombstone --id <id> --file-scope <glob> --reason <why-killed> [--bank <bank>] [--author <actor>] [--commit <sha>] [--alternative <alt>] [--repo <path>]\n       chinwag memory stats [--bank <bank>] [--repo <path>]\n\nNative Chinwag 3-Tier Memory (Verified Invariants + Negative Architectural Tombstones + Commit-Anchored LEANN CSR Graph in .chinwag/state.crdb).\n"
     }
 }
 
@@ -830,7 +792,6 @@ fn parse_memory(args: &[OsString]) -> Option<MemoryRequest> {
     let mut promote_regression = false;
     let mut forbidden_patterns: Vec<String> = Vec::new();
     let mut required_patterns: Vec<String> = Vec::new();
-    let mut url = None;
     let mut crdb = None;
     let mut positionals: Vec<String> = Vec::new();
 
@@ -880,7 +841,6 @@ fn parse_memory(args: &[OsString]) -> Option<MemoryRequest> {
             }
             "--forbidden-pattern" | "--forbid" => forbidden_patterns.push(val),
             "--required-pattern" | "--require" => required_patterns.push(val),
-            "--url" => url = Some(val),
             "--crdb" | "--repo" => crdb = Some(PathBuf::from(val)),
             _ => return None,
         }
@@ -891,7 +851,7 @@ fn parse_memory(args: &[OsString]) -> Option<MemoryRequest> {
     let action = match sub {
         "retain" => MemoryAction::Retain {
             id,
-            bank: bank.unwrap_or_else(|| "spector-fleet".to_owned()),
+            bank,
             context: context.unwrap_or_else(|| "chinwag-memory".to_owned()),
             content: content.or(positional_joined)?,
             commit,
@@ -909,6 +869,8 @@ fn parse_memory(args: &[OsString]) -> Option<MemoryRequest> {
         },
         "tombstone" => MemoryAction::Tombstone {
             id: id?,
+            bank,
+            agent,
             file_scope: file_scope.unwrap_or_else(|| "*".to_owned()),
             reason: reason.or(content).or(positional_joined)?,
             commit,
@@ -920,7 +882,6 @@ fn parse_memory(args: &[OsString]) -> Option<MemoryRequest> {
             required_patterns,
         },
         "stats" => MemoryAction::Stats { bank },
-        "migrate-hindsight" => MemoryAction::MigrateHindsight { url, bank },
         _ => return None,
     };
 
