@@ -1,19 +1,14 @@
 //! Verified, bounded wake classification. No scheduling or task authority.
 #![forbid(unsafe_code)]
 
-use crate::{agent_instance::ActorAddress, bus_federation::BusMessage};
+use crate::{
+    agent_instance::ActorAddress, bus_federation::BusMessage,
+    seat_pubkey_registry::KeyBijectionValidator,
+};
 use iroh::{EndpointId, Signature};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use subtle::ConstantTimeEq;
-
-// Compile the accepted public roster into the verifier; never load it from a
-// candidate checkout at invocation time. WORKHORSE's separately enrolled public
-// key is retained explicitly; no private signing material is embedded.
-const COMPILED_ROSTER: &str = include_str!("../../../.chinwag/allowed_signers");
-pub const WORKHORSE_PUBLIC_KEY: &str =
-    "3a8eaffca3221988625e53f701b0bdf40bf5e5a973a624ad58c0ffa5dd7e466c";
 
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -31,17 +26,6 @@ pub fn decode<const N: usize>(text: &str) -> Result<[u8; N], &'static str> {
             u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).map_err(|_| "INVALID_HEX")?;
     }
     Ok(result)
-}
-
-pub fn canonical_roster() -> BTreeMap<String, String> {
-    let mut roster = BTreeMap::new();
-    for (seat, bytes) in chinwag_swarm::identity::parse_allowed_signers(COMPILED_ROSTER) {
-        if let Some(seat) = seat {
-            roster.insert(seat.to_ascii_uppercase(), hex(&bytes));
-        }
-    }
-    roster.insert("WORKHORSE".into(), WORKHORSE_PUBLIC_KEY.into());
-    roster
 }
 
 pub fn signing_payload(message: &BusMessage) -> String {
@@ -83,14 +67,16 @@ pub fn message_digest(message: &BusMessage) -> String {
 }
 
 /// Original detached signature, digest, actor and immutable endpoint witness.
-/// `sig_verified` is deliberately ignored; it is an untrusted cache field.
+/// `sig_verified` is deliberately ignored; it is an untrusted cache field. Keys come only from
+/// the operator's external signers file. Without a usable file, nothing verifies.
 pub fn verify_original(message: &BusMessage) -> Result<(), &'static str> {
-    verify_with_roster(message, &canonical_roster())
+    let registry = KeyBijectionValidator::load_configured().map_err(|error| error.code())?;
+    verify_with_registry(message, &registry)
 }
 
-fn verify_with_roster(
+fn verify_with_registry(
     message: &BusMessage,
-    roster: &BTreeMap<String, String>,
+    registry: &KeyBijectionValidator,
 ) -> Result<(), &'static str> {
     ActorAddress::parse(&message.sender)
         .and_then(ActorAddress::require_instance)
@@ -107,15 +93,10 @@ fn verify_with_roster(
     {
         return Err("MESSAGE_BOUND_EXCEEDED");
     }
-    let seat = message
-        .sender
-        .split('#')
-        .next()
-        .unwrap_or("")
-        .to_uppercase();
-    let expected = roster.get(&seat).ok_or("UNPINNED_SENDER")?;
-    if message.pubkey_ed25519.as_deref() != Some(expected)
-        || message.sender_endpoint_id != *expected
+    let seat = message.sender.split('#').next().unwrap_or("");
+    let expected = hex(&registry.pubkey(seat).ok_or("UNPINNED_SENDER")?);
+    if message.pubkey_ed25519.as_deref() != Some(expected.as_str())
+        || message.sender_endpoint_id != expected
         || !bool::from(
             message_digest(message)
                 .as_bytes()
@@ -230,23 +211,24 @@ mod tests {
         assert!(classify_body("legacy", false).is_err());
     }
 
-    fn signed_fixture() -> (BusMessage, BTreeMap<String, String>) {
+    fn signed_fixture() -> (BusMessage, KeyBijectionValidator) {
         let secret = SecretKey::generate();
-        let public = secret.public().to_string();
+        let key = *secret.public().as_bytes();
+        let public = hex(&key);
         let mut message = BusMessage {
             id: "fixture-é".into(),
             seq: 1,
             ts_unix: 1,
             ts_iso: "fixture".into(),
             room: "#eng".into(),
-            sender: "WORKHORSE#fixture".into(),
+            sender: "ALICE#fixture".into(),
             sender_cast: "■".into(),
             sender_endpoint_id: public.clone(),
-            to: Some("GEMINI-PM#fixture".into()),
+            to: Some("BOB#fixture".into()),
             task_id: Some("TEST".into()),
             body: "évidence".into(),
             digest_sha256: String::new(),
-            pubkey_ed25519: Some(public.clone()),
+            pubkey_ed25519: Some(public),
             signature_ed25519: None,
             sig_version: None,
             sender_key_id_mldsa65: None,
@@ -257,14 +239,17 @@ mod tests {
         message.signature_ed25519 = Some(hex(&secret
             .sign(signing_payload(&message).as_bytes())
             .to_bytes()));
-        (message, BTreeMap::from([("WORKHORSE".into(), public)]))
+        (
+            message,
+            KeyBijectionValidator::from_entries([("ALICE", key)]).unwrap(),
+        )
     }
 
     #[test]
     fn verifies_exact_native_bytes_and_rejects_digest_endpoint_and_signature_forgery() {
         let (message, pins) = signed_fixture();
         assert!(signing_payload(&message).contains("10:fixture-é"));
-        assert!(verify_with_roster(&message, &pins).is_ok());
+        assert!(verify_with_registry(&message, &pins).is_ok());
         for field in ["body", "digest", "endpoint", "signature"] {
             let mut changed = message.clone();
             match field {
@@ -273,9 +258,73 @@ mod tests {
                 "endpoint" => changed.sender_endpoint_id = "0".repeat(64),
                 _ => changed.signature_ed25519 = Some("0".repeat(128)),
             }
-            assert!(verify_with_roster(&changed, &pins).is_err(), "{field}");
+            assert!(verify_with_registry(&changed, &pins).is_err(), "{field}");
         }
-        assert!(verify_original(&message).is_err()); // Test key is not production authority.
+    }
+
+    #[test]
+    fn only_a_key_in_the_external_private_signers_file_verifies() {
+        use crate::seat_pubkey_registry::{TrustAnchorError, tests::signer_line};
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let (message, _) = signed_fixture();
+        let alice: [u8; 32] = decode(message.pubkey_ed25519.as_deref().unwrap()).unwrap();
+        let stranger = *SecretKey::generate().public().as_bytes();
+        let temp = tempfile::tempdir().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = temp.path().canonicalize().unwrap().join("allowed_signers");
+        let install = |text: String, mode| {
+            fs::write(&path, text).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            KeyBijectionValidator::load(&path)
+        };
+
+        let pinned = install(signer_line("ALICE", &alice), 0o600).unwrap();
+        assert_eq!(verify_with_registry(&message, &pinned), Ok(()));
+        let other_seat = install(signer_line("BOB", &alice), 0o600).unwrap();
+        assert_eq!(
+            verify_with_registry(&message, &other_seat),
+            Err("UNPINNED_SENDER")
+        );
+        let other_key = install(signer_line("ALICE", &stranger), 0o600).unwrap();
+        assert_eq!(
+            verify_with_registry(&message, &other_key),
+            Err("ORIGINAL_WITNESS_MISMATCH")
+        );
+        assert_eq!(
+            install(signer_line("ALICE", &alice), 0o644),
+            Err(TrustAnchorError::UnsafePermissions)
+        );
+    }
+
+    /// The production entry point, in a child so that `HOME` never changes under other tests.
+    #[test]
+    fn verify_original_reads_only_operator_configured_trust() {
+        use crate::seat_pubkey_registry::{ALLOWED_SIGNERS_ENV, tests::signer_line};
+        use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
+        const CHILD: &str = "CHINWAG_TEST_VERIFY_ORIGINAL_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let dir = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".chinwag");
+            let (message, _) = signed_fixture();
+            assert_eq!(verify_original(&message), Err("TRUST_ANCHOR_MISSING"));
+            let alice = decode(message.pubkey_ed25519.as_deref().unwrap()).unwrap();
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let path = dir.join("allowed_signers");
+            fs::write(&path, signer_line("ALICE", &alice)).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(verify_original(&message), Ok(()));
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("HOME", home.path().canonicalize().unwrap())
+            .env(CHILD, "1")
+            .env_remove(ALLOWED_SIGNERS_ENV)
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && log.contains("1 passed"), "{log}");
     }
 
     #[test]
