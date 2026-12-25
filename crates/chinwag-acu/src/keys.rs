@@ -485,7 +485,7 @@ pub struct SeatPublicKey {
 }
 
 impl SeatPublicKey {
-    /// ALISTAIR Gate: Verify that:
+    /// Security Gate: Verify that:
     /// 1. `seat_id` is well-formed (`<= 512` bytes, non-empty, control-free),
     /// 2. `pk1` is non-identity and prime-$r$ torsion-free in $\mathbb{G}_1$ (`Lim–Lee` subgroup gate),
     /// 3. `pq_pk` passes FIPS 203 §7.2 `ML-KEM-768` modulus validation and contributory Curve25519 validation, and

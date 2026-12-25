@@ -2370,7 +2370,7 @@ fn test_online_rank1_basis_expansion_from_eight_to_nine_axes_and_zero_plaintext_
 }
 
 // ---------------------------------------------------------------------------------------------
-// SOP-MERGE-01 remediation vectors (ALISTAIR-CHWG-0290-REPORT F-01, F-02)
+// SOP-MERGE-01 remediation vectors (security audit F-01, F-02)
 // ---------------------------------------------------------------------------------------------
 
 /// The §6.6 dictionary with the families replaced, signed by the controller.

@@ -2445,7 +2445,7 @@ fn adv_95_jj_attached_push_flags_gh_config_bsd_find_git_no_index_wrangler_file_a
         "grep -f ../outside/patterns.txt README.md",
         "wrangler d1 execute APP_DB --file ../outside.sql",
         "git -C /private/etc status",
-        "git -C /Users/other/repo status",
+        "git -C /Users/example/repo status",
     ] {
         let tup = parse_shell_command(path_escape);
         assert!(

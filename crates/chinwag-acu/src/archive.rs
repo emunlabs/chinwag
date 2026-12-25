@@ -996,7 +996,7 @@ pub struct ArchivedMessageRow {
     pub timestamp_utc: u64,
     /// Original sender seat identifier (immutable across post-revocation rerandomization).
     pub sender_seat: String,
-    /// Recipient seat identifier (e.g., `"GEMINI-PM"` or `"branch:8687872"`).
+    /// Recipient seat identifier (e.g., `"COORDINATOR"` or `"branch:8687872"`).
     pub recipient_seat: String,
     /// Bus room / channel name (e.g., `"#eng"` or `"#ci"`).
     pub room: String,

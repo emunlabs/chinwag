@@ -133,7 +133,7 @@ pub enum BlindTransportError {
 
 /// Inspects a live `iroh` QUIC connection's rustls `HandshakeData` and enforces that the
 /// negotiated outer key exchange group is post-quantum hybrid `X25519MLKEM768` (`0x11ec`),
-/// closing `CHWG-PQC-01` Check #11 (`Codex M-01` / `ALISTAIR #1`).
+/// closing `CHWG-PQC-01` Check #11 (independent security findings M-01 / S-1).
 pub fn verify_iroh_connection_pq_kx(
     conn: &iroh::endpoint::Connection,
 ) -> Result<rustls::NamedGroup, BlindTransportError> {

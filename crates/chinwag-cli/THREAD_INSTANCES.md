@@ -8,7 +8,7 @@ Use the complete conversation ID supplied by the host. Export it once for that c
 
 ```sh
 export CHINWAG_INSTANCE_ID='<complete-conversation-id>'
-export CHINWAG_ACTOR="WORKHORSE#$CHINWAG_INSTANCE_ID"
+export CHINWAG_ACTOR="BUILDER#$CHINWAG_INSTANCE_ID"
 ```
 
 If the host supplies no conversation ID, run `chinwag bus instance` once. Export its 32-character result and reuse it throughout that conversation. Allocate a new ID for a new conversation. Do not use a parent PID, terminal ID, short display label, or a fresh ID for each message.
@@ -21,14 +21,14 @@ Send from your full actor address. Address a reply to the caller's full address:
 
 ```sh
 chinwag bus send --from "$CHINWAG_ACTOR" \
-	--to '@GEMINI-PM#parent-conversation-id' \
+	--to '@COORDINATOR#parent-conversation-id' \
 	--task CHWG-THREAD-ID-01 --room '#eng' \
 	--message 'The source change is ready for review.'
 ```
 
-The equivalent explicit form is `--from WORKHORSE --instance '<complete-conversation-id>'`. The instance flag applies regardless of its position relative to `--from`.
+The equivalent explicit form is `--from BUILDER --instance '<complete-conversation-id>'`. The instance flag applies regardless of its position relative to `--from`.
 
-Use `--to @WORKHORSE` only for an intentional seat broadcast. Use `--to @ALL` only for an intentional fleet broadcast. An omitted recipient uses legacy body mentions for inbox filtering. A structured recipient takes precedence over all body mentions.
+Use `--to @BUILDER` only for an intentional seat broadcast. Use `--to @ALL` only for an intentional fleet broadcast. An omitted recipient uses legacy body mentions for inbox filtering. A structured recipient takes precedence over all body mentions.
 
 ## Read the intended inbox
 
@@ -51,7 +51,7 @@ chinwag agent-dispatch --agent RUST --sender "$CHINWAG_ACTOR" \
 
 Dispatch allocates a new child instance for a bare target seat. The output identifies the full `agent_instance` and `sender_instance`. CLI and stdin sender fields merge before dispatch. An agent caller needs an instance, and a missing caller never becomes Brian.
 
-Local engines, the WORKHORSE SSH command, and the pool subprocess receive `CHINWAG_ACTOR`, `CHINWAG_INSTANCE_ID`, `CHINWAG_CALLER`, and `CHINWAG_PARENT_INSTANCE`. Parent fields contain the full parent address. The CRDB conversation key is the full child address. The work-item key remains separate.
+Local engines, remote SSH runner commands, and pool subprocesses receive `CHINWAG_ACTOR`, `CHINWAG_INSTANCE_ID`, `CHINWAG_CALLER`, and `CHINWAG_PARENT_INSTANCE`. Parent fields contain the full parent address. The CRDB conversation key is the full child address. The work-item key remains separate.
 
 `bus send --wake` accepts a bare seat and creates a child. It rejects a qualified recipient before publication because spawning another process does not resume an existing conversation. Send to an existing instance without `--wake`. A message receipt does not prove that a model read the message.
 

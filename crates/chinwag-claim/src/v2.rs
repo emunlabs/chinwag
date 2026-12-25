@@ -177,7 +177,7 @@ pub struct ClaimReceiptUnsignedV2 {
     pub request_sha256: String,
     /// Lowercase 64-char hex `chinwag_pqc::key_id_v1("ml-dsa-65", coordinator_pubkey)`.
     pub coordinator_key_id: String,
-    /// Authenticated disposition bound under the coordinator's ML-DSA-65 signature (closes ALISTAIR M-7).
+    /// Authenticated disposition bound under the coordinator's ML-DSA-65 signature (closes security finding M-7).
     pub disposition: ReportedDispositionV2,
 }
 
@@ -537,7 +537,7 @@ pub fn parse_claim_reply_v2(
     let receipt_json = String::from_utf8(receipt_bytes).map_err(|_| ClaimError::Malformed)?;
     let receipt = parse_signed_receipt_v2(receipt_json.as_bytes())?;
     receipt.verify_binding(expected, actor, coordinator)?;
-    // ALISTAIR M-7: envelope disposition MUST equal the coordinator-signed receipt disposition!
+    // Security M-7: envelope disposition MUST equal the coordinator-signed receipt disposition!
     if envelope.disposition != receipt.receipt.disposition {
         return Err(ClaimError::Signature);
     }

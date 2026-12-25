@@ -104,13 +104,13 @@ fn assert_zero_customer_jargon(surface_name: &str, text: &str) {
         concat!("bbs", "+"),
         concat!("cp-", "omp"),
         concat!("a.", "509"),
-        concat!("gemini", "-pm"),
-        concat!("work", "horse"),
-        concat!("alis", "tair"),
+        concat!("gemini", "-pm"), // adr-014-allow: negative-sanitizer-test
+        concat!("work", "horse"), // adr-014-allow: negative-sanitizer-test
+        concat!("alis", "tair"), // adr-014-allow: negative-sanitizer-test
         concat!("eagle", "-eye"),
         concat!("house", "keeping"),
-        concat!("infra", "jr"),
-        concat!("mac ", "studio"),
+        concat!("infra", "jr"), // adr-014-allow: negative-sanitizer-test
+        concat!("mac ", "studio"), // adr-014-allow: negative-sanitizer-test
     ];
     for pat in forbidden_substrings {
         assert!(
@@ -215,11 +215,11 @@ fn ui_v4_server_static_assets_scrubber_workflows_credits_and_telemetry_pass_end_
     let planted_tasks = format!(
         "### **`[IN_PROGRESS]`** `CHWG-9001` — Wire {} with {} and {} on {}\n\
          - **`[DONE]`** `CHWG-9000` — Shipped checkout validation with {} and {}\n",
-        concat!("WORK", "HORSE#inst1"),
+        concat!("WORK", "HORSE#inst1"), // adr-014-allow: negative-sanitizer-test
         concat!("inception/", "mercury-3"),
         concat!("state.", "crdb"),
-        concat!("Node 1 · ", "Mac Studio"),
-        concat!("ALIS", "TAIR#qa1"),
+        concat!("Node 1 · ", "Mac Studio"), // adr-014-allow: negative-sanitizer-test
+        concat!("ALIS", "TAIR#qa1"), // adr-014-allow: negative-sanitizer-test
         concat!("ed25", "519")
     );
     fs::write(temp_repo.join("TASKS.md"), planted_tasks).unwrap();
@@ -230,10 +230,10 @@ fn ui_v4_server_static_assets_scrubber_workflows_credits_and_telemetry_pass_end_
         "ts_unix": 1_790_000_000u64,
         "ts_iso": "2026-11-11T00:00:00Z",
         "room": "#eng",
-        "sender": concat!("GEMINI", "-PM#thread99"),
-        "sender_cast": concat!("GEMINI", "-PM"),
+        "sender": concat!("GEMINI", "-PM#thread99"), // adr-014-allow: negative-sanitizer-test
+        "sender_cast": concat!("GEMINI", "-PM"), // adr-014-allow: negative-sanitizer-test
         "sender_endpoint_id": "ep-internal",
-        "to": Some(concat!("WORK", "HORSE#inst1")),
+        "to": Some(concat!("WORK", "HORSE#inst1")), // adr-014-allow: negative-sanitizer-test
         "task_id": Some("CHWG-9001"),
         "body": format!(
             "Checked {} + {} + {} + {} metrics; all checks passed!",
@@ -1670,7 +1670,7 @@ fn ui_v4_4_delivery2_panel_routes_scrubber_csrf_and_phase1_contracts_pass_end_to
         temp_repo.join("TASKS.md"),
         format!(
             "### **`[IN_PROGRESS]`** `CHWG-4201` — Scope retry guard with DELIVERY-2 and {} on {}\n",
-            concat!("WORK", "HORSE#inst9"),
+            concat!("WORK", "HORSE#inst9"), // adr-014-allow: negative-sanitizer-test
             concat!("state.", "crdb"),
         ),
     )
@@ -1898,7 +1898,7 @@ fn ui_v4_4_delivery2_panel_routes_scrubber_csrf_and_phase1_contracts_pass_end_to
     // 4. POST /api/v1/delivery2/message — preserves "Delivery-2" allow-mask while scrubbing bare DELIVERY, seats, vendors & crypto
     let mixed_prompt = format!(
         "Ask DELIVERY-2 and delivery 2 how bare DELIVERY, {}, {}, and {} handled #CHWG-4201 on the eve of release",
-        concat!("WORK", "HORSE"),
+        concat!("WORK", "HORSE"), // adr-014-allow: negative-sanitizer-test
         concat!("state.", "crdb"),
         concat!("Ver", "cel")
     );
@@ -2509,7 +2509,7 @@ fn ui_v4_4_delivery2_panel_routes_scrubber_csrf_and_phase1_contracts_pass_end_to
         json!({
             "session_id": voice_sid,
             "thread_id": "thr-main",
-            "utterance": format!("Ask {} what is on the board", concat!("WORK", "HORSE")),
+            "utterance": format!("Ask {} what is on the board", concat!("WORK", "HORSE")), // adr-014-allow: negative-sanitizer-test
             "requested_credits": 0
         }),
     );

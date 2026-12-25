@@ -201,9 +201,9 @@ fn identity_collision_route_mismatch_and_unrelated_service_domains_refuse() {
     assert_eq!(f.record.validate(), Err("unrelated_service_domain"));
     for path in [
         "relative",
-        "/Users/a/../secret",
+        "/Users/example/../secret",
         "/Users//a",
-        "/Users/a/./secret",
+        "/Users/example/./secret",
         "/",
     ] {
         assert!(!absolute_path(path));

@@ -2,7 +2,7 @@
 
 A successful send acknowledges publication. It does not prove that an addressed conversation was scheduled, read its inbox or began work. The `chinwag.delivery-report.v1` send result adds `completion_scope=PUBLISH_ONLY`, the original message ID/digest and a separate fact set per recipient. Legacy `ok`, `message`, `ack` and the existing seven-field signed bus bytes are preserved. `subscribers_notified` remains a broadcast-receiver diagnostic. Persistence is `UNKNOWN` without supported storage proof.
 
-Use one `--to 'GEMINI-PM#conversation-a,DELIVERY#conversation-b'`. Repeating `--to` or its `-t` alias is an error before publication. Plain publication/fallback behavior remains unchanged. A qualified `--wake` remains refused; it cannot resume a conversation. No new retry, waiting loop, worker, service or deadline renewal is introduced.
+Use one `--to 'COORDINATOR#conversation-a,DELIVERY#conversation-b'`. Repeating `--to` or its `-t` alias is an error before publication. Plain publication/fallback behavior remains unchanged. A qualified `--wake` remains refused; it cannot resume a conversation. No new retry, waiting loop, worker, service or deadline renewal is introduced.
 
 ## Processing correlation
 

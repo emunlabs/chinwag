@@ -1084,7 +1084,7 @@ mod tests {
             DEFAULT_AGENT_BRANCH_ID,
             "emunlabs/chinwag",
             "refs/pull/99/head",
-            "b1745094d9cb9014361fca30c7de3535c140dd20",
+            "0123456789abcdef0123456789abcdef01234567",
             b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor branch:8687872\n\nfeat: zero-plaintext inbox"
                 .to_vec(),
             [0xBBu8; 32],

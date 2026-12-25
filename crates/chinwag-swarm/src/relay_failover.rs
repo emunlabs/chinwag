@@ -672,7 +672,7 @@ pub const MAX_RESUMPTION_FUTURE_SKEW_MS: u64 = 60_000;
 
 /// Post-Quantum (`ML-DSA-65`) session resumption ticket preserving the exact
 /// 128-packet sliding `ReplayWindow` bitmap across regional blind-relay failover,
-/// with monotonic `ticket_id` anti-rollback protection (ALISTAIR M-11).
+/// with monotonic `ticket_id` anti-rollback protection (security finding M-11).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionResumptionTicketV2 {

@@ -28,23 +28,35 @@ fn actual_history_dispatch_is_bounded_approved_immutable_and_isolated() {
     );
     let inspect: Value = serde_json::from_slice(&inspected.stdout).unwrap();
     let hash = inspect["events"][0]["sha256"].as_str().unwrap();
-    let mut m = json!({"schema":1,"dataset_id":"dataset-1","bucket":"chinwag-coordinator-history","account_id":"a9dce15ce0193da7d7f1d5dd3a53022b","coordinator_chat_id":"chat-1","approved_events":{"e1":hash}});
+    let policy_dir = temp.path().join("policy-home");
+    fs::create_dir(&policy_dir).unwrap();
+    fs::set_permissions(&policy_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let policy_file = policy_dir.join("archive-policy.toml");
+    fs::write(
+        &policy_file,
+        "schema = 1\naccount_id = \"0123456789abcdef0123456789abcdef\"\nbucket = \"acme-coordinator-history\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&policy_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut m = json!({"schema":1,"dataset_id":"dataset-1","bucket":"acme-coordinator-history","account_id":"0123456789abcdef0123456789abcdef","coordinator_chat_id":"chat-1","approved_events":{"e1":hash}});
     let save = |m: &Value| fs::write(&manifest, m.to_string()).unwrap();
     save(&m);
     let call = || {
         run(&[
             "history",
             "ingest",
+            "--policy",
+            policy_file.to_str().unwrap(),
             manifest.to_str().unwrap(),
             source.to_str().unwrap(),
             root.to_str().unwrap(),
         ])
     };
-    m["bucket"] = json!("chinwag-decision-training");
+    m["bucket"] = json!("acme-other-bucket");
     save(&m);
     assert!(!call().status.success());
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
-    m["bucket"] = json!("chinwag-coordinator-history");
+    m["bucket"] = json!("acme-coordinator-history");
     m["coordinator_chat_id"] = json!("other-seat");
     save(&m);
     assert!(!call().status.success());
