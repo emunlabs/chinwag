@@ -22,7 +22,7 @@ use chinwag_snapshot_session_private::{
         WriteSession,
     },
 };
-use chinwag_swarm::identity::{Identity, parse_allowed_signers};
+use chinwag_swarm::identity::Identity;
 use iroh::SecretKey;
 use rand::{TryRngCore, rngs::OsRng};
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, fstat, openat, statat};
@@ -37,7 +37,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
-use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 pub const INV_UNIVERSAL_COORDINATION: &str = "INV-UNIVERSAL-COORDINATION-01";
@@ -667,85 +666,20 @@ fn load_actor_signing_secret(addr: &ActorAddress) -> Option<SecretKey> {
     None
 }
 
-#[derive(Clone, Debug)]
-struct RepoAllowedSignerEntry {
-    seat_upper: Option<String>,
-    principal_prefix_upper: Option<String>,
-    pubkey_bytes: [u8; 32],
-}
-
-fn load_repo_allowed_signers(store_root: &Path) -> Vec<RepoAllowedSignerEntry> {
-    let allowed_path = store_root.join(".chinwag").join("allowed_signers");
-    let Ok(fd) = openat(
-        CWD,
-        &allowed_path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) else {
-        return Vec::new();
-    };
-    let Ok(st) = fstat(&fd) else {
-        return Vec::new();
-    };
-    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
-        return Vec::new();
-    }
-    let mut content = String::new();
-    if File::from(fd)
-        .take(512 * 1024)
-        .read_to_string(&mut content)
-        .is_err()
-    {
-        return Vec::new();
-    }
-
-    let mut entries = Vec::new();
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let parsed = parse_allowed_signers(trimmed);
-        let first_tok = trimmed.split_whitespace().next().unwrap_or("");
-        let principal_prefix_upper = first_tok
-            .split(',')
-            .next()
-            .map(|p| p.split('@').next().unwrap_or(p).trim().to_ascii_uppercase())
-            .filter(|s| !s.is_empty());
-        for (seat_opt, pubkey_bytes) in parsed {
-            entries.push(RepoAllowedSignerEntry {
-                seat_upper: seat_opt,
-                principal_prefix_upper: principal_prefix_upper.clone(),
-                pubkey_bytes,
-            });
-        }
-    }
-    entries
-}
-
-fn entry_matches_seat(entry: &RepoAllowedSignerEntry, seat_upper: &str) -> bool {
-    if let Some(ref s) = entry.seat_upper {
-        return s.eq_ignore_ascii_case(seat_upper);
-    }
-    entry
-        .principal_prefix_upper
-        .as_deref()
-        .is_some_and(|p| p.eq_ignore_ascii_case(seat_upper))
-}
-
 /// Releasing another seat's claims needs a verified signature and a proven
-/// `authorized_merger` role. The process environment cannot grant it, because
-/// any agent can set its own.
+/// `authorized_merger` role from the operator's cryptographically signed roster.
+/// Neither the process environment nor unsigned local config can grant it.
 fn merge_authorized(addr: &ActorAddress, sig_verified: bool) -> bool {
     sig_verified && is_authorized_merger_role(addr.seat())
 }
 
 /// Builds a canonical `BusMessage`, signs it over `chinwag-bus-sig-v2` when the actor's
-/// `0600` key is present, verifies against repo-configurable `<store_root>/.chinwag/allowed_signers`,
-/// and fails closed if `actor` claims a seat registered in `.chinwag/allowed_signers` without a
-/// valid matching `Ed25519` signature!
+/// `0600` key is present, verifies strictly against the external operator `allowed_signers`
+/// registry (`$CHINWAG_ALLOWED_SIGNERS` or `$HOME/.chinwag/allowed_signers`, NEVER inside
+/// the repository checkout, `ADR-014` Invariants 3 & 12), and fails closed if `actor` claims
+/// a seat registered in the operator registry without a valid matching `Ed25519` signature.
 fn build_and_verify_beacon_bus_message(
-    store_root: &Path,
+    _store_root: &Path,
     addr: &ActorAddress,
     msg_id: &str,
     ts_unix: u64,
@@ -754,12 +688,11 @@ fn build_and_verify_beacon_bus_message(
 ) -> Result<(BusMessage, bool), String> {
     let actor_str = addr.to_string();
     let seat_upper = addr.seat().to_ascii_uppercase();
-    let repo_signers = load_repo_allowed_signers(store_root);
-    let matching_repo_entries: Vec<&RepoAllowedSignerEntry> = repo_signers
-        .iter()
-        .filter(|e| entry_matches_seat(e, &seat_upper))
-        .collect();
-    let seat_registered_in_repo = !matching_repo_entries.is_empty();
+    let operator_signers =
+        crate::seat_pubkey_registry::KeyBijectionValidator::load_configured().ok();
+    let seat_registered = operator_signers
+        .as_ref()
+        .is_some_and(|v| v.pubkey(&seat_upper).is_some());
 
     let secret_opt = load_actor_signing_secret(addr);
     let sender_ep = secret_opt
@@ -809,17 +742,17 @@ fn build_and_verify_beacon_bus_message(
         msg.signature_ed25519 = Some(hex_bytes(&sig.to_bytes()));
 
         let self_ok = pubkey.verify(payload.as_bytes(), &sig).is_ok();
-        let in_repo_allowed = matching_repo_entries
-            .iter()
-            .any(|e| bool::from(e.pubkey_bytes.ct_eq(pubkey.as_bytes())));
-        if self_ok && in_repo_allowed {
+        let in_operator_allowed = operator_signers
+            .as_ref()
+            .is_some_and(|v| v.verify(&seat_upper, pubkey.as_bytes()));
+        if self_ok && in_operator_allowed {
             msg.sig_verified = true;
         }
     }
 
-    if seat_registered_in_repo && !msg.sig_verified {
+    if seat_registered && !msg.sig_verified {
         return Err(format!(
-            "unverified_registered_seat_signature: seat `{}` is registered in .chinwag/allowed_signers without a valid matching Ed25519 signature",
+            "unverified_registered_seat_signature: seat `{}` is registered in operator allowed_signers without a valid matching Ed25519 signature",
             addr.seat()
         ));
     }
@@ -2912,20 +2845,54 @@ fn run_install_hooks_cmd(args: &[String], stdout: &mut dyn Write, stderr: &mut d
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent_instance::roles::{RoleAuthority, with_authority};
+    use crate::agent_instance::roles::{RoleAuthority, now_unix, with_authority};
+    use chinwag_pqc::{
+        mldsa::MlDsa65Seed,
+        slhdsa::SlhDsa192sSigningKey,
+        trust::{OfflineRosterBundleV2, RosterEntryV2},
+    };
 
     #[test]
-    fn merging_for_other_seats_needs_the_role_and_a_verified_signature() {
+    fn merging_for_other_seats_needs_signed_roster_role_and_verified_signature() {
         let addr = |raw| ActorAddress::parse(raw).unwrap();
-        let identity = "seat = \"Priya\"\nroles = [\"authorized_merger\"]";
-        with_authority(RoleAuthority::from_identity(identity), || {
+        let now = now_unix();
+        let root = SlhDsa192sSigningKey::generate().unwrap();
+        let entry = |seat: &str, role: &str, seed_byte: u8| {
+            let pk = MlDsa65Seed::from_bytes([seed_byte; 32]).unwrap().verifying_key();
+            RosterEntryV2::new(seat, role, 1, &pk, now.saturating_sub(60), now + 600).unwrap()
+        };
+        let (_, raw) = OfflineRosterBundleV2::sign_new(
+            &root,
+            1,
+            1,
+            now.saturating_sub(60),
+            now + 300,
+            None,
+            None,
+            vec![
+                entry("PRIYA", "authorized_merger", 0x11),
+                entry("ALICE", "human", 0x22),
+            ],
+            vec![],
+        )
+        .unwrap();
+        let roster =
+            OfflineRosterBundleV2::verify_bytes(&raw, &root.verifying_key(), 1, None, now).unwrap();
+
+        with_authority(RoleAuthority::from_roster(&roster), || {
             assert!(merge_authorized(&addr("PRIYA#one"), true));
             assert!(!merge_authorized(&addr("PRIYA#one"), false));
             assert!(!merge_authorized(&addr("BRIAN#one"), true));
-        });
-        let human_only = "seat = \"Alice\"\nrole = \"human\"";
-        with_authority(RoleAuthority::from_identity(human_only), || {
             assert!(!merge_authorized(&addr("ALICE"), true));
+        });
+
+        // Unsigned local identity.toml MUST NOT grant authorized_merger without a signed roster.
+        let unsigned = RoleAuthority::combine(
+            RoleAuthority::from_identity("seat = \"Priya\"\nroles = [\"authorized_merger\"]"),
+            None,
+        );
+        with_authority(unsigned, || {
+            assert!(!merge_authorized(&addr("PRIYA#one"), true));
         });
     }
 }

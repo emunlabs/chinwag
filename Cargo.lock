@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "chinwag-acu"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "bls12_381",
@@ -544,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "chinwag-ci"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -581,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "chinwag-claim"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "chinwag-pqc",
@@ -594,7 +594,7 @@ dependencies = [
 
 [[package]]
 name = "chinwag-cleanroom-vm"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -617,7 +617,7 @@ dependencies = [
 
 [[package]]
 name = "chinwag-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -663,7 +663,7 @@ dependencies = [
 
 [[package]]
 name = "chinwag-confirmed-initial-private"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "chinwag-host-process",
  "chinwag-signing",
@@ -675,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "chinwag-editor-config-private"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "chinwag-confirmed-initial-private",
  "chinwag-snapshot-read-owner-private",
@@ -690,7 +690,7 @@ dependencies = [
 
 [[package]]
 name = "chinwag-history-archive"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",
@@ -707,7 +707,7 @@ dependencies = [
 
 [[package]]
 name = "chinwag-host-process"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "bindgen",
  "libc",
@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "chinwag-mcp-private-anchored"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "chinwag-snapshot-read-owner-private",
@@ -740,7 +740,7 @@ dependencies = [
 
 [[package]]
 name = "chinwag-omp"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -759,7 +759,7 @@ dependencies = [
 
 [[package]]
 name = "chinwag-plugin-pack"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "chinwag-pqc"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -806,7 +806,7 @@ dependencies = [
 
 [[package]]
 name = "chinwag-seed"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "chacha20poly1305 0.10.1",
@@ -839,7 +839,7 @@ dependencies = [
 
 [[package]]
 name = "chinwag-signing"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "chinwag-host-process",
  "chinwag-pqc",
@@ -856,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "chinwag-slack-contract"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "chinwag-pqc",
@@ -872,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "chinwag-snapshot-read-owner-private"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "rustix",
  "sha2 0.10.9",
@@ -880,7 +880,7 @@ dependencies = [
 
 [[package]]
 name = "chinwag-snapshot-session-private"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "chinwag-snapshot-read-owner-private",
  "rustix",
@@ -891,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "chinwag-spec"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -901,7 +901,7 @@ dependencies = [
 
 [[package]]
 name = "chinwag-swarm"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",
@@ -946,7 +946,7 @@ dependencies = [
 
 [[package]]
 name = "chinwag-test-fixtures"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "chinwag-snapshot-session-private",
  "tempfile",
@@ -954,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "chinwag-tool-grammar"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4293,7 +4293,7 @@ dependencies = [
 
 [[package]]
 name = "root-confirmed-initial-consumer"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "chinwag-confirmed-initial-private",
  "chinwag-signing",

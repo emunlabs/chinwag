@@ -484,6 +484,7 @@ def scan_source_repo(
 
     forbidden_bins: list[str] = list(FORBIDDEN_BINARIES_DEFAULT)
     compiled_adr_patterns: list[tuple[str, re.Pattern[str], list[str]]] = []
+    rule_waivers: list[tuple[str, str]] = []
     for entry in adrs:
         adr_id = str(entry.get("id", "ADR"))
         scope_globs = list(entry.get("scope_globs", []) or ["**"])
@@ -495,6 +496,9 @@ def scan_source_repo(
                 compiled_adr_patterns.append((adr_id, re.compile(pat_str), scope_globs))
             except re.error as exc:
                 raise RuntimeError(f"Invalid regex '{pat_str}' in {adr_id}: {exc}") from exc
+        for rw in entry.get("rule_waivers", []) or []:
+            if isinstance(rw, dict) and rw.get("rule_id") and rw.get("glob"):
+                rule_waivers.append((str(rw["rule_id"]), str(rw["glob"])))
 
     scan_forbidden_binaries(repo, forbidden_bins, violations)
 
@@ -618,6 +622,13 @@ def scan_source_repo(
                     continue
                 # Allow `build.rs` gated behind CARGO_FEATURE_
                 if rule_id == "GEN-09" and is_build_rs and "CARGO_FEATURE_" in content:
+                    continue
+                # Honor narrow rule-scoped waivers (e.g. GEN-09 only on a single build.rs)
+                # without exempting the file from GEN-01..08 or ADR rules.
+                if any(
+                    rw_rule == rule_id and is_allowlisted(rel, [rw_glob])
+                    for rw_rule, rw_glob in rule_waivers
+                ):
                     continue
 
                 violations.append(
@@ -923,12 +934,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             return EXIT_ERROR
 
     forbidden_keys: list[tuple[str, bytes]] = []
+    seen_forbidden_raw: set[bytes] = set()
     for kf in args.forbidden_keys_file:
         kp = Path(kf)
         if not kp.is_file():
             sys.stderr.write(f"ERROR: forbidden-keys-file not found: {kp}\n")
             return EXIT_ERROR
-        forbidden_keys.extend(load_forbidden_keys(kp))
+        for label, raw in load_forbidden_keys(kp):
+            if raw not in seen_forbidden_raw:
+                seen_forbidden_raw.add(raw)
+                forbidden_keys.append((label, raw))
 
     violations: list[Violation] = []
     repo_reports: list[dict] = []

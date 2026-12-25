@@ -208,11 +208,7 @@ impl Exit {
             Self::ConfigureHelp(invocation) => invocation.configure_help(),
             Self::AgentDispatchHelp(invocation) => invocation.agent_dispatch_help(),
             Self::MemoryHelp(invocation) => invocation.memory_help(),
-            Self::Version => concat!(
-                "chinwag ",
-                env!("CARGO_PKG_VERSION"),
-                " (uncommitted candidate)\n"
-            ),
+            Self::Version => concat!("chinwag ", env!("CARGO_PKG_VERSION"), "\n"),
             Self::Rejected(_) => "",
         }
     }

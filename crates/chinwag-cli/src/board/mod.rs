@@ -27,7 +27,6 @@ use presentation::*;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -438,11 +437,11 @@ impl AtomicTaskIssue {
             status: BoardStatus::ScopedBenchmarked,
             dora_tier: tier,
             deliverable_kind: default_deliverable_kind(),
-            file_scope: "crates/chinwag-cli/src/board/**".to_string(),
-            assigned_seats: vec!["RUST".to_string(), "ARCHITECT".to_string()],
-            author_instance: Some("RUST#chinwag-board-init-01".to_string()),
-            base_head_sha: "2a29948000000000000000000000000000000000".to_string(),
-            t_claim_ms: 1_793_970_000_000,
+            file_scope: "*".to_string(),
+            assigned_seats: Vec::new(),
+            author_instance: None,
+            base_head_sha: String::new(),
+            t_claim_ms: 0,
             t_ship_ms: 0,
             t_commit_ms: None,
             github_comment_created_at_ms: None,
@@ -457,21 +456,8 @@ impl AtomicTaskIssue {
             visibility: "private".to_string(),
             item_type: "Issue".to_string(),
             priority: Some("P1".to_string()),
-            body: format!(
-                "Atomic task specification for `{id}` ({title}).\n\n\
-                 - Enforces `INV-CHINWAG-TASKS-REPO-01` atomic per-issue Markdown state.\n\
-                 - Enforces `INV-CI-BOARD-MUTATION-01` & `INV-DIRECT-CI-AGENT-ROUTING-01`."
-            ),
-            receipt_trailers: vec![
-                format!(
-                    "K1-Seat-Signature: ed25519:RUST:sha256:{}",
-                    short_digest(id)
-                ),
-                format!(
-                    "K2-Reviewer-Signature: ed25519:ARCHITECT:sha256:{}",
-                    short_digest(&format!("{id}:k2"))
-                ),
-            ],
+            body: format!("Atomic task specification for `{id}` ({title})."),
+            receipt_trailers: Vec::new(),
         }
     }
 
@@ -1520,16 +1506,6 @@ fn unverified_receipt(hash: Option<&str>) -> String {
         Some(digest) => format!("Digest prefix {} · signature unverified", &digest[..16]),
         None => "Pending · no signature verified".to_owned(),
     }
-}
-
-fn short_digest(input: &str) -> String {
-    let digest = Sha256::digest(input.as_bytes());
-    let mut out = String::with_capacity(16);
-    for b in &digest[..8] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
 }
 
 fn resolve_tasks_dir(args: &[String]) -> PathBuf {
@@ -6013,7 +5989,11 @@ mod tests {
         assert_eq!(parsed.title, "Atomic Board Engine");
         assert_eq!(parsed.dora_tier, DoraTier::L);
         assert_eq!(parsed.status, BoardStatus::ScopedBenchmarked);
-        assert_eq!(parsed.receipt_trailers.len(), 2);
+        assert!(parsed.assigned_seats.is_empty());
+        assert_eq!(parsed.author_instance, None);
+        assert!(parsed.base_head_sha.is_empty());
+        assert_eq!(parsed.t_claim_ms, 0);
+        assert!(parsed.receipt_trailers.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6756,7 +6736,8 @@ mod tests {
 
     #[test]
     fn private_tasks_keep_draft_and_lifecycle_gates() {
-        let issue = AtomicTaskIssue::new_default("CHWG-0214", "Private Lifecycle", DoraTier::M);
+        let mut issue = AtomicTaskIssue::new_default("CHWG-0214", "Private Lifecycle", DoraTier::M);
+        issue.t_claim_ms = 1_793_970_000_000;
         let mut draft = issue.clone();
         draft.item_type = "DraftIssue".to_string();
         let mut dirty = issue.clone();

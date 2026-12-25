@@ -19,7 +19,26 @@ use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
 
-fn init_signed_cleanroom_worktree(repo: &Path, signer_seed: [u8; 32]) -> [u8; 32] {
+fn write_external_allowed_signers(parent: &Path, pk: &[u8; 32], comment: &str) -> std::path::PathBuf {
+    let canonical = fs::canonicalize(parent).unwrap();
+    let trust_dir = canonical.join("operator-trust");
+    fs::create_dir_all(&trust_dir).unwrap();
+    fs::set_permissions(&trust_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = trust_dir.join("allowed_signers");
+    fs::write(
+        &path,
+        format_openssh_allowed_signer_line("ci@example.invalid", pk, comment),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    path
+}
+
+fn init_signed_cleanroom_worktree(
+    repo: &Path,
+    trust_parent: &Path,
+    signer_seed: [u8; 32],
+) -> ([u8; 32], std::path::PathBuf) {
     fs::write(
         repo.join("rust-toolchain.toml"),
         "[toolchain]\nchannel = \"1.97.1\"\n",
@@ -48,11 +67,7 @@ fn init_signed_cleanroom_worktree(repo: &Path, signer_seed: [u8; 32]) -> [u8; 32
 
     let sk = SigningKey::from_bytes(&signer_seed);
     let pk = sk.verifying_key().to_bytes();
-    fs::write(
-        repo.join(".chinwag/allowed_signers"),
-        format_openssh_allowed_signer_line("ci@example.invalid", &pk, "cleanroom-lock"),
-    )
-    .unwrap();
+    let signers_path = write_external_allowed_signers(trust_parent, &pk, "cleanroom-lock");
 
     // Write seed OUTSIDE `repo` so `repo` stays clean, then run `chinwag env lock`
     let seed_tmp = TempDir::new().unwrap();
@@ -76,7 +91,7 @@ fn init_signed_cleanroom_worktree(repo: &Path, signer_seed: [u8; 32]) -> [u8; 32
         "lock failed: {}",
         String::from_utf8_lossy(&lock_out.stderr)
     );
-    pk
+    (pk, signers_path)
 }
 
 #[test]
@@ -160,8 +175,12 @@ fn cli_env_lock_and_check_enforces_explicit_key_pinned_signers_store_closures_an
     assert_eq!(lock_json["ok"], true);
     assert_eq!(lock_json["zero_nix_syntax"], true);
 
-    // 2. Without `.chinwag/allowed_signers` or `--signer-pubkey-hex`, `--check` MUST fail closed!
+    // 2. Without external operator `allowed_signers` or `--signer-pubkey-hex`, `--check` MUST fail closed!
+    let empty_home = tmp.path().join("empty-home");
+    fs::create_dir_all(&empty_home).unwrap();
     let unpinned_out = Command::new(env!("CARGO_BIN_EXE_chinwag"))
+        .env("HOME", &empty_home)
+        .env_remove("CHINWAG_ALLOWED_SIGNERS")
         .args([
             "env",
             "lock",
@@ -174,14 +193,11 @@ fn cli_env_lock_and_check_enforces_explicit_key_pinned_signers_store_closures_an
         .unwrap();
     assert!(!unpinned_out.status.success());
 
-    // 3. Populate `.chinwag/allowed_signers` -> `--check` verifies pinned signer automatically!
-    fs::write(
-        repo.join(".chinwag/allowed_signers"),
-        format_openssh_allowed_signer_line("ci@example.invalid", &pk, "test"),
-    )
-    .unwrap();
+    // 3. Populate external operator `allowed_signers` -> `--check` verifies pinned signer automatically!
+    let signers_path = write_external_allowed_signers(tmp.path(), &pk, "test");
 
     let check_out = Command::new(env!("CARGO_BIN_EXE_chinwag"))
+        .env("CHINWAG_ALLOWED_SIGNERS", &signers_path)
         .args([
             "env",
             "lock",
@@ -205,6 +221,7 @@ fn cli_env_lock_and_check_enforces_explicit_key_pinned_signers_store_closures_an
     )
     .unwrap();
     let drift_out = Command::new(env!("CARGO_BIN_EXE_chinwag"))
+        .env("CHINWAG_ALLOWED_SIGNERS", &signers_path)
         .args([
             "env",
             "lock",
@@ -290,10 +307,11 @@ fn cli_runner_start_ephemeral_enforces_lockfile_gate_guest_seatbelt_env_i_and_06
     assert_eq!(unlocked_json["stage"], "env_lock_gate");
 
     // Lock `repo` with pinned Ed25519 key (`[F-08]`)
-    let lock_pk = init_signed_cleanroom_worktree(&repo, [0x62u8; 32]);
+    let (lock_pk, signers_path) = init_signed_cleanroom_worktree(&repo, tmp.path(), [0x62u8; 32]);
 
     // 3. Valid `--ephemeral --dry-run --json` emits hardened Tart + guest VirtioFS Seatbelt + `/usr/bin/env -i` plan
     let ok_dry = Command::new(env!("CARGO_BIN_EXE_chinwag"))
+        .env("CHINWAG_ALLOWED_SIGNERS", &signers_path)
         .env(
             "GITHUB_TOKEN",
             concat!("gh", "p_must_not_enter_guest_1234567890"),
@@ -386,6 +404,7 @@ fn cli_runner_start_ephemeral_enforces_lockfile_gate_guest_seatbelt_env_i_and_06
     fs::write(&att_file, serde_json::to_vec(&att).unwrap()).unwrap();
 
     let rel_dry = Command::new(env!("CARGO_BIN_EXE_chinwag"))
+        .env("CHINWAG_ALLOWED_SIGNERS", &signers_path)
         .args([
             "runner",
             "start",
@@ -445,6 +464,7 @@ fn cli_runner_start_ephemeral_enforces_lockfile_gate_guest_seatbelt_env_i_and_06
     fs::set_permissions(&leaking_tart, fs::Permissions::from_mode(0o755)).unwrap();
 
     let fail_run = Command::new(env!("CARGO_BIN_EXE_chinwag"))
+        .env("CHINWAG_ALLOWED_SIGNERS", &signers_path)
         .args([
             "runner",
             "start",
@@ -508,6 +528,7 @@ fn cli_runner_start_ephemeral_enforces_lockfile_gate_guest_seatbelt_env_i_and_06
 
     let teardown_bundle = tmp.path().join("teardown-failure-bundle.json");
     let teardown_fail = Command::new(env!("CARGO_BIN_EXE_chinwag"))
+        .env("CHINWAG_ALLOWED_SIGNERS", &signers_path)
         .args([
             "runner",
             "start",
@@ -583,7 +604,7 @@ fn cli_runner_policy_toml_offline_and_opportunistic_controls() {
     fs::create_dir_all(&slot_dir).unwrap();
     fs::set_permissions(&slot_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
-    let _pk = init_signed_cleanroom_worktree(&repo, [0x91u8; 32]);
+    let (_pk, signers_path) = init_signed_cleanroom_worktree(&repo, tmp.path(), [0x91u8; 32]);
     fs::write(
         repo.join(".chinwag/cleanroom-policy.toml"),
         format!(
@@ -597,6 +618,7 @@ fn cli_runner_policy_toml_offline_and_opportunistic_controls() {
 
     // 1. `--offline` overrides policy CIDRs to `--net-softnet-allow=127.0.0.1/32` and emits custom daemon socket denies
     let offline_out = Command::new(env!("CARGO_BIN_EXE_chinwag"))
+        .env("CHINWAG_ALLOWED_SIGNERS", &signers_path)
         .args([
             "runner",
             "start",
@@ -642,6 +664,7 @@ fn cli_runner_policy_toml_offline_and_opportunistic_controls() {
 
     // 2. `--opportunistic` with `--ac-power false` defers admission immediately
     let battery_refused = Command::new(env!("CARGO_BIN_EXE_chinwag"))
+        .env("CHINWAG_ALLOWED_SIGNERS", &signers_path)
         .args([
             "runner",
             "start",

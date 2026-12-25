@@ -9,12 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const ALIASES: [(&str, &str); 5] = [
+const ALIASES: [(&str, &str); 3] = [
     ("chinwag", "chinwag"),
     ("git-chinwag", "git chinwag"),
-    ("git-emun", "git emun"),
     ("gh-chinwag", "gh chinwag"),
-    ("gh-emun", "gh emun"),
 ];
 
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
@@ -114,7 +112,7 @@ fn all_five_names_use_one_binary_and_their_own_usage() {
         }
         let output = fixture.run(alias, &["--version"]);
         assert_eq!(output.status.code(), Some(0));
-        assert_eq!(output.stdout, b"chinwag 0.1.0 (uncommitted candidate)\n");
+        assert_eq!(output.stdout, b"chinwag 0.2.0\n");
         assert!(output.stderr.is_empty());
     }
     assert_eq!(fixture.snapshot(), before);

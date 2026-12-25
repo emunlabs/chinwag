@@ -528,29 +528,19 @@ fn verify_ed25519_against_allowed_signers(
         .verify(canonical.as_bytes(), &sig)
         .map_err(|_| "Ed25519 signature verification failed".to_string())?;
 
-    let allowed_path = repo_root.join(".chinwag").join("allowed_signers");
-    let allowed_raw = fs::read_to_string(&allowed_path)
-        .map_err(|_| "missing or unreadable .chinwag/allowed_signers".to_string())?;
-    let signers = chinwag_swarm::identity::parse_allowed_signers(&allowed_raw);
-    if signers.is_empty() {
-        return Err(".chinwag/allowed_signers contains no valid signers".to_string());
-    }
-    let matched = signers.iter().any(|(seat_opt, bytes)| {
-        bytes == pubkey.as_bytes()
-            && seat_opt
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case(signer_seat))
-    });
-    if !matched {
+    let _ = repo_root;
+    let validator = chinwag_cli::seat_pubkey_registry::KeyBijectionValidator::load_configured()
+        .map_err(|e| format!("external operator allowed_signers unavailable ({})", e.code()))?;
+    if !validator.verify(signer_seat, pubkey.as_bytes()) {
         return Err(format!(
-            "signer_pubkey_ed25519 for {signer_seat} is not registered in .chinwag/allowed_signers"
+            "signer_pubkey_ed25519 for {signer_seat} is not registered in external operator allowed_signers"
         ));
     }
     Ok(())
 }
 
 /// Cryptographically verifies a `.cwplugin` `manifest.json` against its detached `Ed25519`
-/// signature, `.chinwag/allowed_signers`, and the customer's trusted issuer policy.
+/// signature, external operator `allowed_signers`, and the customer's trusted issuer policy.
 pub fn verify_plugin_manifest_json(repo_root: &Path, raw_json: &str) -> Result<Value, String> {
     let v: Value =
         serde_json::from_str(raw_json).map_err(|e| format!("invalid manifest json: {e}"))?;
@@ -1022,8 +1012,11 @@ pub(crate) fn run_a509_cli_with_selection(
     let repo_root = selection.root();
     let is_json = has_json_flag(args);
     let seat_filter = flag_value(args, "--seat").map(|s| s.trim().to_ascii_lowercase());
-    let allowed_signers_path = repo_root.join(".chinwag").join("allowed_signers");
-    let allowed_raw = fs::read_to_string(&allowed_signers_path).unwrap_or_default();
+    let allowed_signers_path = chinwag_cli::seat_pubkey_registry::configured_allowed_signers_path()
+        .unwrap_or_else(|_| PathBuf::from("<unconfigured-external-allowed_signers>"));
+    let allowed_raw =
+        chinwag_cli::seat_pubkey_registry::read_operator_allowed_signers_text(&allowed_signers_path)
+            .unwrap_or_default();
     let public_entries = allowed_raw
         .lines()
         .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
@@ -1953,15 +1946,11 @@ mod tests {
             .join(format!("{plugin_id}.cwplugin"));
         fs::create_dir_all(&plugin_dir).unwrap();
         fs::write(
-            repo.join(".chinwag/allowed_signers"),
-            format!("audit-agent@acme.test namespaces=\"git\" {public} chinwag AUDIT\n"),
-        )
-        .unwrap();
-        fs::write(
             plugin_dir.join("manifest.json"),
             serde_json::to_vec(manifest).unwrap(),
         )
         .unwrap();
+        let _ = public;
     }
 
     #[test]
@@ -1972,13 +1961,22 @@ mod tests {
         fs::create_dir_all(repo.join("docs")).unwrap();
         fs::write(repo.join("docs/spec.md"), "fixture spec").unwrap();
         fs::write(repo.join("TASKS.md"), "# fixture tasks").unwrap();
+        let signer_sk = SecretKey::from_bytes(&[37; 32]);
         let manifest = sign_plugin_manifest(
             "com.acme.telemetry",
             "ACME Telemetry Plugin",
             "ACME Corp",
             "1.0.0",
             "AUDIT",
-            &SecretKey::from_bytes(&[37; 32]),
+            &signer_sk,
+        );
+        let pub_openssh = ssh_key::PublicKey::from(ssh_key::public::Ed25519PublicKey(
+            *signer_sk.public().as_bytes(),
+        ))
+        .to_openssh()
+        .unwrap();
+        let _trust = chinwag_cli::seat_pubkey_registry::install_test_external_allowed_signers(
+            &format!("audit-agent@acme.test namespaces=\"git\" {pub_openssh} chinwag AUDIT\n"),
         );
         write_test_plugin(&repo, "com.acme.telemetry", &manifest);
         let mut out = Vec::new();
@@ -2028,10 +2026,10 @@ mod tests {
         );
         let raw = serde_json::to_string_pretty(&manifest).unwrap();
 
-        // Missing .chinwag/allowed_signers -> fails closed
-        assert!(verify_plugin_manifest_json(temp.path(), &raw).is_err());
-
-        // Populate .chinwag/allowed_signers with AUDIT's public key
+        // Missing external operator allowed_signers -> fails closed (even if checkout plants one!)
+        chinwag_cli::seat_pubkey_registry::set_test_allowed_signers_file(Some(
+            temp.path().join("nonexistent-operator-signers"),
+        ));
         let pub_hex = manifest["signer_pubkey_ed25519"].as_str().unwrap();
         let endpoint_id: EndpointId = pub_hex.parse().unwrap();
         let ssh_pub =
@@ -2044,8 +2042,17 @@ mod tests {
             format!("audit-agent@acme.test namespaces=\"git\" {openssh_line} chinwag AUDIT\n"),
         )
         .unwrap();
+        assert!(
+            verify_plugin_manifest_json(temp.path(), &raw).is_err(),
+            "checkout-local .chinwag/allowed_signers must NEVER verify plugins"
+        );
 
-        // Valid signed manifest + registered signer passes verification
+        // Populate external operator allowed_signers with AUDIT's public key
+        let _trust = chinwag_cli::seat_pubkey_registry::install_test_external_allowed_signers(
+            &format!("audit-agent@acme.test namespaces=\"git\" {openssh_line} chinwag AUDIT\n"),
+        );
+
+        // Valid signed manifest + registered external operator signer passes verification
         assert!(verify_plugin_manifest_json(temp.path(), &raw).is_ok());
 
         // Customer trusted_issuers policy rejects untrusted issuers
@@ -2151,13 +2158,9 @@ mod tests {
         let ssh_pub =
             ssh_key::PublicKey::from(ssh_key::public::Ed25519PublicKey(*endpoint_id.as_bytes()));
         let openssh_line = ssh_pub.to_openssh().unwrap();
-        let chinwag_dir = temp.path().join(".chinwag");
-        fs::create_dir_all(&chinwag_dir).unwrap();
-        fs::write(
-            chinwag_dir.join("allowed_signers"),
-            format!("audit-agent@acme.test namespaces=\"git\" {openssh_line} chinwag AUDIT\n"),
-        )
-        .unwrap();
+        let _trust = chinwag_cli::seat_pubkey_registry::install_test_external_allowed_signers(
+            &format!("audit-agent@acme.test namespaces=\"git\" {openssh_line} chinwag AUDIT\n"),
+        );
 
         assert!(verify_cwcard_json(temp.path(), &raw).is_ok());
 
@@ -2184,13 +2187,9 @@ mod tests {
         let ssh_pub =
             ssh_key::PublicKey::from(ssh_key::public::Ed25519PublicKey(*endpoint_id.as_bytes()));
         let openssh_line = ssh_pub.to_openssh().unwrap();
-        let chinwag_dir = temp.path().join(".chinwag");
-        fs::create_dir_all(&chinwag_dir).unwrap();
-        fs::write(
-            chinwag_dir.join("allowed_signers"),
-            format!("audit-agent@acme.test namespaces=\"git\" {openssh_line} chinwag AUDIT\n"),
-        )
-        .unwrap();
+        let _trust = chinwag_cli::seat_pubkey_registry::install_test_external_allowed_signers(
+            &format!("audit-agent@acme.test namespaces=\"git\" {openssh_line} chinwag AUDIT\n"),
+        );
 
         assert!(verify_bond_json(temp.path(), &raw).is_ok());
 
@@ -2316,12 +2315,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();
         init_test_repo(&root);
-        fs::create_dir(root.join(".chinwag")).unwrap();
-        fs::write(
-            root.join(".chinwag/allowed_signers"),
+        let trust = chinwag_cli::seat_pubkey_registry::install_test_external_allowed_signers(
             "# public fixture only\nfixture@acme.test namespaces=\"git\" ssh-ed25519 PUBLIC_ONLY\n",
-        )
-        .unwrap();
+        );
         let mut out = Vec::new();
         assert_eq!(
             run_a509_cli(
@@ -2339,9 +2335,7 @@ mod tests {
         let value: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(
             value["allowed_signers"],
-            root.join(".chinwag/allowed_signers")
-                .to_string_lossy()
-                .as_ref()
+            trust.path.to_string_lossy().as_ref()
         );
         assert_eq!(value["public_signer_entries"], 1);
         assert_eq!(value["private_keys_read"], false);

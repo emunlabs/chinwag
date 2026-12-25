@@ -2,6 +2,7 @@
 .DS_Store
 .chinwag/*.crdb*
 .chinwag/private/
+.chinwag/fleet-claims/
 *.key
 *.pem
 

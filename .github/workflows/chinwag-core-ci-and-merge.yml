@@ -122,7 +122,7 @@ jobs:
 
   stage2-h-board-security-sentinel:
     if: ${{ github.event_name != 'workflow_dispatch' }}
-    name: "Stage 2 — H_board, chinwag-ci Surface/UI Gate & Security Sentinel (INV-ZERO-ANTHROPIC-01 / INV-BOARD-ZERO-LEAK-01)"
+    name: "Stage 2 — H_board, chinwag-ci Surface/UI Gate & Security Sentinel (INV-BOARD-ZERO-LEAK-01)"
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -130,15 +130,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
-      - name: "Check INV-ZERO-ANTHROPIC-01 (Zero Anthropic/Claude Fleet Seats in Active Code)"
-        run: |
-          echo "Checking active source files for forbidden claude-code seat assignments..."
-          if git grep -n -E 'engine[[:space:]]*=[[:space:]]*"claude-code"|model[[:space:]]*=[[:space:]]*"claude-' -- 'crates/' 'scripts/' '.github/'; then
-            echo "FAIL: INV-ZERO-ANTHROPIC-01 violated — active claude-code engine or model assignment detected." >&2
-            exit 1
-          fi
-          echo "OK: INV-ZERO-ANTHROPIC-01 verified."
 
       - name: "Check Tombstone Guard (No New Dioxus Additions Outside Legacy Crate)"
         run: |

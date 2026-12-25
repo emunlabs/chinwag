@@ -222,9 +222,9 @@ with `cargo test --locked -p chinwag-history-archive -p chinwag-ci`. Archive
 integration tests require the DuckDB shared library and an owned, physical
 `0700` temporary directory in `TMPDIR`.
 
-### 3. Full `chinwag` CLI (Apple Silicon macOS + private SQLite archive)
+### 3. Full `chinwag` CLI (Apple Silicon macOS + temporary `v0.2.0` private SQLite archive waiver)
 
-The full `chinwag` CLI currently targets `aarch64-apple-darwin` and depends on a private native SQLite archive. Set `CHINWAG_PRIVATE_CRSQL_INPUTS` to the absolute path of a mode-`0700` directory containing `libchinwag_private_crsql.a` (mode `0400`). See [crates/chinwag-snapshot-session/build.rs](crates/chinwag-snapshot-session/build.rs) for all input checks.
+The full `chinwag` CLI currently targets `aarch64-apple-darwin` and links a private native SQLite archive under a **narrow, time-bounded `ADR-014` `GEN-09` waiver for `v0.2.0`** (sunset before `v0.3.0`, see [ADR/ADR-014-customer-zero-product-generality.md](ADR/ADR-014-customer-zero-product-generality.md) § 5). Set `CHINWAG_PRIVATE_CRSQL_INPUTS` to the absolute path of a mode-`0700` directory containing the path-remapped `libchinwag_private_crsql.a` (mode `0400`, pinned SHA-256 `89c287885c768a38e948dc092407af02dd31638cad7e1191f849e547ef8493d2`). See [crates/chinwag-snapshot-session/build.rs](crates/chinwag-snapshot-session/build.rs) for all input checks.
 
 ```sh
 export CARGO_TARGET_DIR="$(mktemp -d)"

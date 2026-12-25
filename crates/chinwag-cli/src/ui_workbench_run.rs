@@ -3748,13 +3748,30 @@ pub fn parse_all_tasks_json(repo_root: &Path) -> Value {
     out
 }
 
+fn is_ticket_id_token(token: &str) -> bool {
+    let t = token.trim();
+    if t.is_empty() || t.len() > 40 || t.starts_with('[') || t.ends_with(']') {
+        return false;
+    }
+    let Some((prefix, suffix)) = t.split_once('-') else {
+        return false;
+    };
+    if !(2..=16).contains(&prefix.len()) || suffix.is_empty() {
+        return false;
+    }
+    let mut prefix_bytes = prefix.bytes();
+    let first_ok = prefix_bytes.next().is_some_and(|b| b.is_ascii_uppercase());
+    let rest_ok = prefix_bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+    let suffix_ok = suffix
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && suffix.bytes().any(|b| b.is_ascii_digit());
+    first_ok && rest_ok && suffix_ok
+}
+
 fn extract_task_id(line: &str, fallback_idx: usize) -> String {
     line.split('`')
-        .find(|s| {
-            let t = s.trim();
-            (t.starts_with("TASK-") || t.starts_with("CHWG-") || t.starts_with("ISSUE-"))
-                && t.len() <= 40
-        })
+        .find(|s| is_ticket_id_token(s))
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|| format!("TASK-{}", fallback_idx + 1))
 }
@@ -10881,12 +10898,53 @@ mod tests {
         const MARKER: &str = "CHINWAG_TEST_HUMAN_GUARD_ISOLATED";
         if std::env::var_os(MARKER).is_none() {
             let temp = tempfile::tempdir().unwrap();
-            let dir = temp.path().join(".chinwag");
-            fs::create_dir_all(&dir).unwrap();
+            let home = fs::canonicalize(temp.path()).unwrap();
+            let dir = home.join(".chinwag");
+            let pqc_dir = dir.join("pqc");
+            fs::create_dir_all(&pqc_dir).unwrap();
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&pqc_dir, fs::Permissions::from_mode(0o700)).unwrap();
             let idp = dir.join("identity.toml");
-            fs::write(&idp, "actor = \"ALICE\"\nroles = [\"human\"]\n").unwrap();
+            fs::write(&idp, "actor = \"ALICE\"\n").unwrap();
             fs::set_permissions(&idp, fs::Permissions::from_mode(0o600)).unwrap();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let root = chinwag_pqc::slhdsa::SlhDsa192sSigningKey::generate().unwrap();
+            let alice_pk = chinwag_pqc::mldsa::MlDsa65Seed::generate()
+                .unwrap()
+                .verifying_key();
+            let entry = chinwag_pqc::trust::RosterEntryV2::new(
+                "ALICE",
+                "human",
+                1,
+                &alice_pk,
+                now.saturating_sub(60),
+                now + 3600,
+            )
+            .unwrap();
+            let (_, roster_bytes) = chinwag_pqc::trust::OfflineRosterBundleV2::sign_new(
+                &root,
+                1,
+                1,
+                now.saturating_sub(60),
+                now + 3600,
+                None,
+                None,
+                vec![entry],
+                vec![],
+            )
+            .unwrap();
+            let pin =
+                chinwag_pqc::trust::RootTrustPinFile::new(&root.verifying_key(), None, 1, 1)
+                    .unwrap();
+            let pin_path = pqc_dir.join("root-trust-pin.json");
+            let roster_path = pqc_dir.join("offline-roster.json");
+            fs::write(&pin_path, serde_json::to_vec_pretty(&pin).unwrap()).unwrap();
+            fs::set_permissions(&pin_path, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::write(&roster_path, &roster_bytes).unwrap();
+            fs::set_permissions(&roster_path, fs::Permissions::from_mode(0o600)).unwrap();
             let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
             for (k, _) in std::env::vars_os() {
                 if k.to_string_lossy().starts_with("CHINWAG_") {
@@ -10895,7 +10953,9 @@ mod tests {
             }
             let out = cmd
                 .args(["--exact", "ui_workbench_run::tests::human_sender_guard_rejects_non_human_seats"])
-                .env("HOME", temp.path())
+                .env("HOME", &home)
+                .env("CHINWAG_PQC_ROOT_PIN", &pin_path)
+                .env("CHINWAG_PQC_ROSTER", &roster_path)
                 .env(MARKER, "1")
                 .output()
                 .unwrap();
@@ -11378,12 +11438,53 @@ mod tests {
         const MARKER: &str = "CHINWAG_TEST_UI_SEND_HOLD_ISOLATED";
         if std::env::var_os(MARKER).is_none() {
             let temp = tempfile::tempdir().unwrap();
-            let dir = temp.path().join(".chinwag");
-            fs::create_dir_all(&dir).unwrap();
+            let home = fs::canonicalize(temp.path()).unwrap();
+            let dir = home.join(".chinwag");
+            let pqc_dir = dir.join("pqc");
+            fs::create_dir_all(&pqc_dir).unwrap();
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&pqc_dir, fs::Permissions::from_mode(0o700)).unwrap();
             let idp = dir.join("identity.toml");
-            fs::write(&idp, "actor = \"ALICE\"\nroles = [\"human\"]\n").unwrap();
+            fs::write(&idp, "actor = \"ALICE\"\n").unwrap();
             fs::set_permissions(&idp, fs::Permissions::from_mode(0o600)).unwrap();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let root = chinwag_pqc::slhdsa::SlhDsa192sSigningKey::generate().unwrap();
+            let alice_pk = chinwag_pqc::mldsa::MlDsa65Seed::generate()
+                .unwrap()
+                .verifying_key();
+            let entry = chinwag_pqc::trust::RosterEntryV2::new(
+                "ALICE",
+                "human",
+                1,
+                &alice_pk,
+                now.saturating_sub(60),
+                now + 3600,
+            )
+            .unwrap();
+            let (_, roster_bytes) = chinwag_pqc::trust::OfflineRosterBundleV2::sign_new(
+                &root,
+                1,
+                1,
+                now.saturating_sub(60),
+                now + 3600,
+                None,
+                None,
+                vec![entry],
+                vec![],
+            )
+            .unwrap();
+            let pin =
+                chinwag_pqc::trust::RootTrustPinFile::new(&root.verifying_key(), None, 1, 1)
+                    .unwrap();
+            let pin_path = pqc_dir.join("root-trust-pin.json");
+            let roster_path = pqc_dir.join("offline-roster.json");
+            fs::write(&pin_path, serde_json::to_vec_pretty(&pin).unwrap()).unwrap();
+            fs::set_permissions(&pin_path, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::write(&roster_path, &roster_bytes).unwrap();
+            fs::set_permissions(&roster_path, fs::Permissions::from_mode(0o600)).unwrap();
             let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
             for (k, _) in std::env::vars_os() {
                 if k.to_string_lossy().starts_with("CHINWAG_") {
@@ -11392,7 +11493,9 @@ mod tests {
             }
             let out = cmd
                 .args(["--exact", "ui_workbench_run::tests::p009_ui_send_and_wake_holds_before_publication_or_worker_creation"])
-                .env("HOME", temp.path())
+                .env("HOME", &home)
+                .env("CHINWAG_PQC_ROOT_PIN", &pin_path)
+                .env("CHINWAG_PQC_ROSTER", &roster_path)
                 .env(MARKER, "1")
                 .output()
                 .unwrap();
@@ -12424,6 +12527,26 @@ mod tests {
         assert!(
             load_ui_v4_state_strict(&pend_repo).is_ok(),
             "HELD compaction/byte-budget refusals must leave valid .chinwag/ui-v4-state.json intact"
+        );
+    }
+
+    #[test]
+    fn extract_task_id_preserves_arbitrary_customer_ticket_prefixes() {
+        assert_eq!(
+            extract_task_id("### **`[READY]`** `ACME-0001` Implement widget", 0),
+            "ACME-0001"
+        );
+        assert_eq!(
+            extract_task_id("- **`[DONE]`** `PROJ2-42` Shipped cleanly", 3),
+            "PROJ2-42"
+        );
+        assert_eq!(
+            extract_task_id("### **`[IN_PROGRESS]`** `TASK-7` Keep working", 1),
+            "TASK-7"
+        );
+        assert_eq!(
+            extract_task_id("### **`[READY]`** Untitled item without ticket", 4),
+            "TASK-5"
         );
     }
 }

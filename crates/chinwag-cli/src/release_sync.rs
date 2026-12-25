@@ -778,6 +778,18 @@ struct ReleaseConfig {
     roster_path: Option<PathBuf>,
     /// The local seat that signs install receipts. No receipt is sent without it.
     receipt_seat: Option<String>,
+    /// Opt-in flag enabling background release auto-sync inside `chinwag bus daemon`.
+    /// Defaults to `false` (off by default, `ADR-014` Invariant 7).
+    #[serde(default)]
+    auto_sync: bool,
+}
+
+/// Returns true only when `$HOME/.chinwag/release.toml` passes strict operator-file and
+/// schema validation AND explicitly sets `auto_sync = true`.
+pub fn auto_sync_configured(home_dir: &Path) -> bool {
+    ReleaseConfig::load(home_dir)
+        .map(|cfg| cfg.auto_sync)
+        .unwrap_or(false)
 }
 
 impl ReleaseConfig {
@@ -9235,5 +9247,30 @@ mod tests {
             !preview_cap.contains("cf_secret"),
             "partial token prefix at 1024-byte capture cap must be redacted: {preview_cap}"
         );
+    }
+
+    #[test]
+    fn release_config_auto_sync_defaults_false_and_accepts_explicit_true() {
+        let base = "bucket = \"acme-releases\"\naccount_id = \"0123456789abcdef0123456789abcdef\"\nprefix = \"chinwag/releases\"\ntrust_pin_path = \"/tmp/acme-root-pin.json\"\n";
+        let cfg_default = ReleaseConfig::parse(base).expect("base config parses");
+        assert!(!cfg_default.auto_sync, "auto_sync must default to false");
+
+        let with_true = format!("{base}auto_sync = true\n");
+        let cfg_enabled = ReleaseConfig::parse(&with_true).expect("auto_sync = true must parse cleanly");
+        assert!(cfg_enabled.auto_sync, "auto_sync = true must enable auto-sync");
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(temp.path()).unwrap();
+        let cfg_dir = home.join(".chinwag");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cfg_path = cfg_dir.join("release.toml");
+        std::fs::write(&cfg_path, base).unwrap();
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!auto_sync_configured(&home));
+
+        std::fs::write(&cfg_path, &with_true).unwrap();
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(auto_sync_configured(&home));
     }
 }

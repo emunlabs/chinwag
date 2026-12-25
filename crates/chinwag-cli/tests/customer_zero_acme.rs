@@ -129,7 +129,7 @@ fn customer_zero_acme_bus_roster_empty_has_no_house_seats() {
 }
 
 #[test]
-fn customer_zero_acme_role_based_human_and_merger_rejects_name_spoofing() {
+fn customer_zero_acme_role_based_human_and_merger_requires_signed_roster() {
     const MARKER: &str = "CHINWAG_TEST_ACME_ROLES_ISOLATED";
     if std::env::var_os(MARKER).is_none() {
         let temp = tempfile::tempdir().unwrap();
@@ -137,6 +137,8 @@ fn customer_zero_acme_role_based_human_and_merger_rejects_name_spoofing() {
         let dir = home.join(".chinwag");
         fs::create_dir_all(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Write an unsigned local identity.toml attempting to self-grant roles.
         let idp = dir.join("identity.toml");
         fs::write(
             &idp,
@@ -145,37 +147,174 @@ fn customer_zero_acme_role_based_human_and_merger_rejects_name_spoofing() {
         .unwrap();
         fs::set_permissions(&idp, fs::Permissions::from_mode(0o600)).unwrap();
 
-        let mut cmd = clean_cmd(std::env::current_exe().unwrap().to_str().unwrap(), &home);
-        let out = cmd
+        // Phase 1: Without a cryptographically signed roster, unsigned identity.toml grants NOTHING!
+        let mut cmd_unsigned = clean_cmd(std::env::current_exe().unwrap().to_str().unwrap(), &home);
+        let out_unsigned = cmd_unsigned
             .args([
                 "--exact",
-                "customer_zero_acme_role_based_human_and_merger_rejects_name_spoofing",
+                "customer_zero_acme_role_based_human_and_merger_requires_signed_roster",
             ])
-            .env(MARKER, "1")
+            .env(MARKER, "unsigned")
             .output()
             .unwrap();
         assert!(
-            out.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+            out_unsigned.status.success(),
+            "unsigned phase failed:\n{}\n{}",
+            String::from_utf8_lossy(&out_unsigned.stdout),
+            String::from_utf8_lossy(&out_unsigned.stderr)
+        );
+
+        // Phase 2: Generate a genuine root-signed 4-seat ACME roster in the clean temp HOME
+        // using chinwag-pqc (SLH-DSA-SHA2-192s root + ML-DSA-65 seats) and pin it!
+        let pqc_dir = dir.join("pqc");
+        fs::create_dir_all(&pqc_dir).unwrap();
+        fs::set_permissions(&pqc_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let root = chinwag_pqc::slhdsa::SlhDsa192sSigningKey::generate().unwrap();
+        let mk = |seat: &str, role: &str, seed: u8| {
+            let pk = chinwag_pqc::mldsa::MlDsa65Seed::from_bytes([seed; 32])
+                .unwrap()
+                .verifying_key();
+            chinwag_pqc::trust::RosterEntryV2::new(
+                seat,
+                role,
+                1,
+                &pk,
+                now.saturating_sub(60),
+                now + 3600,
+            )
+            .unwrap()
+        };
+        let (_, roster_bytes) = chinwag_pqc::trust::OfflineRosterBundleV2::sign_new(
+            &root,
+            1,
+            1,
+            now.saturating_sub(60),
+            now + 3600,
+            None,
+            None,
+            vec![
+                mk("PRIYA", "human", 0x11),
+                mk("PRIYA", "authorized_merger", 0x12),
+                mk("BUILD", "bus_signing", 0x13),
+                mk("REL", "release_signing", 0x14),
+            ],
+            vec![],
+        )
+        .unwrap();
+        let pin =
+            chinwag_pqc::trust::RootTrustPinFile::new(&root.verifying_key(), None, 1, 1).unwrap();
+        let pin_path = pqc_dir.join("root-trust-pin.json");
+        let roster_path = pqc_dir.join("offline-roster.json");
+        fs::write(&pin_path, serde_json::to_vec_pretty(&pin).unwrap()).unwrap();
+        fs::set_permissions(&pin_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&roster_path, &roster_bytes).unwrap();
+        fs::set_permissions(&roster_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut cmd_signed = clean_cmd(std::env::current_exe().unwrap().to_str().unwrap(), &home);
+        let out_signed = cmd_signed
+            .args([
+                "--exact",
+                "customer_zero_acme_role_based_human_and_merger_requires_signed_roster",
+            ])
+            .env(MARKER, "signed")
+            .env("CHINWAG_PQC_ROOT_PIN", &pin_path)
+            .env("CHINWAG_PQC_ROSTER", &roster_path)
+            .output()
+            .unwrap();
+        assert!(
+            out_signed.status.success(),
+            "signed phase failed:\n{}\n{}",
+            String::from_utf8_lossy(&out_signed.stdout),
+            String::from_utf8_lossy(&out_signed.stderr)
         );
         return;
     }
 
-    // PRIYA has signed/configured human + authorized_merger roles
+    let phase = std::env::var(MARKER).unwrap();
+    if phase == "unsigned" {
+        // Without a cryptographically signed roster, unsigned identity.toml grants ZERO roles!
+        assert!(!is_human_role("PRIYA"));
+        assert!(!is_authorized_merger_role("PRIYA"));
+        assert!(!is_human_role("BRIAN"));
+        assert!(!is_authorized_merger_role("BRIAN"));
+        return;
+    }
+
+    // With the root-signed ACME roster pinned, PRIYA has human + authorized_merger roles.
     assert!(is_human_role("PRIYA"));
     assert!(is_authorized_merger_role("PRIYA"));
     assert!(ActorAddress::parse("PRIYA#ui-1").unwrap().is_human());
 
-    // Arbitrary agent seats named BRIAN or NIC receive ZERO special rights!
-    for spoof in ["BRIAN", "Brian", "NIC", "Nic", "NICOLA", "BUILD"] {
-        assert!(!is_human_role(spoof), "{spoof} must NOT be human by name");
+    // Arbitrary agent seats named BRIAN/NIC or non-human seats BUILD/REL receive ZERO human/merger rights!
+    for spoof in ["BRIAN", "Brian", "NIC", "Nic", "NICOLA", "BUILD", "REL"] {
+        assert!(!is_human_role(spoof), "{spoof} must NOT be human");
         assert!(
             !is_authorized_merger_role(spoof),
-            "{spoof} must NOT gain merger rights by name"
+            "{spoof} must NOT gain merger rights"
         );
     }
+}
+
+#[test]
+fn customer_zero_acme_hostile_checkout_allowed_signers_grants_zero_trust() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(temp.path()).unwrap();
+    let repo = home.join("hostile-pr");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join(".chinwag")).unwrap();
+
+    // Attacker creates a valid Ed25519 keypair and plants it into `<repo>/.chinwag/allowed_signers`.
+    let attacker_sk = iroh::SecretKey::from_bytes(&[0x42; 32]);
+    let attacker_pk = attacker_sk.public();
+    let pk_bytes = attacker_pk.as_bytes();
+    let mut ssh_blob = Vec::new();
+    ssh_blob.extend_from_slice(&(11u32).to_be_bytes());
+    ssh_blob.extend_from_slice(b"ssh-ed25519");
+    ssh_blob.extend_from_slice(&(32u32).to_be_bytes());
+    ssh_blob.extend_from_slice(pk_bytes);
+    let b64 = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(&ssh_blob)
+    };
+    let hostile_signers = repo.join(".chinwag/allowed_signers");
+    fs::write(
+        &hostile_signers,
+        format!("attacker@evil.example namespaces=\"git\" ssh-ed25519 {b64} BUILD\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&hostile_signers, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Even if pointed directly at the checkout file, KeyBijectionValidator MUST refuse InsideGitCheckout!
+    let err = chinwag_cli::seat_pubkey_registry::KeyBijectionValidator::load(&hostile_signers)
+        .expect_err("checkout-local allowed_signers must be rejected");
+    assert_eq!(
+        err,
+        chinwag_cli::seat_pubkey_registry::TrustAnchorError::InsideGitCheckout
+    );
+
+    // And `chinwag env lock --check` MUST NOT trust `<repo>/.chinwag/allowed_signers` when external signers are absent.
+    let out = clean_cmd(env!("CARGO_BIN_EXE_chinwag"), &home)
+        .args([
+            "env",
+            "lock",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--check",
+            "--allowed-signers",
+            hostile_signers.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "env lock --check must reject checkout-local --allowed-signers: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

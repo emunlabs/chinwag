@@ -114,8 +114,11 @@ allowlist_globs = [
   "scripts/verify-docs-zero-leak.py",
   "LICENSE*",
   "CONTRIBUTORS.md",
-  # Explicit narrow temporary waiver for publish=false private CRSQL archive build.rs
-  # (documented honestly in README.md § 3 per ADR-014 Rule D; GEN-09 remains blocking for all other build.rs files)
-  "crates/chinwag-snapshot-session/build.rs",
+]
+# Explicit narrow temporary v0.2.0 waiver (sunset before v0.3.0):
+# waives GEN-09 ONLY on crates/chinwag-snapshot-session/build.rs (still scanned by GEN-01..08).
+# Pinned remapped private CRSQL archive SHA-256: 89c287885c768a38e948dc092407af02dd31638cad7e1191f849e547ef8493d2
+rule_waivers = [
+  { rule_id = "GEN-09", glob = "crates/chinwag-snapshot-session/build.rs", sunset = "v0.3.0", pinned_archive_sha256 = "89c287885c768a38e948dc092407af02dd31638cad7e1191f849e547ef8493d2" },
 ]
 remediation = "Move tenant-specific keys, seats, buckets, accounts, domains, and host topologies into external customer config (~/.chinwag/*.toml, .chinwag/*.toml, or OfflineRosterBundleV2) or the private emun-internal-ops repo. Escalate any allowlist exception via --adr-proposal to @ARCHITECT."
