@@ -39,7 +39,7 @@ impl Fixture {
         private_write(&root.join("signers"), b"not a real signers file");
         let rustc = chinwag_test_fixtures::rustc();
         let config = json!({
-            "schema":"chinwag-architect-receive/v3", "relay":{"mode":"disabled"}, "own_key":root.join("key"),
+            "schema":"chinwag-receiver/v4", "room":crate::five_host::customer_room("ALICE", "CAROL"), "relay":{"mode":"disabled"}, "own_key":root.join("key"),
             "lan_ipv4":"192.0.2.10", "run":"11".repeat(32),
             "oid":"22".repeat(20), "tree":"33".repeat(20),
             "guard_directory":root.join("guard"), "received_directory":root.join("received"),
@@ -83,7 +83,22 @@ impl Fixture {
 async fn config_pins_one_role_and_real_receive_refuses_test_key_before_guard() {
     let f = Fixture::new();
     let selected = f.selected();
-    assert_eq!(selected.peer, BUILDER.parse::<EndpointId>().unwrap());
+    assert_eq!(
+        selected.local,
+        iroh::SecretKey::from_bytes(&[1; 32]).public()
+    );
+    assert_eq!(
+        selected.peer,
+        iroh::SecretKey::from_bytes(&[3; 32]).public()
+    );
+    assert_eq!(
+        selected.config.room.origin,
+        "https://rooms.acme-corp.example:8443/"
+    );
+    assert_eq!(
+        selected.config.room.coordinator,
+        iroh::SecretKey::from_bytes(&[4; 32]).public()
+    );
     assert_eq!(selected.candidate.builder(), *selected.peer.as_bytes());
     f.untouched();
     assert!(matches!(receive(&f.path).await, Err(Error::Identity)));
@@ -107,7 +122,8 @@ fn config_cap_is_valid_json_and_strict_or_unsafe_scopes_refuse() {
     for (key, value) in [
         ("schema", json!("chinwag-architect-receive/v1")),
         ("run", json!("AA".repeat(32))),
-        ("peer", json!(ARCHITECT)),
+        ("room", crate::five_host::customer_room("ALICE", "ALICE")),
+        ("peer", json!("BOB")),
         ("oid", json!("bad")),
         ("lan_ipv4", json!("127.0.0.1")),
         ("quarantine", json!(f.root.join("received"))),
@@ -146,6 +162,7 @@ fn guard_is_synced_private_and_original_or_note_cannot_be_overwritten() {
     assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
     let marker: Marker = serde_json::from_slice(&before).unwrap();
     marker.validate().unwrap();
+    assert_eq!(marker.peer, selected.peer);
     assert!(Guard::arm(&selected).is_err());
     assert!(guard.write_new(MARKER, b"replacement").is_err());
     guard

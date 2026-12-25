@@ -1,4 +1,4 @@
-//! A bounded, two-recipient capsule for this repository's public Genesis record.
+//! A bounded, two-recipient capsule bound to a repository and Git object.
 //!
 //! `CHWG-PQC-01` Check C3:
 //! - New capsules seal ONLY under **`EMUNVLT2`** (`hpke =0.15.1` hybrid PQ **`X-Wing` /
@@ -53,6 +53,8 @@ const SLOT_V2_STRIDE: usize = 16 + XWING_ENCAPPED_KEY_BYTES + WRAP_BYTES; // 1,1
 pub enum Error {
     #[error("source OID must be a lowercase 40- or 64-digit hex Git object ID")]
     InvalidBinding,
+    #[error("repository must be a namespace/repository slug")]
+    InvalidRepository,
     #[error("capsule is malformed or uses an unsupported format")]
     InvalidFormat,
     #[error("capsule exceeds a size limit")]
@@ -67,15 +69,38 @@ pub enum Error {
     Compression,
 }
 
-/// The public demo recipient is confined to Emun's own Chinwag repository.
-/// The expected source OID also binds each HPKE wrap to its Git-note target.
+/// Both recipient wraps authenticate the operator's exact repository slug,
+/// Git-note target and slot. A capsule cannot select its own repository.
 #[derive(Clone, Debug)]
 pub struct Binding {
+    repository: String,
     source_oid: String,
 }
 
 impl Binding {
+    /// Compatibility entry point for callers inspecting the package's own
+    /// repository. Preserve the original owner/repo context for old capsules.
     pub fn public_chinwag(source_oid: &str) -> Result<Self, Error> {
+        let (_, location) = env!("CARGO_PKG_REPOSITORY")
+            .split_once("://")
+            .ok_or(Error::InvalidRepository)?;
+        let (_, repository) = location.split_once('/').ok_or(Error::InvalidRepository)?;
+        Self::new(repository, source_oid)
+    }
+
+    /// Case-sensitive namespace/repository, with optional nested namespaces.
+    pub fn new(repository: &str, source_oid: &str) -> Result<Self, Error> {
+        if repository.len() > 512
+            || !repository.contains('/')
+            || repository.split('/').any(|part| {
+                matches!(part, "" | "." | "..")
+                    || !part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            })
+        {
+            return Err(Error::InvalidRepository);
+        }
         if !matches!(source_oid.len(), 40 | 64)
             || !source_oid
                 .bytes()
@@ -84,22 +109,15 @@ impl Binding {
             return Err(Error::InvalidBinding);
         }
         Ok(Self {
+            repository: repository.to_owned(),
             source_oid: source_oid.to_owned(),
         })
     }
 
-    fn context_v1(&self, slot: Slot) -> Vec<u8> {
+    fn context(&self, version: u8, slot: Slot) -> Vec<u8> {
         format!(
-            "chinwag-vault/v1\0emunlabs/chinwag\0{}\0{}",
-            self.source_oid,
-            slot.label()
-        )
-        .into_bytes()
-    }
-
-    fn context_v2(&self, slot: Slot) -> Vec<u8> {
-        format!(
-            "chinwag-vault/v2\0emunlabs/chinwag\0{}\0{}",
+            "chinwag-vault/v{version}\0{}\0{}\0{}",
+            self.repository,
             self.source_oid,
             slot.label()
         )
@@ -271,7 +289,7 @@ fn wrap_v2(
     header: &mut [u8; HEADER_V2_BYTES],
 ) -> Result<(), Error> {
     let public_key = check_xwing_public(public)?;
-    let context = binding.context_v2(slot);
+    let context = binding.context(2, slot);
     let mut entropy = PreSampled64::sample_os()?;
     let (enc, mut sender) = hpke::setup_sender_with_rng::<WrapAead, HkdfSha256, XWing>(
         &OpModeS::Base,
@@ -499,7 +517,7 @@ fn open_v2(
     let enc_slice = &header[at + 16..at + 16 + XWING_ENCAPPED_KEY_BYTES];
     let enc =
         <XWing as KemTrait>::EncappedKey::from_bytes(enc_slice).map_err(|_| Error::InvalidKey)?;
-    let context = binding.context_v2(slot);
+    let context = binding.context(2, slot);
     let mut receiver =
         hpke::setup_receiver::<WrapAead, HkdfSha256, XWing>(&OpModeR::Base, &sk, &enc, &context)
             .map_err(|_| Error::Authentication)?;
@@ -530,7 +548,7 @@ fn open_v1_historical(
     }
     let enc = <X25519HkdfSha256 as KemTrait>::EncappedKey::from_bytes(&header[at + 16..at + 48])
         .map_err(|_| Error::InvalidKey)?;
-    let context = binding.context_v1(slot);
+    let context = binding.context(1, slot);
     let mut receiver = hpke::setup_receiver::<WrapAead, HkdfSha256, X25519HkdfSha256>(
         &OpModeR::Base,
         &sk,
@@ -600,6 +618,36 @@ mod tests {
         assert!(open(&binding(), Slot::Demo, &org_sk, &capsule).is_err());
         let other = Binding::public_chinwag("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
         assert!(open(&other, Slot::Demo, &demo_sk, &capsule).is_err());
+    }
+
+    #[test]
+    fn customer_repository_is_authenticated_for_both_slots() {
+        let oid = "a".repeat(40);
+        let selected = Binding::new("acme-corp/ledger", &oid).unwrap();
+        let other = Binding::new("acme-corp/payroll", &oid).unwrap();
+        let demo = Recipient::generate().unwrap();
+        let org = Recipient::generate().unwrap();
+        let capsule = seal(&selected, b"customer record", &demo.public, &org.public).unwrap();
+        for (slot, recipient) in [(Slot::Demo, demo), (Slot::Organization, org)] {
+            let key = recipient.secret_bytes();
+            assert_eq!(
+                open(&selected, slot, key, &capsule).unwrap(),
+                b"customer record"
+            );
+            assert!(open(&other, slot, key, &capsule).is_err());
+            assert!(open(&binding(), slot, key, &capsule).is_err());
+        }
+        for invalid in [
+            "",
+            "ledger",
+            "/ledger",
+            "acme-corp/",
+            "acme-corp/../ledger",
+            "acme-corp//ledger",
+            "acme-corp/ledger\0org",
+        ] {
+            assert!(Binding::new(invalid, &oid).is_err());
+        }
     }
 
     #[test]
