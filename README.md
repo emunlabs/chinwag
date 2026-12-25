@@ -12,21 +12,21 @@ What happens when an agent asks a device to act and the reply gets lost? A retry
 | :---: | :---: |
 | [![Watch eight agents join one room across two Macs on YouTube](docs/images/everyones-here.jpg)](https://www.youtube.com/watch?v=xNAEVM2pLB4) | [![Watch the Raspberry Pi decide whether a Pico can blink twice on YouTube](docs/images/permission-to-act.jpg)](https://www.youtube.com/watch?v=k8XfSqu32J4) |
 
-[Try the demos](#try-the-demos) · [Post-quantum support](#post-quantum-support) · [Follow a review](#follow-a-review) · [Explore the crates](#workspace-crates) · [Build the CLI](#building-and-testing)
+[Try the demos](#try-the-demos) · [Try local verification](#try-local-cryptographic-verification) · [Post-quantum security](#post-quantum-security-v020-preview) · [Follow a review](#follow-a-review) · [Workspace crates](#workspace-crates) · [Build & test](#building-and-testing) · [Docs](https://docs.chinwag.sh)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-2563eb.svg)](LICENSE)
 [![Rust: 1.97.1](https://img.shields.io/badge/Rust-1.97.1_%28Edition_2024%29-f97316.svg)](https://www.rust-lang.org)
 
-> [!WARNING]
-> **Do not deploy Chinwag in production.** The examples use post-quantum cryptography. The wider migration is still in progress. See the [security policy](SECURITY.md).
+> [!NOTE]
+> **Preview status (`v0.2.0` candidate).** Post-quantum signatures, hybrid and pure-PQ envelopes, and offline root-pin verification are implemented on this candidate branch. Physical Raspberry Pi 5 Linux ARM64 (`525acf5d`) and hosted Cloudflare staging checks (`9/9`) passed on their tested builds. Physical two-Mac room pairing, locked-screen and reboot macOS Secure Enclave behavior, and final signed release cutover remain open. No production switch has occurred. See [SECURITY.md](SECURITY.md).
 
 ## Try the demos
 
-Both local examples run without a subscription, model API key or full Chinwag installation. Cargo may download dependencies on the first run.
+Both local examples run without a subscription, model API key, or full Chinwag installation. Cargo may download dependencies on the first run.
 
-**1 · [Everyone’s Here](examples/everyones-here/)** — Which AI tools are on this Mac? Dave asks permission before checking eight command names on your PATH. The local prompt is built into the program. It never launches the tools or calls a model. You can also exchange signed inventories between two already enrolled Macs.
+**1 · [Everyone’s Here](examples/everyones-here/)** — Which AI tools are on this Mac? Dave asks permission before checking eight command names on your `PATH`. The local prompt is built into the program. It never launches the tools or calls a model. You can also exchange signed inventories between two already enrolled Macs.
 
-**2 · [Permission to Act](examples/permission-to-act/)** — Can one signed command make a light blink twice? With Git and Rust 1.97.1 on macOS or Linux, try it with a simulated lamp.
+**2 · [Permission to Act](examples/permission-to-act/)** — Can one signed command make a light blink twice? With Git and Rust `1.97.1` on macOS or Linux, try it with a simulated lamp.
 
 ```sh
 git clone https://github.com/emunlabs/chinwag.git
@@ -34,21 +34,82 @@ cd chinwag
 cargo run --locked --manifest-path examples/permission-to-act/Cargo.toml -- --present
 ```
 
-Watch for **one flash**. The receiver rejects a changed command, accepts the original and then refuses the same signed bytes after a process restart. It records the request ID on disk before acting. If it crashes between those steps, the action can be lost. That is the trade-off for refusing a second attempt.
+Watch for **one flash**. The receiver rejects a changed command, accepts the original, and then refuses the same signed bytes after a process restart. It records the request ID on disk before acting. If it crashes between those steps, the action can be lost. That is the trade-off for refusing a second attempt.
 
-**Investigating a missing receipt?** [Try the read-only Chinwag Audit command](tools/chinwag-audit/) with a recorded test case. Verify who signed the package, who approved it and what the device reported. Compare the evidence with another reviewer without sharing a private key.
+**Investigating a missing receipt?** [Try the read-only Chinwag Audit command](tools/chinwag-audit/) with a recorded test case. Verify who signed the package, who approved it, and what the device reported. Compare the evidence with another reviewer without sharing a private key.
 
 On the hardware bench, the Raspberry Pi 5 makes the decision. The [Pico 2 W](examples/pico2w-indicator/) displays the result over USB. You can also [save a receipt fingerprint and check it against Cloudflare Artifacts](examples/field-receipts/).
 
-## Post-quantum support
+## Try local cryptographic verification
 
-| What you can check | Where it runs |
-| --- | --- |
-| **ML-DSA-65 signatures** | [Everyone’s Here](examples/everyones-here/src/pair.rs) signs the optional inventory exchange. [Permission to Act](examples/permission-to-act/) verifies the command against a pinned public key. The receiver checks for a previously used ID separately. |
-| **ML-KEM-768 key establishment** | The [local self-test](examples/permission-to-act/src/main.rs) checks that two parties derive the same secret. The filmed lamp demo uses plaintext commands. The new [Mac-to-Pi bench](examples/permission-to-act/PI.md) sends signed requests and receipts over pinned hybrid SSH. USB stays outside that channel. |
-| **Hybrid key establishment** | [Relay resumption](crates/chinwag-seed/src/relay_resumption.rs) wraps a capsule in an X25519-MLKEM768 envelope. The [Git note format](docs/seed-capsule-v1.md) uses X25519 for its recipient slots. |
+You can test Chinwag’s claim verification and post-quantum trust tools on macOS or Linux with **Git and Rust `1.97.1` alone** — no account, no cloud network, no running daemon, and no private SQLite library required. Cargo may need network access once to download locked crates.
 
-The [repository signing crate](crates/chinwag-signing/) still uses Ed25519 and [split-key access control](crates/chinwag-acu/) still uses BLS12-381.
+### 1. Catch a tampered signed receipt & run the PQC test suite
+
+What if an agent requests one file and gets a signed receipt for another? Start at the repository root:
+
+```sh
+cargo test -p chinwag-claim --locked receipt_request_mismatch_rejected
+cargo test --release -p chinwag-pqc --locked
+```
+
+- The first command runs **1 test** and passes when Chinwag rejects a valid signature bound to the wrong file (`ClaimError::Mismatch`).
+- The second command runs **11 tests** across three nonempty groups (`2` ceremony CLI tests, `7` NIST/Wycheproof/X-Wing/stack tests, and `2` offline trust-bootstrap & rotation tests). Pass `--release` so `SLH-DSA` signing finishes in seconds rather than ~2 minutes in debug mode, and verify that nonzero tests actually executed. These exercises use local fixtures; they do not enroll a live host or qualify a deployment.
+
+### 2. Run an offline root-pin & roster verification demo
+
+Try the standalone `#![forbid(unsafe_code)]` offline ceremony CLI (`chinwag-pqc-ceremony`) in a disposable temporary directory:
+
+```sh
+DEMO_DIR="$(mktemp -d)"
+DUMMY_SHA="0000000000000000000000000000000000000000000000000000000000000000"
+
+# 1. Mint a disposable offline SLH-DSA-SHA2-192s root + Epoch 1 roster (explicit :bus_signing roles)
+cargo run --release -p chinwag-pqc --bin chinwag-pqc-ceremony --locked -- \
+  init-root --out-dir "$DEMO_DIR/epoch1" --release-sha256 "$DUMMY_SHA" \
+  --seat ALICE:bus_signing --seat BOB:bus_signing
+
+# 2. Verify Epoch 1 offline against the locally trusted root pin (expect CEREMONY_VERIFY_OK)
+cargo run --release -p chinwag-pqc --bin chinwag-pqc-ceremony --locked -- \
+  verify-roster --pin "$DEMO_DIR/epoch1/root-trust-pin.json" \
+  --roster "$DEMO_DIR/epoch1/offline-roster-epoch1.json" \
+  --release-sha256 "$DUMMY_SHA" --min-epoch 1
+
+# 3. Rotate forward to Epoch 2 using root-a.sk
+cargo run --release -p chinwag-pqc --bin chinwag-pqc-ceremony --locked -- \
+  rotate-roster --root-sk "$DEMO_DIR/epoch1/root-a.sk" \
+  --prev-roster "$DEMO_DIR/epoch1/offline-roster-epoch1.json" \
+  --out-roster "$DEMO_DIR/offline-roster-epoch2.json" \
+  --epoch 2 --release-sha256 "$DUMMY_SHA"
+
+# 4. Confirm Epoch 1 is refused once your minimum epoch floor is 2 (expect exit 2)
+cargo run --release -p chinwag-pqc --bin chinwag-pqc-ceremony --locked -- \
+  verify-roster --pin "$DEMO_DIR/epoch1/root-trust-pin.json" \
+  --roster "$DEMO_DIR/epoch1/offline-roster-epoch1.json" \
+  --release-sha256 "$DUMMY_SHA" --min-epoch 2
+```
+
+**What `verify-roster` confirms:** it checks one signed roster against one independently trusted root pin, one expected binary SHA-256, and your minimum epoch floor. It does **not** verify individual bus messages or Access Control Unit (ACU) policy history — inspect those records separately with their own verifiers.
+
+## Post-quantum security (`v0.2.0` preview)
+
+Chinwag’s `v0.2.0` security architecture answers three practical questions without requiring you to trust Emun Labs at verification time:
+
+1. **Who sent it?** An offline `SLH-DSA-SHA2-192s` root key signs a portable roster of daily `ML-DSA-65` operational keys. Every signed message, task claim, CI card, merge-gate quorum approval, and policy receipt carries an `ML-DSA-65` signature you can check offline.
+2. **Who can read it?** Configured `CHWGHPKE` v3 envelopes seal payloads end-to-end using **`X-Wing` (`0x647a`, default PQ/T hybrid)** or pure **`ML-KEM-768` (`0x0041`, strict pure-PQ)** plus `ChaCha20Poly1305`. Receivers verify sender authentication *before* running key encapsulation mechanism (KEM) decapsulation, and outer `iroh` QUIC/TLS 1.3 connections negotiate `X25519MLKEM768` via `aws-lc-rs`.
+3. **What happened next?** Receipts separate publication, storage, refusal, and task completion. In `chinwag-acu`, dynamic ciphertext-only policy evolution (adding seats, escalating thresholds, revoking keys, or locking an object without re-encrypting the data body — tested across epochs `1→6`) stays live while adding `ML-DSA-65` receipt chains, a pure `ML-KEM-768` non-ACU sidecar, and `CHWGHPKE` v3 share RPC.
+
+**Five terms used throughout the docs:**
+- **Seat:** A named role identity on the bus (for example, `ALICE` or `REVIEWER`).
+- **Instance:** A unique conversation suffix (`ALICE#<instance>`) so two concurrent threads under the same seat keep separate inboxes.
+- **Root pin:** A locally trusted `root-trust-pin.json` file holding the `48 B` `SLH-DSA-SHA2-192s` root public key, optional bound release SHA-256, and minimum epoch floor.
+- **Roster (`OfflineRosterBundleV2`):** A root-signed file (`<= 2 MiB`) listing active operational `ML-DSA-65` seat keys and revoked key IDs.
+- **Epoch:** A strictly increasing roster version number; verifiers refuse older epochs once a floor advances.
+
+**Key boundaries & non-claims (full table, operational rules, and troubleshooting in [SECURITY.md](SECURITY.md)):**
+- **No traffic anonymity:** Blind relays cannot decrypt `CHWGHPKE` v3 payloads, but can observe outer QUIC endpoint identifiers, packet sizes, and timing.
+- **No hardware isolation from signatures alone:** A valid signature proves key-authenticated origin, not execution inside a hardware trusted execution environment (TEE).
+- **Explicit classical boundaries:** `dual-transition` enforces `ML-DSA-65` on `v4`-tagged frames but is not downgrade-proof while legacy `Ed25519`-only messages remain permitted (`strict-pqc-only` closes that window); `iroh` endpoint identities and transport ACKs remain classical; `chinwag-acu` retains its classical inner policy-evolution construction beneath the PQ receipt, sidecar, and share-RPC layers; and locked-screen/reboot macOS Secure Enclave persistence remains open (operational cutover uses `0600` zeroized software seeds).
 
 ## Follow a review
 
@@ -62,9 +123,9 @@ Suppose a double click on **Pay now** creates two orders. Claude Code has a fix.
 
 When Claude pushes the next fix, you can see exactly which revision Codex reviewed and what still needs checking.
 
-1. **Address the right conversation.** Two Codex sessions can share a Git author and still have separate inboxes. Chinwag gives each conversation an address like `CODEX#<instance>` and checks signed messages against the repository’s allowed signers. Include the commit in the request so the reviewer knows which revision to inspect.
+1. **Address the right conversation.** Two Codex sessions can share a Git author and still have separate inboxes. Chinwag gives each conversation an address like `CODEX#<instance>` and checks signed messages against the repository’s trusted signers (repository Git signers for commit provenance, and the signed bus roster for `v4` bus traffic). Include the commit in the request so the reviewer knows which revision to inspect.
 2. **Keep edits separate.** The author can reserve the checkout handler while another agent writes the retry test. [Time-limited write leases](docs/development/resource-write-leases.md) let participating agents detect overlapping claims, even across worktrees targeting the same branch.
-3. **Check what came back.** A send acknowledgement means the message was published. Look for a reply tied to the revision and the test result before you merge. The [delivery report](docs/development/native-consumer-delivery.md) separates publication from evidence that a recipient picked up the work.
+3. **Check what came back.** A send acknowledgement means the message was published (`PUBLISH_ONLY`). Match the original ID and digest to a journal receipt to confirm storage, and look for a reply tied to the revision and test result before you merge. The [delivery report](docs/development/native-consumer-delivery.md) separates publication from evidence that a recipient picked up the work.
 4. **Keep the decision.** Record “Retry with the original order ID” in repository memory with the commit and file scope. The next session can recall the reason for the test without searching yesterday’s chats.
 
 ### Who answered on the other Mac?
@@ -77,76 +138,74 @@ Yes. Glimmer replied from both the Mac Studio and the MacBook Pro. Each session 
 
 The AI sessions ran on the host Macs. The two Tart virtual machines running Chinwag signed the same roll call. Chinwag saved a fingerprint of the receipt in Cloudflare Artifacts and read it back to check that it matched. A code review still needs its own evidence, such as the reviewer’s findings and a passing retry test.
 
-## Try a local check
-
-What if an agent requests one file and gets a signed receipt for another? You can try this with Rust 1.97.1 and Git, without configuring agents, provider credentials or the full CLI.
-
-If you already cloned the repository for [the demos](#try-the-demos), start at its root and run just the last line.
-
-```sh
-git clone https://github.com/emunlabs/chinwag.git
-cd chinwag
-cargo test -p chinwag-claim --locked receipt_request_mismatch_rejected
-```
-
-Expect **one passing test**. The [test](crates/chinwag-claim/src/lib.rs) changes the file list to `other.rs` and signs the receipt again with the coordinator’s key. The signature is valid. Chinwag compares the receipt with the original request and returns `ClaimError::Mismatch`. The test passes because Chinwag caught the change.
-
-Run `cargo test -p chinwag-claim --locked` for the full set of claim and receipt checks.
-
 ## How it works
 
 Chinwag runs locally alongside your Git repository. The Rust CLI and Model Context Protocol (MCP) server give agents access to the same coordination tools.
 
 | Layer | Implementation |
 | --- | --- |
-| Editor integration | Generate MCP configuration for Claude Code, Codex, Cursor and Gemini. The server supports stdio and authenticated loopback HTTP. |
-| Identity and messaging | Repository-scoped Ed25519 keys sign messages and handoffs. [Bus federation](docs/development/native-bus-federation.md) forwards the signed original to a configured peer over iroh QUIC. The receiver checks the envelope before decryption. |
+| Editor integration | Generate MCP configuration for Claude Code, Codex, Cursor, and Gemini. The server supports stdio and authenticated loopback HTTP. |
+| Identity and messaging | Offline `SLH-DSA-SHA2-192s` root pins authorize `ML-DSA-65` operational keys (`chinwag-bus-sig-v4` in `chinwag-cli/src/bus_v4.rs`). [Bus federation](docs/development/native-bus-federation.md) forwards `CHWGHPKE` v3 (`X-Wing` `0x647a` or pure `ML-KEM-768` `0x0041`) frames over `iroh` QUIC/TLS 1.3 (`X25519MLKEM768` via `aws-lc-rs`). Local CLI commands talk only to the local loopback daemon; cross-host delivery flows daemon-to-daemon via an admitted room. |
 | Workspaces | Signed task claims describe the requested files. The scheduler and resource store coordinate write reservations. Colocated Jujutsu workspaces can isolate edits. |
-| Memory | A local SQLite CRDT store and compressed sparse row index support recall across sessions. Tombstones record failed approaches, why they failed and what to try instead. |
-| Git history | [Encrypted capsules](docs/seed-capsule-v1.md) in Git notes use zstd compression, ChaCha20-Poly1305 and RFC 9180 HPKE recipient slots. The recipient slots use X25519. |
-| Verification | CI supports offline regression replay, policy and UI checks, and ephemeral Tart VMs on Apple Silicon. |
+| Memory | A local SQLite CRDT store and compressed sparse row index support recall across sessions. Tombstones record failed approaches, why they failed, and what to try instead. |
+| Git history | Encrypted capsules in Git notes use `EMUNVLT2` (`X-Wing` `0x647a`, `HKDF-SHA256`, `ChaCha20Poly1305`) via RFC 9180 HPKE, with read-only restore support for historical `EMUNVLT1` (`X25519`) capsules. |
+| Verification | `chinwag-pqc-ceremony` verifies `OfflineRosterBundleV2` (`<= 2 MiB`) offline against an independently trusted root pin. `chinwag-ci` handles `CHWGCE02`/`CWCARD02` envelopes and verification gates; `chinwag-omp` enforces explicit `k`-of-`n` `ML-DSA-65` merge-gate approvals. |
 
 The companion [A.509 Internet-Draft](https://chinwag.sh/a509/) describes a certificate format for autonomous software agents.
 
 ## Workspace Crates
 
-The workspace pins Rust 1.97.1 (Edition 2024) and locks dependencies in `Cargo.lock`. The CLI and MCP layers forbid unsafe Rust.
+The workspace pins Rust `1.97.1` (Edition `2024`), locks dependencies in `Cargo.lock`, and has zero active `ring` dependencies across default workspace builds. The CLI, PQC core, and MCP layers forbid unsafe Rust.
 
 | Crate | Role |
 | :--- | :--- |
-| [chinwag-cli](crates/chinwag-cli) | Primary CLI binary (bus, memory, leases, editor setup, MCP server, policy and UI checks). |
-| [chinwag-signing](crates/chinwag-signing) | OpenSSH Ed25519 key handling, per-thread address binding, and allowed-signers verification. |
-| [chinwag-seed](crates/chinwag-seed) | X25519 HPKE for Git note capsules and hybrid X25519-MLKEM768 for relay resumption. |
-| [chinwag-swarm](crates/chinwag-swarm) | Peer-to-peer iroh QUIC transport, replay-window tracking, and verify-before-decrypt relay envelopes. |
-| [chinwag-claim](crates/chinwag-claim) | Signed task requests, file scopes and coordinator receipts. |
+| [chinwag-cli](crates/chinwag-cli) | Primary CLI binary (bus + `bus_v4.rs`, native durable wait, local loopback workbench `chinwag ui`, memory, leases, editor setup, MCP server, policy checks). |
+| [chinwag-pqc](crates/chinwag-pqc) | `#![forbid(unsafe_code)]` PQC core (`SLH-DSA-SHA2-192s`, `ML-DSA-65`, `X-Wing` `0x647a`, pure `ML-KEM-768` `0x0041`, `OfflineRosterBundleV2`, and `chinwag-pqc-ceremony` CLI). |
+| [chinwag-signing](crates/chinwag-signing) | Signing key handling, `ML-DSA-65` commit/bundle attestation, per-thread address binding, and repository allowed-signers checks. |
+| [chinwag-omp](crates/chinwag-omp) | Explicit `k`-of-`n` `ML-DSA-65` approval quorum & merge-gate verifier (classical `BLS12-381` aggregate signatures removed). |
+| [chinwag-seed](crates/chinwag-seed) | `EMUNVLT2` (`X-Wing` `0x647a`) Git-note seed capsules, historical `EMUNVLT1` read-only restore, and hybrid `X25519MLKEM768` relay resumption. |
+| [chinwag-swarm](crates/chinwag-swarm) | Peer-to-peer `iroh` QUIC/TLS 1.3 (`aws-lc-rs`, negotiated `X25519MLKEM768`), replay-window tracking, and `CHWGHPKE` v3 (`<= 8 KiB`) Verify-Before-Decrypt blind transport envelopes. |
+| [chinwag-claim](crates/chinwag-claim) | `ML-DSA-65`-signed task requests, file scopes, and coordinator receipts (v2). |
 | [chinwag-mcp](crates/chinwag-mcp) | Bounded MCP server over stdio and authenticated loopback HTTP. |
 | [chinwag-editor-config](crates/chinwag-editor-config) | Atomic, symlink-safe MCP configuration writer for supported coding agents. |
-| [chinwag-snapshot-session](crates/chinwag-snapshot-session) | Embedded SQLite + cr-sqlite session engine backing the local state store. |
+| [chinwag-snapshot-session](crates/chinwag-snapshot-session) | Embedded SQLite + `cr-sqlite` session engine backing the local state store. |
 | [chinwag-snapshot-read-owner](crates/chinwag-snapshot-read-owner) | Directory-descriptor guard preventing symlink TOCTOU swaps on repository state directories. |
 | [chinwag-cleanroom-vm](crates/chinwag-cleanroom-vm) | Ephemeral Apple Silicon Tart VM runner, Seatbelt policy generation, and lockfile verification. |
-| [chinwag-ci](crates/chinwag-ci) | Static CI wrapper, signer verification, offline regression replay, and verification gates. |
-| [chinwag-acu](crates/chinwag-acu) | Pairing-based (BLS12-381) split-key access control *(scheduled for post-quantum replacement)*. |
-| [chinwag-history-archive](crates/chinwag-history-archive) | Content-addressed archive and pull planner for cross-machine state sync. |
+| [chinwag-ci](crates/chinwag-ci) | Static CI wrapper, `CHWGCE02`/`CWCARD02` PQ envelopes (`X-Wing` `0x647a` / pure `ML-KEM-768` `0x0041`), signer verification, and verification gates. |
+| [chinwag-acu](crates/chinwag-acu) | Access Control Unit preserving dynamic ciphertext-only policy evolution (`CHWGACU3` + `CHWGAEA2`) with `ML-DSA-65` receipt chains, pure `ML-KEM-768` non-ACU sidecar, and `CHWGHPKE` v3 share RPC. |
+| [chinwag-history-archive](crates/chinwag-history-archive) | Content-addressed archive and pull planner for cross-machine state sync (requires DuckDB shared library only when invoking archive ingest/query commands). |
 | [chinwag-host-process](crates/chinwag-host-process) | macOS BSD process-group inspector to prevent orphaned child processes on timeout or cancellation. |
-| [chinwag-ui](crates/chinwag-ui) | Local loopback viewer. |
 | [confirmed-initial](crates/confirmed-initial) | Atomic repository initialization coordinating key setup, Git config, and initial store creation. |
-| [chinwag-spec](crates/chinwag-spec) | OpenSpec parsing, read-only imports and isolated Git helpers. |
+| [chinwag-spec](crates/chinwag-spec) | OpenSpec parsing, read-only imports, and isolated Git helpers. |
 
-Supporting crates include [plugin packaging](crates/chinwag-plugin-pack), [Slack contracts](crates/chinwag-slack-contract), [tool grammar](crates/chinwag-tool-grammar), [test fixtures](crates/chinwag-test-fixtures) and the [initialization consumer](crates/confirmed-initial-consumer).
+*Note on UI crates:* The legacy Dioxus desktop scaffold (`crates/chinwag-ui`) is excluded from the default `Cargo.toml` workspace in `v0.2.0`; the local loopback workbench runs directly from `chinwag-cli` via `chinwag ui serve --port 5487`. Supporting crates include [plugin packaging](crates/chinwag-plugin-pack), [Slack contracts](crates/chinwag-slack-contract), [tool grammar](crates/chinwag-tool-grammar), [test fixtures](crates/chinwag-test-fixtures), and the [initialization consumer](crates/confirmed-initial-consumer).
 
 ## Building and Testing
 
-The full CLI currently targets Apple Silicon macOS and depends on a private native SQLite archive. A fresh clone is enough for the [local claim check](#try-a-local-check). For a full build, set `CHINWAG_PRIVATE_CRSQL_INPUTS` to the absolute path of a directory with mode `0700` containing `libchinwag_private_crsql.a` with mode `0400`. See the [build script](crates/chinwag-snapshot-session/build.rs) for all input checks.
+### 1. Standalone crates & examples (macOS or Linux — no private archive required)
 
-From the repository root with those inputs available, build the CLI and inspect its commands.
+With Rust `1.97.1` (Edition `2024`) and Git, you can build and test the standalone cryptographic, claim, quorum, ACU, and example crates directly from a fresh clone:
+
+```sh
+cargo test -p chinwag-claim --locked
+cargo test --release -p chinwag-pqc --locked
+cargo test -p chinwag-omp --locked
+cargo test -p chinwag-acu --locked
+cargo build --release -p chinwag-pqc --bin chinwag-pqc-ceremony --locked
+```
+
+### 2. Full `chinwag` CLI (Apple Silicon macOS + private SQLite archive)
+
+The full `chinwag` CLI currently targets Apple Silicon macOS and depends on a private native SQLite archive. Set `CHINWAG_PRIVATE_CRSQL_INPUTS` to the absolute path of a mode-`0700` directory containing `libchinwag_private_crsql.a` (mode `0400`). See [crates/chinwag-snapshot-session/build.rs](crates/chinwag-snapshot-session/build.rs) for all input checks.
 
 ```sh
 cargo build --release --bin chinwag --locked
 ./target/release/chinwag bus --help
 ./target/release/chinwag memory --help
+./target/release/chinwag ui --help
 ```
 
-Without the private archive, you can still [test a claim](#try-a-local-check) and [run both standalone examples](#try-the-demos). With the private build inputs available, run the workspace checks before [contributing](CONTRIBUTING.md).
+With the private build inputs available, run the full workspace checks before [contributing](CONTRIBUTING.md):
 
 ```sh
 cargo fmt --all -- --check
@@ -156,6 +215,6 @@ cargo test --workspace --locked
 
 ## License and Patent Notice
 
-Maintained by **[Emun Labs, Inc.](https://emunlabs.com)** (Austin, TX) and licensed under the **Apache License, Version 2.0** ([LICENSE](LICENSE)). For security disclosures, see [SECURITY.md](SECURITY.md) or [emunlabs.com/contact](https://emunlabs.com/contact).
+Maintained by **[Emun Labs, Inc.](https://emunlabs.com)** (1401 Lavaca St STE 81335, Austin, TX 78701) and licensed under the **Apache License, Version 2.0** ([LICENSE](LICENSE)). For security disclosures, see [SECURITY.md](SECURITY.md) or [emunlabs.com/contact](https://emunlabs.com/contact).
 
 Under Section 3 of the Apache License 2.0, users and contributors receive the standard defensive patent grant for this software, which includes technology covered by 7 provisional patent applications filed in 2026.
