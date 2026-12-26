@@ -287,6 +287,65 @@ def main() -> int:
                 f"expected rc=78 & GEN-10*, got rc={rc} rules={rep['by_rule']}",
             )
 
+        # Fail-closed check: non-empty --forbidden-keys-file with 0 recognized public keys MUST fail (exit 2)
+        clean_bin = tmp / "clean_ok.bin"
+        clean_bin.write_bytes(b"\x00CLEAN_BINARY_PAYLOAD\x00")
+        junk_key_file = tmp / "nonempty_zero_keys.txt"
+        junk_key_file.write_text("# comment only\nthis is plain text with no recognized keys\n", encoding="utf-8")
+        proc_zero = subprocess.run(
+            [
+                sys.executable,
+                str(GATE_SCRIPT),
+                "--binary",
+                str(clean_bin),
+                "--forbidden-keys-file",
+                str(junk_key_file),
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        check(
+            "nonempty_zero_key_inventory_fails_closed",
+            proc_zero.returncode == 2 and "parsed 0 valid public keys" in proc_zero.stderr,
+            f"expected rc=2 & zero-key error, got rc={proc_zero.returncode} stderr={proc_zero.stderr!r}",
+        )
+
+        # --min-forbidden-keys enforcement: fail when under threshold, pass when met
+        proc_under = subprocess.run(
+            [
+                sys.executable,
+                str(GATE_SCRIPT),
+                "--binary",
+                str(clean_bin),
+                "--forbidden-keys-file",
+                str(key_file),
+                "--min-forbidden-keys",
+                "2",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        check(
+            "min_forbidden_keys_under_threshold_fails_closed",
+            proc_under.returncode == 2 and "--min-forbidden-keys=2" in proc_under.stderr,
+            f"expected rc=2, got rc={proc_under.returncode} stderr={proc_under.stderr!r}",
+        )
+        rc_met, rep_met = run_gate(
+            "--binary",
+            str(clean_bin),
+            "--forbidden-keys-file",
+            str(key_file),
+            "--min-forbidden-keys",
+            "1",
+        )
+        check(
+            "min_forbidden_keys_met_passes",
+            rc_met == 0 and rep_met["forbidden_keys_loaded"] == 1,
+            f"expected rc=0 loaded=1, got rc={rc_met} rep={rep_met}",
+        )
+
     if failures:
         print(f"\nSELF-TEST FAILED ({len(failures)} failures)")
         return 1
