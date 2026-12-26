@@ -638,12 +638,50 @@ mod tests {
                 .is_err()
             );
             server_task.await.unwrap();
-            let (dial, accept) =
-                tokio::join!(client.connect(server.addr(), b"unknown/dispatch"), async {
+            // Observed with tls-aws-lc-rs (X25519MLKEM768) and noq-proto 1.4.0:
+            // when the server rejects an unknown ALPN after receiving a multi-packet
+            // ClientHello, the server immediately fails the handshake with TLS alert 120
+            // (no_application_protocol) but omits CONNECTION_CLOSE on the unvalidated path,
+            // so the rejected client waits until its idle timeout (mismatched production
+            // clients also wait until their idle or admission deadline). Bound the negative
+            // test dial's idle timeout so both sides complete deterministically while asserting
+            // the typed server TLS alert 120 error directly.
+            let reject_transport = iroh::endpoint::QuicTransportConfig::builder()
+                .max_idle_timeout(Some(Duration::from_secs(2).try_into().unwrap()))
+                .build();
+            let (dial, accept) = tokio::join!(
+                async {
+                    match client
+                        .connect_with_opts(
+                            server.addr(),
+                            b"unknown/dispatch",
+                            iroh::endpoint::ConnectOptions::new()
+                                .with_transport_config(reject_transport),
+                        )
+                        .await
+                    {
+                        Ok(connecting) => connecting.await.map_err(|e| e.to_string()),
+                        Err(e) => Err(e.to_string()),
+                    }
+                },
+                tokio::time::timeout(Duration::from_secs(5), async {
                     server.accept().await.unwrap().await
-                });
+                })
+            );
             assert!(dial.is_err());
-            assert!(accept.is_err());
+            let accept_err = accept
+                .expect("server accept must finish within 5s")
+                .expect_err("server must refuse unknown ALPN");
+            assert!(
+                matches!(
+                    accept_err,
+                    iroh::endpoint::ConnectingError::ConnectionError {
+                        source: iroh::endpoint::ConnectionError::TransportError(ref err),
+                        ..
+                    } if err.code == iroh::endpoint::TransportErrorCode::crypto(120)
+                ),
+                "expected typed server TLS alert 120 (no_application_protocol), got: {accept_err:?}"
+            );
             assert_eq!(f.calls.load(Ordering::SeqCst), 1);
             attacker.close().await;
             client.close().await;

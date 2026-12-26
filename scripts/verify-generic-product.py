@@ -898,7 +898,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--forbidden-keys-file",
         action="append",
         default=[],
-        help="Path to external key list / allowed_signers / pubkey manifest to scan for in binaries (repeatable).",
+        help="Path to external key list / allowed_signers / pubkey manifest to scan for in binaries (repeatable; fails closed if a file parses 0 valid keys).",
+    )
+    parser.add_argument(
+        "--min-forbidden-keys",
+        type=int,
+        default=0,
+        help="Fail closed (exit 2) if fewer than N deduplicated public keys are parsed from --forbidden-keys-file inputs.",
     )
     parser.add_argument(
         "--strict-tests",
@@ -920,6 +926,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not args.repo and not args.binary:
         parser.error("Provide at least one --repo or --binary target.")
+    if args.min_forbidden_keys < 0:
+        parser.error("--min-forbidden-keys must be >= 0.")
 
     adrs: list[dict] = []
     allowlist_globs: list[str] = list(DEFAULT_ALLOWLIST_GLOBS)
@@ -940,10 +948,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not kp.is_file():
             sys.stderr.write(f"ERROR: forbidden-keys-file not found: {kp}\n")
             return EXIT_ERROR
-        for label, raw in load_forbidden_keys(kp):
+        loaded_from_file = load_forbidden_keys(kp)
+        if not loaded_from_file:
+            sys.stderr.write(
+                f"ERROR: forbidden-keys-file parsed 0 valid public keys (refusing empty/unrecognized inventory): {kp}\n"
+            )
+            return EXIT_ERROR
+        for label, raw in loaded_from_file:
             if raw not in seen_forbidden_raw:
                 seen_forbidden_raw.add(raw)
                 forbidden_keys.append((label, raw))
+
+    if args.min_forbidden_keys > 0 and len(forbidden_keys) < args.min_forbidden_keys:
+        sys.stderr.write(
+            f"ERROR: loaded {len(forbidden_keys)} deduplicated forbidden key(s), "
+            f"fewer than required --min-forbidden-keys={args.min_forbidden_keys}\n"
+        )
+        return EXIT_ERROR
 
     violations: list[Violation] = []
     repo_reports: list[dict] = []
