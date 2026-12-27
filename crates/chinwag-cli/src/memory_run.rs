@@ -82,7 +82,11 @@ fn infer_configured_repo_slug(repo_root: &Path) -> Option<String> {
         }
         let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
         if parts.len() >= 2 {
-            return Some(format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]));
+            return Some(format!(
+                "{}/{}",
+                parts[parts.len() - 2],
+                parts[parts.len() - 1]
+            ));
         }
     }
     None
@@ -114,7 +118,10 @@ fn infer_head_commit(repo_root: &Path) -> String {
 }
 
 fn resolve_memory_bank(explicit: Option<String>, repo_root: &Path) -> Option<String> {
-    if let Some(b) = explicit.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+    if let Some(b) = explicit
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
         return Some(b);
     }
     if let Ok(env_bank) = std::env::var("CHINWAG_MEMORY_BANK") {
@@ -127,7 +134,10 @@ fn resolve_memory_bank(explicit: Option<String>, repo_root: &Path) -> Option<Str
 }
 
 fn resolve_memory_author(explicit: Option<String>) -> Option<String> {
-    if let Some(a) = explicit.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+    if let Some(a) = explicit
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
         return Some(a);
     }
     if let Ok(env_actor) = std::env::var("CHINWAG_ACTOR") {

@@ -18,9 +18,9 @@ use chinwag_cleanroom_vm::{
     compile_workspace_env_lock, default_runtime_slot_dir, evaluate_trust_gate_with_policy,
     generate_receipt_signing_key, normalize_and_canonicalize_sbpl_path,
     parse_openssh_allowed_signers_ed25519, probe_host_hardware_report, read_non_symlink,
-    scrub_diagnostic_secrets,
-    seal_failure_diagnostic_bundle, sign_env_lock_receipt, signing_key_from_seed_file,
-    verify_env_lock_bundle_with_signers, verify_mounted_store_closures, write_env_lock_bundle,
+    scrub_diagnostic_secrets, seal_failure_diagnostic_bundle, sign_env_lock_receipt,
+    signing_key_from_seed_file, verify_env_lock_bundle_with_signers, verify_mounted_store_closures,
+    write_env_lock_bundle,
 };
 use serde_json::json;
 use std::collections::BTreeMap;

@@ -33,7 +33,12 @@ fn customer_zero_acme_onboard_reports_unconfigured_and_zero_house_strings() {
     let temp = tempfile::tempdir().unwrap();
     let home = fs::canonicalize(temp.path()).unwrap();
 
-    for host_override in [None, Some("lab-01"), Some("lab-unicorn"), Some("acme-mac-07")] {
+    for host_override in [
+        None,
+        Some("lab-01"),
+        Some("lab-unicorn"),
+        Some("acme-mac-07"),
+    ] {
         let mut cmd = clean_cmd(env!("CARGO_BIN_EXE_chinwag"), &home);
         cmd.args(["onboard", "--json"]);
         if let Some(h) = host_override {
@@ -51,9 +56,13 @@ fn customer_zero_acme_onboard_reports_unconfigured_and_zero_house_strings() {
         assert_eq!(val["actor"], "unconfigured", "{text}");
         assert_eq!(val["display_name"], "unconfigured", "{text}");
         assert_eq!(val["enrolled_peers"], 0, "{text}");
-        assert_eq!(val["preflight"]["cleanroom_vm_slots_fleet_target"], 0, "{text}");
+        assert_eq!(
+            val["preflight"]["cleanroom_vm_slots_fleet_target"], 0,
+            "{text}"
+        );
         let lower = text.to_ascii_lowercase();
-        for forbidden in ["actor-brian", "actor-nic", "flint", "spector", "2 vms"] { // adr-014-allow: negative-sanitizer-test
+        let forbidden_terms = ["actor-brian", "actor-nic", "flint", "spector", "2 vms"]; // adr-014-allow: negative-sanitizer-test
+        for forbidden in forbidden_terms {
             assert!(!lower.contains(forbidden), "leaked {forbidden} in {text}");
         }
     }
@@ -66,7 +75,14 @@ fn customer_zero_acme_memory_retain_fails_closed_without_author_or_bank() {
 
     // Without author -> exits 2 (never defaults to internal seat or bank)
     let out1 = clean_cmd(env!("CARGO_BIN_EXE_chinwag"), &home)
-        .args(["memory", "retain", "--context", "acme", "--content", "rollout note"])
+        .args([
+            "memory",
+            "retain",
+            "--context",
+            "acme",
+            "--content",
+            "rollout note",
+        ])
         .output()
         .unwrap();
     assert_eq!(
@@ -120,7 +136,15 @@ fn customer_zero_acme_bus_roster_empty_has_no_house_seats() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    for forbidden in ["GEMINI-PM", "WORKHORSE", "INFRAJR", "ALISTAIR", "AUSDRA", "Node 2", "Node 3"] {
+    for forbidden in [
+        "GEMINI-PM",
+        "WORKHORSE",
+        "INFRAJR",
+        "ALISTAIR",
+        "AUSDRA",
+        "Node 2",
+        "Node 3",
+    ] {
         assert!(
             !combined.contains(forbidden),
             "bus roster leaked {forbidden}: {combined}"
@@ -327,13 +351,7 @@ fn customer_zero_acme_hostile_checkout_allowed_signers_grants_zero_trust() {
     );
 
     let out_default = clean_cmd(env!("CARGO_BIN_EXE_chinwag"), &home)
-        .args([
-            "env",
-            "lock",
-            "--repo",
-            repo.to_str().unwrap(),
-            "--check",
-        ])
+        .args(["env", "lock", "--repo", repo.to_str().unwrap(), "--check"])
         .output()
         .unwrap();
     assert!(

@@ -767,10 +767,8 @@ mod tests {
 
     #[test]
     fn workspace_policy_loads_from_disk_and_fully_enforces_the_ledger() {
-        let dir = std::env::temp_dir().join(format!(
-            "chinwag-board-policy-load-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("chinwag-board-policy-load-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join(".chinwag")).unwrap();
         let mut expected = starter();

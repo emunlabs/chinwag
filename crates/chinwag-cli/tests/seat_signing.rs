@@ -46,8 +46,11 @@ impl Fixture {
         fs::create_dir_all(root.join("home/.chinwag/signing")).expect("create signing dir");
         fs::create_dir_all(root.join("repo/.chinwag")).expect("create repo dir");
         let root = fs::canonicalize(&root).expect("canonicalize fixture root");
-        fs::set_permissions(root.join("home/.chinwag"), fs::Permissions::from_mode(0o700))
-            .expect("chmod 0700 home/.chinwag");
+        fs::set_permissions(
+            root.join("home/.chinwag"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .expect("chmod 0700 home/.chinwag");
         Self { root }
     }
 

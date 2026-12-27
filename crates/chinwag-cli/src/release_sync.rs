@@ -9256,8 +9256,12 @@ mod tests {
         assert!(!cfg_default.auto_sync, "auto_sync must default to false");
 
         let with_true = format!("{base}auto_sync = true\n");
-        let cfg_enabled = ReleaseConfig::parse(&with_true).expect("auto_sync = true must parse cleanly");
-        assert!(cfg_enabled.auto_sync, "auto_sync = true must enable auto-sync");
+        let cfg_enabled =
+            ReleaseConfig::parse(&with_true).expect("auto_sync = true must parse cleanly");
+        assert!(
+            cfg_enabled.auto_sync,
+            "auto_sync = true must enable auto-sync"
+        );
 
         let temp = tempfile::tempdir().unwrap();
         let home = std::fs::canonicalize(temp.path()).unwrap();

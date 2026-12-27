@@ -19,7 +19,11 @@ use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
 
-fn write_external_allowed_signers(parent: &Path, pk: &[u8; 32], comment: &str) -> std::path::PathBuf {
+fn write_external_allowed_signers(
+    parent: &Path,
+    pk: &[u8; 32],
+    comment: &str,
+) -> std::path::PathBuf {
     let canonical = fs::canonicalize(parent).unwrap();
     let trust_dir = canonical.join("operator-trust");
     fs::create_dir_all(&trust_dir).unwrap();

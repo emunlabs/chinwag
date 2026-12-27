@@ -1515,15 +1515,15 @@ fn map_internal_seat_token(token: &str) -> Option<&'static str> {
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
     let upper = base.to_ascii_uppercase();
-    if upper == "QA" || upper.starts_with("QA-") || upper.starts_with("POOL-QA-") {
-        if had_sigil || has_instance || is_all_caps_handle {
-            return Some("Independent Reviewer");
-        }
+    if (upper == "QA" || upper.starts_with("QA-") || upper.starts_with("POOL-QA-"))
+        && (had_sigil || has_instance || is_all_caps_handle)
+    {
+        return Some("Independent Reviewer");
     }
-    if upper.starts_with("DEV-") || upper.starts_with("POOL-DEV-") {
-        if had_sigil || has_instance || is_all_caps_handle {
-            return Some("Coding Agent");
-        }
+    if (upper.starts_with("DEV-") || upper.starts_with("POOL-DEV-"))
+        && (had_sigil || has_instance || is_all_caps_handle)
+    {
+        return Some("Coding Agent");
     }
     if (has_instance || had_sigil) && is_all_caps_handle {
         if upper == "PM" || upper.ends_with("-PM") || upper == "DELIVERY" {
@@ -10681,9 +10681,8 @@ mod tests {
         assert!(!bare.contains("#inst1"), "{bare}");
 
         // Context-aware eve.dev / useEveAgent -> Delivery-2, while English "the eve of release" stays intact
-        let eve_prose = scrub_customer_ui_text(
-            "Migrated from eve.dev and useEveAgent on the eve of release.",
-        );
+        let eve_prose =
+            scrub_customer_ui_text("Migrated from eve.dev and useEveAgent on the eve of release.");
         assert_eq!(
             eve_prose,
             "Migrated from Delivery-2 and Delivery-2 on the eve of release."
@@ -10936,9 +10935,8 @@ mod tests {
                 vec![],
             )
             .unwrap();
-            let pin =
-                chinwag_pqc::trust::RootTrustPinFile::new(&root.verifying_key(), None, 1, 1)
-                    .unwrap();
+            let pin = chinwag_pqc::trust::RootTrustPinFile::new(&root.verifying_key(), None, 1, 1)
+                .unwrap();
             let pin_path = pqc_dir.join("root-trust-pin.json");
             let roster_path = pqc_dir.join("offline-roster.json");
             fs::write(&pin_path, serde_json::to_vec_pretty(&pin).unwrap()).unwrap();
@@ -10952,14 +10950,22 @@ mod tests {
                 }
             }
             let out = cmd
-                .args(["--exact", "ui_workbench_run::tests::human_sender_guard_rejects_non_human_seats"])
+                .args([
+                    "--exact",
+                    "ui_workbench_run::tests::human_sender_guard_rejects_non_human_seats",
+                ])
                 .env("HOME", &home)
                 .env("CHINWAG_PQC_ROOT_PIN", &pin_path)
                 .env("CHINWAG_PQC_ROSTER", &roster_path)
                 .env(MARKER, "1")
                 .output()
                 .unwrap();
-            assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
             return;
         }
         let auth = UiSecurityContext::for_port(5487, false);
@@ -11480,9 +11486,8 @@ mod tests {
                 vec![],
             )
             .unwrap();
-            let pin =
-                chinwag_pqc::trust::RootTrustPinFile::new(&root.verifying_key(), None, 1, 1)
-                    .unwrap();
+            let pin = chinwag_pqc::trust::RootTrustPinFile::new(&root.verifying_key(), None, 1, 1)
+                .unwrap();
             let pin_path = pqc_dir.join("root-trust-pin.json");
             let roster_path = pqc_dir.join("offline-roster.json");
             fs::write(&pin_path, serde_json::to_vec_pretty(&pin).unwrap()).unwrap();
@@ -11503,7 +11508,12 @@ mod tests {
                 .env(MARKER, "1")
                 .output()
                 .unwrap();
-            assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
             return;
         }
         let (_temp, selection) = selected_fixture();

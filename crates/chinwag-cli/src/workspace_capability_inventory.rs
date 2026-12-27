@@ -255,8 +255,7 @@ fn jj_binary() -> PathBuf {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join("jj");
-            if fs::metadata(&candidate)
-                .is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
+            if fs::metadata(&candidate).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
             {
                 return candidate;
             }

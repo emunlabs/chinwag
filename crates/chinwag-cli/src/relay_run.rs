@@ -35,6 +35,8 @@ pub struct RelayConfigFile {
     pub routes: Vec<RelayRouteConfig>,
 }
 
+// Invoked from main.rs (`chinwag onboard`); compiled into lib test harness via lib.rs.
+#[cfg_attr(test, allow(dead_code))]
 #[derive(Debug, Clone, Default)]
 pub struct EnrolledFleetSummary {
     pub enrolled_peers: usize,
@@ -91,6 +93,7 @@ fn configured_fallback_hub_urls() -> Vec<String> {
 
 /// Inspect operator-owned external roster/peer configuration to report dynamic
 /// fleet counts for `chinwag onboard`. Clean homes with no enrollment return 0.
+#[cfg_attr(test, allow(dead_code))]
 pub fn detect_enrolled_fleet_summary() -> EnrolledFleetSummary {
     let home = env::var("HOME").unwrap_or_default();
     let roster_path = env::var("CHINWAG_OFFLINE_ROSTER")
@@ -98,7 +101,8 @@ pub fn detect_enrolled_fleet_summary() -> EnrolledFleetSummary {
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
         .or_else(|| {
-            (!home.trim().is_empty()).then(|| PathBuf::from(&home).join(".chinwag/offline-roster.json"))
+            (!home.trim().is_empty())
+                .then(|| PathBuf::from(&home).join(".chinwag/offline-roster.json"))
         });
 
     let mut seats = BTreeSet::new();
@@ -294,7 +298,10 @@ fn resolve_identity_config_from(
         };
     }
 
-    if let Some(v) = env_mission_control_url.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(v) = env_mission_control_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         mission_control_url = v.to_string();
     }
     if mission_control_url.is_empty() {
@@ -1587,7 +1594,11 @@ mod tests {
     fn relay_send_empty_message_is_rejected() {
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let args = vec!["send".to_string(), "--seat".to_string(), "BUILD".to_string()];
+        let args = vec![
+            "send".to_string(),
+            "--seat".to_string(),
+            "BUILD".to_string(),
+        ];
         let code = run_relay_cli(&args, &mut out, &mut err);
         assert_eq!(code, 2);
         assert!(out.is_empty());

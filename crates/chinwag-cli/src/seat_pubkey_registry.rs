@@ -348,7 +348,6 @@ pub fn read_operator_allowed_signers_text(path: &Path) -> Result<String, TrustAn
 }
 
 impl KeyBijectionValidator {
-
     /// `OfflineRosterBundleV2` already binds each key to one `(seat, role)`. Seats are compared
     /// without case on the bus, so two spellings of one seat must not hold the same slot.
     pub fn check_roster(roster: &VerifiedOfflineRoster) -> Result<(), TrustAnchorError> {

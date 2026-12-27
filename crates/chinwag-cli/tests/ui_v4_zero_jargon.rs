@@ -106,10 +106,10 @@ fn assert_zero_customer_jargon(surface_name: &str, text: &str) {
         concat!("a.", "509"),
         concat!("gemini", "-pm"), // adr-014-allow: negative-sanitizer-test
         concat!("work", "horse"), // adr-014-allow: negative-sanitizer-test
-        concat!("alis", "tair"), // adr-014-allow: negative-sanitizer-test
+        concat!("alis", "tair"),  // adr-014-allow: negative-sanitizer-test
         concat!("eagle", "-eye"),
         concat!("house", "keeping"),
-        concat!("infra", "jr"), // adr-014-allow: negative-sanitizer-test
+        concat!("infra", "jr"),    // adr-014-allow: negative-sanitizer-test
         concat!("mac ", "studio"), // adr-014-allow: negative-sanitizer-test
     ];
     for pat in forbidden_substrings {
