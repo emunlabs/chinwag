@@ -1,7 +1,11 @@
 # Chinwag v0.2.0 preview
 
-This candidate is under review. Release signing, production promotion,
-two-host room pairing, screen-lock and reboot persistence remain open.
+This candidate is under review (`chinwag` code `a9481127`; technical gates `R1`–`R6`
+PASS on their scoped revisions). Gate `R7` authorization is required before any
+release tag (`-rc.*` or stable); two-host physical room pairing, locked-screen and
+reboot macOS Secure Enclave persistence, production edge readiness, and clean-machine
+`v0.2.0-rc.*` package verification (§ 4.1) remain open before any stable GA tag
+(`v0.2.0`) or production promotion.
 
 ## Migration
 
