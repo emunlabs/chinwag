@@ -3,7 +3,7 @@
 This test plan specifies the exact host matrix, commands, negative security assertions, and verification criteria used to qualify every Chinwag release against [docs/RELEASE-ACCEPTANCE-CRITERIA.md](RELEASE-ACCEPTANCE-CRITERIA.md).
 
 **Reproducibility scope & current gate status:**
-- **Current pre-tag status:** See [docs/RELEASE-ACCEPTANCE-CRITERIA.md](RELEASE-ACCEPTANCE-CRITERIA.md) § 5 — pre-tag gates **`R1`** (full-workspace `cargo fmt --all` and Clippy), **`R2`** (single-host firewall-open `869/869` `chinwag-cli --lib` run), and **`R3`** (Linux `*-linux-musl` re-run on the final revision) remain open before any release tag.
+- **Current pre-tag status:** See [docs/RELEASE-ACCEPTANCE-CRITERIA.md](RELEASE-ACCEPTANCE-CRITERIA.md) § 5 — technical gates **`R1`–`R6` all PASS** on clean code revision `a9481127` (with docs-only updates atop it); gate **`R7`** (final release authorization & operator offline root ceremony) and the § 4.1 physical-host pre-GA gates remain open before any release tag or production promotion.
 - **Runs from a public checkout with zero private archives and zero operator secrets:** Tier 1 (`12` standalone open-source crates, `849` passed / `2` documented ignored + `examples/permission-to-act`), Tier 3 (offline `chinwag-pqc-ceremony` drill), the standalone-crate rows of Tier 4, and the public source-tree scans + documentation build in Tier 6.
 - **Requires additional inputs:** `chinwag-history-archive` requires the DuckDB shared library and an owned `0700` `TMPDIR`. Tier 2 (`10` private-snapshot/CLI workspace members), the `chinwag-cli` rows of Tier 4, and Tier 6 binary scanning of the full `chinwag` executable currently require the private macOS SQLite archive (`CHINWAG_PRIVATE_CRSQL_INPUTS`, temporary `v0.2.0` `GEN-09` waiver sunsetting strictly before `v0.3.0`), so external contributors cannot yet reproduce the full `chinwag` CLI build from the public checkout alone. Tier 5 live staging edge checks require fresh ephemeral OS-CSPRNG staging secrets (never production secrets), and Tier 6 binary key scanning requires a non-empty external `--forbidden-keys-file`.
 
@@ -103,9 +103,11 @@ cargo test -p chinwag-seed --locked
 # 3. All 19 chinwag-cli integration suites ONLY (--test '*', 118 tests, incl. customer_zero_acme)
 cargo test -p chinwag-cli --test '*' --locked
 
-# 4. Full chinwag-cli --lib suite (869 active + 4 documented ignored — run in a firewall-open macOS VM with rustc, git, and jj;
+# 4. Full chinwag-cli --lib suite (869 active + 4 documented ignored — run in a firewall-open macOS VM with rustc 1.97.1, git, and jj;
+#    set CHINWAG_RECOVERY_TEST_ROOT to an owned 0700 directory outside /private/tmp for bus_recovery_tests;
 #    --test-threads=1 prevents process-global set_test_allowed_signers_file races across concurrent bus_run::network_tests)
-cargo test -p chinwag-cli --lib --locked -- --test-threads=1
+mkdir -p "$HOME/recovery-test-root" && chmod 0700 "$HOME/recovery-test-root"
+CHINWAG_RECOVERY_TEST_ROOT="$HOME/recovery-test-root" cargo test -p chinwag-cli --lib --locked -- --test-threads=1
 ```
 
 **Expected integration suite coverage (`19/19` suites, `118/118` tests):**
