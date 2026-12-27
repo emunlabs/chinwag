@@ -351,7 +351,8 @@ mod tests {
     #[test]
     fn stdin_matches_local_core_fields_and_explicit_human_aliases() {
         let payload = read_payload(
-            &mut br#"{"agent":"RUST","sender":"ALICE#ui-1","message":"hello","item":"task"}"#.as_slice(),
+            &mut br#"{"agent":"RUST","sender":"ALICE#ui-1","message":"hello","item":"task"}"#
+                .as_slice(),
         )
         .unwrap();
         assert_eq!(payload.sender, "ALICE#ui-1");

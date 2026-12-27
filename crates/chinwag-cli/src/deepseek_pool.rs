@@ -113,7 +113,9 @@ pub fn token_path() -> PathBuf {
 fn account_id() -> Result<String, String> {
     match std::env::var("CF_WORKERS_AI_ACCOUNT_ID") {
         Ok(v) if v.len() == 32 && v.chars().all(|c| c.is_ascii_hexdigit()) => Ok(v),
-        _ => Err("CF_WORKERS_AI_ACCOUNT_ID is not configured (32-hex account ID required)".to_owned()),
+        _ => Err(
+            "CF_WORKERS_AI_ACCOUNT_ID is not configured (32-hex account ID required)".to_owned(),
+        ),
     }
 }
 
@@ -364,9 +366,7 @@ fn call_workers_ai(
             .map_err(|e| format!("body write: {e}"))?;
         drop(f);
         let acct = account_id()?;
-        let url = format!(
-            "https://api.cloudflare.com/client/v4/accounts/{acct}/ai/run/{MODEL_ID}"
-        );
+        let url = format!("https://api.cloudflare.com/client/v4/accounts/{acct}/ai/run/{MODEL_ID}");
         let mut child = Command::new("/usr/bin/curl")
             .args([
                 "-sS",

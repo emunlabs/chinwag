@@ -1,16 +1,34 @@
 #![forbid(unsafe_code)]
 
+// `[[bin]] name = "chinwag"` sets `test = false` in Cargo.toml because its unit
+// tests live under `lib.rs` (where `extern crate self as chinwag_cli` exposes
+// `#[cfg(test)]` trust helpers without expanding production API surface).
+// Gate bin items on `#[cfg(not(test))]` so `cargo clippy --all-targets` does not
+// recompile those lib-only test modules against the non-test `chinwag_cli` lib.
+#[cfg(not(test))]
 mod bus_run;
+#[cfg(not(test))]
 mod cleanroom_cli_run;
+#[cfg(not(test))]
 mod feature_cli_run;
+#[cfg(not(test))]
 mod relay_run;
+#[cfg(not(test))]
 mod ui_auth;
+#[cfg(not(test))]
 mod ui_sse;
+#[cfg(not(test))]
 mod ui_workbench_run;
 
+#[cfg(not(test))]
 use std::io::Write;
+#[cfg(not(test))]
 use std::process::ExitCode;
 
+#[cfg(test)]
+fn main() {}
+
+#[cfg(not(test))]
 fn main() -> ExitCode {
     let raw_os: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let all_utf8: Option<Vec<String>> = raw_os
@@ -40,11 +58,11 @@ fn main() -> ExitCode {
             let is_json = raw_args.iter().any(|a| a == "--json");
             let has_tool = |name: &str| {
                 std::env::var_os("PATH")
-                    .map(|paths| {
-                        std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
-                    })
+                    .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
                     .unwrap_or(false)
-                    || std::path::Path::new("/opt/homebrew/bin").join(name).exists()
+                    || std::path::Path::new("/opt/homebrew/bin")
+                        .join(name)
+                        .exists()
                     || std::path::Path::new("/usr/local/bin").join(name).exists()
                     || std::path::Path::new("/usr/bin").join(name).exists()
             };

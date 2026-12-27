@@ -41,8 +41,8 @@ fn user_home() -> String {
 }
 
 fn resolve_agents_dir(repo_root: &Path) -> PathBuf {
-    if let Ok(override_dir) = std::env::var("CHINWAG_AGENTS_DIR")
-        .or_else(|_| std::env::var("CHINWAG_FLEET_AGENTS_DIR"))
+    if let Ok(override_dir) =
+        std::env::var("CHINWAG_AGENTS_DIR").or_else(|_| std::env::var("CHINWAG_FLEET_AGENTS_DIR"))
         && !override_dir.trim().is_empty()
     {
         return PathBuf::from(override_dir);
@@ -310,13 +310,11 @@ impl BoundGitSigning {
             .map(|(_, v)| v.clone())
             .filter(|email| is_valid_signing_email(email))
             .ok_or("bound_signing_email_invalid")?;
-        if let Some(configured_email) = load_fleet_seat_config(
-            binding.execution_root(),
-            &agent.to_ascii_uppercase(),
-        )
-        .and_then(|cfg| cfg.signing_email)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+        if let Some(configured_email) =
+            load_fleet_seat_config(binding.execution_root(), &agent.to_ascii_uppercase())
+                .and_then(|cfg| cfg.signing_email)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
             && configured_email != generated_email
         {
             return Err("bound_signing_email_mismatch".into());
@@ -338,10 +336,12 @@ impl BoundGitSigning {
             ("commit.gpgsign", "true".into()),
             (
                 "gpg.ssh.allowedSignersFile",
-                crate::seat_pubkey_registry::validated_external_allowed_signers_path_for_home(&home)
-                    .map_err(|_| "bound_signing_configuration_held".to_owned())?
-                    .display()
-                    .to_string(),
+                crate::seat_pubkey_registry::validated_external_allowed_signers_path_for_home(
+                    &home,
+                )
+                .map_err(|_| "bound_signing_configuration_held".to_owned())?
+                .display()
+                .to_string(),
             ),
         ];
         let mut expected = Vec::new();

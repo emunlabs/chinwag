@@ -693,10 +693,7 @@ fn build_and_verify_beacon_bus_message(
             Ok(v) => Some(v),
             Err(crate::seat_pubkey_registry::TrustAnchorError::Missing) => None,
             Err(err) => {
-                return Err(format!(
-                    "operator_allowed_signers_refused: {}",
-                    err.code()
-                ));
+                return Err(format!("operator_allowed_signers_refused: {}", err.code()));
             }
         };
     let seat_registered = operator_signers
@@ -2867,7 +2864,9 @@ mod tests {
         let now = now_unix();
         let root = SlhDsa192sSigningKey::generate().unwrap();
         let entry = |seat: &str, role: &str, seed_byte: u8| {
-            let pk = MlDsa65Seed::from_bytes([seed_byte; 32]).unwrap().verifying_key();
+            let pk = MlDsa65Seed::from_bytes([seed_byte; 32])
+                .unwrap()
+                .verifying_key();
             RosterEntryV2::new(seat, role, 1, &pk, now.saturating_sub(60), now + 600).unwrap()
         };
         let (_, raw) = OfflineRosterBundleV2::sign_new(

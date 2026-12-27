@@ -1021,10 +1021,7 @@ pub fn is_valid_ticket_id_for_prefix(ticket_id: &str, prefix: Option<&str>) -> b
     if !prefix_ok || rest.is_empty() {
         return false;
     }
-    let lead_digits = rest
-        .bytes()
-        .take_while(u8::is_ascii_digit)
-        .count();
+    let lead_digits = rest.bytes().take_while(u8::is_ascii_digit).count();
     lead_digits >= 1
         && rest
             .bytes()
@@ -1328,7 +1325,9 @@ pub fn build_ci_failure_routing_plan(
                 } else {
                     0
                 },
-                reason: "Base Chinwag deterministic direct-to-author fast path (no triage LLM required)".to_string(),
+                reason:
+                    "Base Chinwag deterministic direct-to-author fast path (no triage LLM required)"
+                        .to_string(),
             },
         };
     }
@@ -3604,9 +3603,7 @@ pub fn run_board_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
             }
         };
 
-        if let Err(violation) =
-            validate_h_board_issue_with_policy(&issue, &raw, policy.as_ref())
-        {
+        if let Err(violation) = validate_h_board_issue_with_policy(&issue, &raw, policy.as_ref()) {
             let err_payload = json!({
                 "ok": false,
                 "exit_code": EXIT_H_BOARD_REJECT,
@@ -4367,12 +4364,11 @@ pub fn sync_board_cards_ledger(
             policy.as_ref(),
         )
         .map_err(|violation| {
-                format!(
-                    "H_board rejected (exit {}) [{}] on {}: {}",
-                    violation.exit_code, violation.invariant, violation.issue_id, violation.reason
-                )
-            },
-        )?;
+            format!(
+                "H_board rejected (exit {}) [{}] on {}: {}",
+                violation.exit_code, violation.invariant, violation.issue_id, violation.reason
+            )
+        })?;
         let trigger = prior.map(|p| p.trigger_source.as_str());
         let tcode = prior.and_then(|p| p.ticket_code.clone());
         let mut entry = card_entry_from_issue(&effective_issue, cfg, trigger, tcode);
@@ -6847,12 +6843,10 @@ mod tests {
             policy.to_toml_string(),
         )
         .unwrap();
-        let mut private =
-            AtomicTaskIssue::new_default("ACME-0214", "Legal Review", DoraTier::M);
+        let mut private = AtomicTaskIssue::new_default("ACME-0214", "Legal Review", DoraTier::M);
         private.assigned_seats = vec!["@LEGAL#instance".to_string()];
         private.body = "Patent claim strategy for a US Provisional.".to_string();
-        let mut public =
-            AtomicTaskIssue::new_default("ACME-0215", "Public Routing", DoraTier::S);
+        let mut public = AtomicTaskIssue::new_default("ACME-0215", "Public Routing", DoraTier::S);
         public.visibility = "public".to_string();
         for issue in [&private, &public] {
             fs::write(

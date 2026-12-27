@@ -530,7 +530,12 @@ fn verify_ed25519_against_allowed_signers(
 
     let _ = repo_root;
     let validator = chinwag_cli::seat_pubkey_registry::KeyBijectionValidator::load_configured()
-        .map_err(|e| format!("external operator allowed_signers unavailable ({})", e.code()))?;
+        .map_err(|e| {
+            format!(
+                "external operator allowed_signers unavailable ({})",
+                e.code()
+            )
+        })?;
     if !validator.verify(signer_seat, pubkey.as_bytes()) {
         return Err(format!(
             "signer_pubkey_ed25519 for {signer_seat} is not registered in external operator allowed_signers"
@@ -666,7 +671,10 @@ fn run_plugin_cli_in_context(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
-            let _ = writeln!(stderr, "chinwag plugin init: --plugin <plugin-id> is required");
+            let _ = writeln!(
+                stderr,
+                "chinwag plugin init: --plugin <plugin-id> is required"
+            );
             return 2;
         };
         let Some(signer_seat) = flag_value(args, "--signer")
@@ -692,8 +700,14 @@ fn run_plugin_cli_in_context(
                 return 1;
             }
         };
-        let signed_manifest =
-            sign_plugin_manifest(plugin_id, &display_name, &issuer, &version, &signer_seat, &secret);
+        let signed_manifest = sign_plugin_manifest(
+            plugin_id,
+            &display_name,
+            &issuer,
+            &version,
+            &signer_seat,
+            &secret,
+        );
         let dir = repo_root
             .join(".chinwag")
             .join("plugins")
@@ -814,7 +828,10 @@ fn run_plugin_cli_in_context(
             if results.len() == 1 {
                 let mut single = results.remove(0);
                 if let Some(obj) = single.as_object_mut() {
-                    obj.insert("command".to_string(), json!(format!("chinwag plugin {sub}")));
+                    obj.insert(
+                        "command".to_string(),
+                        json!(format!("chinwag plugin {sub}")),
+                    );
                 }
                 if is_json {
                     let _ = writeln!(
@@ -879,10 +896,7 @@ fn run_plugin_cli_in_context(
                     .get("version")
                     .and_then(Value::as_str)
                     .unwrap_or("0.0.0");
-                let mount = parsed
-                    .get("ui_mount")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let mount = parsed.get("ui_mount").and_then(Value::as_str).unwrap_or("");
                 let sha = verified
                     .as_ref()
                     .ok()
@@ -1014,9 +1028,10 @@ pub(crate) fn run_a509_cli_with_selection(
     let seat_filter = flag_value(args, "--seat").map(|s| s.trim().to_ascii_lowercase());
     let allowed_signers_path = chinwag_cli::seat_pubkey_registry::configured_allowed_signers_path()
         .unwrap_or_else(|_| PathBuf::from("<unconfigured-external-allowed_signers>"));
-    let allowed_raw =
-        chinwag_cli::seat_pubkey_registry::read_operator_allowed_signers_text(&allowed_signers_path)
-            .unwrap_or_default();
+    let allowed_raw = chinwag_cli::seat_pubkey_registry::read_operator_allowed_signers_text(
+        &allowed_signers_path,
+    )
+    .unwrap_or_default();
     let public_entries = allowed_raw
         .lines()
         .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
@@ -2126,9 +2141,11 @@ mod tests {
         let parsed: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(parsed["ok"], false);
         assert_eq!(parsed["ed25519_verified"], false);
-        assert!(fs::read_to_string(&manifest_file)
-            .unwrap()
-            .contains("9.9.9-tampered"));
+        assert!(
+            fs::read_to_string(&manifest_file)
+                .unwrap()
+                .contains("9.9.9-tampered")
+        );
 
         // Tamper with signature bytes -> fails closed
         let mut tampered_sig = manifest.clone();

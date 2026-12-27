@@ -2980,7 +2980,8 @@ fn load_dynamic_roster_seats(repo_root: &Path) -> Option<Vec<(String, String)>> 
         let Ok(raw) = fs::read(&path) else {
             continue;
         };
-        if let Ok(bundle) = serde_json::from_slice::<chinwag_pqc::trust::OfflineRosterBundleV2>(&raw)
+        if let Ok(bundle) =
+            serde_json::from_slice::<chinwag_pqc::trust::OfflineRosterBundleV2>(&raw)
         {
             let mut seen = std::collections::BTreeSet::new();
             let mut seats = Vec::new();
@@ -6558,11 +6559,10 @@ mod tests {
         }
 
         // Populate external operator allowed_signers for ARCHITECT
-        let _trust = chinwag_cli::seat_pubkey_registry::install_test_external_allowed_signers(
-            &format!(
+        let _trust =
+            chinwag_cli::seat_pubkey_registry::install_test_external_allowed_signers(&format!(
                 "architect-agent@chinwag.sh namespaces=\"git\" {openssh_line} chinwag ARCHITECT\n"
-            ),
-        );
+            ));
 
         // Valid 7-field signature + registered seat in external operator allowed_signers passes
         assert!(verify_detached_bus_signature(temp.path(), &mut msg));
@@ -6612,10 +6612,7 @@ mod tests {
 
     #[test]
     fn wall_clock_preserves_rfc3339_utc_and_explicit_offsets() {
-        assert_eq!(
-            format_local_wall_clock("2026-10-29T23:04:04Z"),
-            "23:04:04Z"
-        );
+        assert_eq!(format_local_wall_clock("2026-10-29T23:04:04Z"), "23:04:04Z");
         assert_eq!(
             format_local_wall_clock("2026-10-29T18:06:12-05:00"),
             "18:06:12-05:00"
@@ -6943,12 +6940,11 @@ mod tests {
             let ssh_pub = ssh_key::PublicKey::from(ssh_key::public::Ed25519PublicKey(
                 *secret.public().as_bytes(),
             ));
-            let _trust = chinwag_cli::seat_pubkey_registry::install_test_external_allowed_signers(
-                &format!(
+            let _trust =
+                chinwag_cli::seat_pubkey_registry::install_test_external_allowed_signers(&format!(
                     "rust-agent@chinwag.sh namespaces=\"git\" {} chinwag RUST\n",
                     ssh_pub.to_openssh().unwrap()
-                ),
-            );
+                ));
             let sample = "# TASKS\n### [IN_PROGRESS] TASK-15 — original task\n- **Owner:** RUST\n### [READY] TASK-22 — next task\n- **Owner:** RUST\n";
             let tasks_path = temp.path().join("TASKS.md");
             fs::write(&tasks_path, sample).unwrap();
@@ -7057,11 +7053,10 @@ mod tests {
             *secret.public().as_bytes(),
         ));
         let openssh_line = ssh_pub.to_openssh().unwrap();
-        let _trust = chinwag_cli::seat_pubkey_registry::install_test_external_allowed_signers(
-            &format!(
+        let _trust =
+            chinwag_cli::seat_pubkey_registry::install_test_external_allowed_signers(&format!(
                 "gemini-pm-agent@chinwag.sh namespaces=\"git\" {openssh_line} chinwag GEMINI-PM\n"
-            ),
-        );
+            ));
 
         assert!(verify_detached_bus_signature(temp.path(), &mut msg));
 
@@ -8648,7 +8643,9 @@ mod tests {
             "unexpected duplicate flag diagnostic: {}",
             String::from_utf8_lossy(&err)
         );
-        assert!(!daemon_release_sync_enabled_with(false, false, false, false));
+        assert!(!daemon_release_sync_enabled_with(
+            false, false, false, false
+        ));
         assert!(daemon_release_sync_enabled_with(false, true, false, false));
         assert!(daemon_release_sync_enabled_with(false, false, true, false));
         assert!(daemon_release_sync_enabled_with(false, false, false, true));

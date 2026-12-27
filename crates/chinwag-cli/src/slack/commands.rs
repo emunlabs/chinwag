@@ -81,7 +81,8 @@ fn load_configured_slack_url(state_dir: &Path, env_var: &str, toml_key: &str) ->
         return Some(val);
     }
     if let Ok(cwd) = std::env::current_dir()
-        && let Some(val) = read_slack_toml_string(&cwd.join(".chinwag").join("slack.toml"), toml_key)
+        && let Some(val) =
+            read_slack_toml_string(&cwd.join(".chinwag").join("slack.toml"), toml_key)
     {
         return Some(val);
     }

@@ -482,7 +482,11 @@ fn p009_agent_launch_rebuilds_application_context_with_and_without_signing() {
             fs::create_dir_all(&keys).unwrap();
             fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o700)).unwrap();
             let idp = cfg_dir.join("identity.toml");
-            fs::write(&idp, "actor = \"RUST\"\nsigning_email = \"rust@acme.example\"\n").unwrap();
+            fs::write(
+                &idp,
+                "actor = \"RUST\"\nsigning_email = \"rust@acme.example\"\n",
+            )
+            .unwrap();
             fs::set_permissions(&idp, fs::Permissions::from_mode(0o600)).unwrap();
             fs::write(keys.join("rust_ed25519.pub"), b"fixture public placeholder").unwrap();
             fs::write(keys.join("rust_ed25519"), b"fixture private placeholder").unwrap();
@@ -574,7 +578,11 @@ fn p009_agent_reintroduces_only_generated_bound_signing_configuration() {
     fs::create_dir_all(&keys).unwrap();
     fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o700)).unwrap();
     let idp = cfg_dir.join("identity.toml");
-    fs::write(&idp, "actor = \"RUST\"\nsigning_email = \"rust@acme.example\"\n").unwrap();
+    fs::write(
+        &idp,
+        "actor = \"RUST\"\nsigning_email = \"rust@acme.example\"\n",
+    )
+    .unwrap();
     fs::set_permissions(&idp, fs::Permissions::from_mode(0o600)).unwrap();
     // Synthetic placeholders: no actual key material is read or used to sign.
     fs::write(keys.join("rust_ed25519.pub"), b"fixture public placeholder").unwrap();

@@ -770,7 +770,10 @@ mod tests {
                 // Without a cryptographically signed roster, identity.toml grants ZERO privileges.
                 let unverified = RoleAuthority::combine(RoleAuthority::from_identity(raw), None);
                 with_authority(unverified, || {
-                    assert!(!human("Alice"), "unsigned identity.toml must not grant human: {raw}");
+                    assert!(
+                        !human("Alice"),
+                        "unsigned identity.toml must not grant human: {raw}"
+                    );
                     assert!(
                         !is_authorized_merger_role("ALICE"),
                         "unsigned identity.toml must not grant merger: {raw}"
@@ -785,7 +788,10 @@ mod tests {
                     RoleAuthority::combine(RoleAuthority::from_identity(raw), Some(Some(&roster)));
                 with_authority(verified, || {
                     assert!(human("Alice"), "{raw}");
-                    assert!(!is_authorized_merger_role("ALICE"), "roster only grants human to Alice");
+                    assert!(
+                        !is_authorized_merger_role("ALICE"),
+                        "roster only grants human to Alice"
+                    );
                     assert_eq!(operator_human_seat().as_deref(), Some("ALICE"));
                     assert!(!human("BRIAN"));
                 });
@@ -838,7 +844,10 @@ mod tests {
             let inside = repo_dir.join("identity.toml");
             std::fs::write(&inside, "seat = \"Alice\"").unwrap();
             std::fs::set_permissions(&inside, std::fs::Permissions::from_mode(0o600)).unwrap();
-            assert_eq!(read_config_file(&inside, true), Err("config_inside_git_checkout"));
+            assert_eq!(
+                read_config_file(&inside, true),
+                Err("config_inside_git_checkout")
+            );
         }
     }
 }
