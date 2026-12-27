@@ -12,13 +12,13 @@ What happens when an agent asks a device to act and the reply gets lost? A retry
 | :---: | :---: |
 | [![Watch eight agents join one room across two Macs on YouTube](docs/images/everyones-here.jpg)](https://www.youtube.com/watch?v=xNAEVM2pLB4) | [![Watch a controller decide whether an indicator can blink twice on YouTube](docs/images/permission-to-act.jpg)](https://www.youtube.com/watch?v=k8XfSqu32J4) |
 
-[Try the demos](#try-the-demos) · [Try local verification](#try-local-cryptographic-verification) · [Post-quantum security](#post-quantum-security-v020-preview) · [Follow a review](#follow-a-review) · [Workspace crates](#workspace-crates) · [Build & test](#building-and-testing) · [Docs](https://docs.chinwag.sh)
+[Try the demos](#try-the-demos) · [Try local verification](#try-local-cryptographic-verification) · [Post-quantum security](#post-quantum-security-v020-preview) · [Follow a review](#follow-a-review) · [Workspace crates](#workspace-crates) · [Build & test](#building-and-testing) · [Release criteria](docs/RELEASE-ACCEPTANCE-CRITERIA.md) · [Test plan](docs/TEST-PLAN.md) · [Docs](https://docs.chinwag.sh)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-2563eb.svg)](LICENSE)
 [![Rust: 1.97.1](https://img.shields.io/badge/Rust-1.97.1_%28Edition_2024%29-f97316.svg)](https://www.rust-lang.org)
 
 > [!NOTE]
-> **Preview status (`v0.2.0` candidate).** Post-quantum signatures, hybrid and pure-PQ envelopes, and offline root-pin verification are implemented on this candidate branch. Linux ARM64 (`525acf5d`) and hosted Cloudflare staging checks (`9/9`) passed on their tested builds. Physical two-Mac room pairing, locked-screen and reboot macOS Secure Enclave behavior, and final signed release cutover remain open. No production switch has occurred. See [SECURITY.md](SECURITY.md).
+> **Preview status (`v0.2.0` candidate).** Post-quantum signatures, hybrid and pure-PQ envelopes, and offline root-pin verification are implemented on this candidate (`799ed4e1`). Verified scoped builds: Linux ARM64 GNU/musl (`525acf5d`, `11/11` each), `aarch64-apple-darwin` standalone crates (`799ed4e1`, `12` crates: `849` passed, `2` documented ignored) + `19/19` CLI integration suites (`118/118` on `f9092195`) + firewall-open macOS `27.3` guest transport tests (`12/12` on `799ed4e1` `dispatch_listen.rs`), and hosted Cloudflare staging Workers (`5fdd6cd8`, `14/14` edge checks including org-scoped device approval and signed Slack team binding; account inventory confirms `chinwag-hosted-relay` does not exist in production). Full-workspace `cargo fmt --all` and `cargo clippy --workspace --all-targets --locked -- -D warnings`, a single-host firewall-open `869/869` `chinwag-cli --lib` run, Linux musl re-verification on the final candidate revision, physical two-host macOS room pairing, locked-screen/reboot macOS Secure Enclave persistence, and final signed release cutover remain open. No production switch has occurred. See [SECURITY.md](SECURITY.md), [docs/RELEASE-ACCEPTANCE-CRITERIA.md](docs/RELEASE-ACCEPTANCE-CRITERIA.md), and [docs/TEST-PLAN.md](docs/TEST-PLAN.md).
 
 ## Try the demos
 
@@ -54,7 +54,7 @@ cargo test --release -p chinwag-pqc --locked
 ```
 
 - The first command runs **1 test** and passes when Chinwag rejects a valid signature bound to the wrong file (`ClaimError::Mismatch`).
-- The second command runs **11 tests** across three nonempty groups (`2` ceremony CLI tests, `7` NIST/Wycheproof/X-Wing/stack tests, and `2` offline trust-bootstrap & rotation tests). Pass `--release` so `SLH-DSA` signing finishes in seconds rather than ~2 minutes in debug mode, and verify that nonzero tests actually executed. These exercises use local fixtures; they do not enroll a live host or qualify a deployment.
+- The second command runs **13 tests** across three nonempty groups (`4` ceremony CLI tests, `7` NIST/Wycheproof/X-Wing/stack tests, and `2` offline trust-bootstrap & rotation tests). Pass `--release` so `SLH-DSA` signing finishes in seconds rather than ~2 minutes in debug mode, and verify that nonzero tests actually executed. These exercises use local fixtures; they do not enroll a live host or qualify a deployment.
 
 ### 2. Run an offline root-pin & roster verification demo
 

@@ -16,10 +16,16 @@ two-host room pairing, screen-lock and reboot persistence remain open.
 - Run the ADR-014 checks before review. CI requires operator inputs and
   blocks promotion on a failed check.
 
-## Build scope
+## Build scope and temporary waiver
 
-The full CLI requires `aarch64-apple-darwin` and the private CRSQL archive.
-Earlier Linux ARM64 checks on `aarch64-unknown-linux-gnu` and
-`aarch64-unknown-linux-musl` cover selected components on their tested
-revisions only. The hosted CI runner requires Linux. Hardware demonstrations
-under `examples/` are optional and confer no installation requirements.
+The full CLI requires `aarch64-apple-darwin` and the private CRSQL archive under
+a narrow, temporary `ADR-014` `GEN-09` source-only waiver on
+`crates/chinwag-snapshot-session/build.rs` (pinned archive SHA-256
+`89c287885c768a38e948dc092407af02dd31638cad7e1191f849e547ef8493d2`, sunset
+strictly before `v0.3.0`; `0` binary waivers under `GEN-10`). Earlier Linux
+ARM64 checks on `aarch64-unknown-linux-gnu` and `aarch64-unknown-linux-musl`
+cover selected components on their tested revisions only. The hosted CI runner
+requires Linux. Hardware demonstrations under `examples/` are optional and
+confer no installation requirements. See
+[docs/RELEASE-ACCEPTANCE-CRITERIA.md](docs/RELEASE-ACCEPTANCE-CRITERIA.md) and
+[docs/TEST-PLAN.md](docs/TEST-PLAN.md).
