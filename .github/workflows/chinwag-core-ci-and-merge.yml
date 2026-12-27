@@ -203,10 +203,7 @@ jobs:
           chinwag-ci surface-gate --manifest "$inputs/surface-impact.yaml" --min-cassettes "$minimum" --max-pr-age-secs 3600 --surfaces all --workspace-root "$ci_root" --org "$CHINWAG_ORG" --commit "$VERIFY_COMMIT" --json
           chinwag-ci test-regressions --dir "$inputs/regressions" --json
           node ./scripts/verify-ui-v4-contracts.mjs
-          ci_help="$(chinwag-ci --help 2>&1 || true)"
-          if grep -q 'ui-gate' <<<"$ci_help"; then
-            chinwag-ci ui-gate --surface all --repo . --org "$CHINWAG_ORG" --commit "${VERIFY_COMMIT:-HEAD}" --json
-          fi
+          chinwag-ci ui-gate --surface all --repo . --org "$CHINWAG_ORG" --commit "${VERIFY_COMMIT:-HEAD}" --json
           chinwag-ci selftest --json
           chinwag-ci attest-green --org "$CHINWAG_ORG" --suite "stage2-h-board-security-sentinel" --commit "${VERIFY_COMMIT:-HEAD}"
 
