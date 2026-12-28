@@ -537,6 +537,24 @@ struct PqcConnectionContext<'a> {
     peer: Option<&'a tokio::sync::mpsc::Sender<BusMessage>>,
 }
 
+/// Whether an admitted QUIC connection may transition its `relay_carried` state between
+/// initial stream admission and journal publication / ACK write.
+///
+/// - Unchanged transport is always permitted.
+/// - Upgrading `relay -> direct` after relay admission is strictly stronger and always permitted.
+/// - Migrating `direct -> pinned-relay` is permitted only for an admitted Room v2 peer frame
+///   when K2 relay countersignature is not pinned (the caller still re-runs `self.admit(conn)?`
+///   to enforce peer ID, `--relay-only`, and pinned `expected_relay_origin`).
+fn pqc_path_transition_allowed(
+    initial_relay: bool,
+    current_relay: bool,
+    room_v2_peer_k1_relay_ok: bool,
+) -> bool {
+    initial_relay == current_relay
+        || (initial_relay && !current_relay)
+        || (!initial_relay && current_relay && room_v2_peer_k1_relay_ok)
+}
+
 impl PqcConnectionContext<'_> {
     /// Whether the peer may use this daemon now, and whether a relay carries the connection.
     fn admit(&self, conn: &iroh::endpoint::Connection) -> Result<bool, &'static str> {
@@ -608,13 +626,24 @@ impl PqcConnectionContext<'_> {
                 {
                     return Err("pqc_local_publisher_refused");
                 }
+                let room_v2_peer_k1_relay_ok = !local
+                    && !self.pqc.relay_k2_pinned()
+                    && self
+                        .network
+                        .and_then(|(selection, _)| selection.room_pqc())
+                        .is_some_and(|keys| opened.sender_key_id == keys.peer.key_id());
                 let (seq, subscribers) = {
                     let mut ingress = self
                         .publications
                         .lock()
                         .map_err(|_| "native_publication_refused")?;
-                    // Taking the lock can block, so check admission again at the write.
-                    if self.admit(conn)? != relay_carried || (local && !local_publisher_path(conn))
+                    // Taking the lock can block, so re-check admission at the write.
+                    let current_relay = self.admit(conn)?;
+                    if !pqc_path_transition_allowed(
+                        relay_carried,
+                        current_relay,
+                        room_v2_peer_k1_relay_ok,
+                    ) || (local && !local_publisher_path(conn))
                     {
                         return Err("pqc_path_changed");
                     }
@@ -627,7 +656,10 @@ impl PqcConnectionContext<'_> {
                         .map_err(|_| "native_publication_refused")?
                 };
                 on_journaled(&message, seq).map_err(|_| "daemon_state_unavailable")?;
-                if self.admit(conn)? != relay_carried || (local && !local_publisher_path(conn)) {
+                let post_relay = self.admit(conn)?;
+                if !pqc_path_transition_allowed(relay_carried, post_relay, room_v2_peer_k1_relay_ok)
+                    || (local && !local_publisher_path(conn))
+                {
                     return Err("pqc_path_changed");
                 }
                 serde_json::to_vec(&pqc_publication_ack(

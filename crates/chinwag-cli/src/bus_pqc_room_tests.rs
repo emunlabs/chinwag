@@ -509,3 +509,160 @@ fn pqc_dial_address_filter_retains_pinned_relay_fallback_for_room_v2_only() {
     filter_pqc_dial_addrs(&mut non_room_v2_relay_only, false);
     assert!(non_room_v2_relay_only.addrs.is_empty());
 }
+
+#[test]
+fn pqc_path_transition_policy_allows_room_v2_migration_and_blocks_non_v2_downgrade() {
+    // Unchanged transport is always allowed.
+    assert!(pqc_path_transition_allowed(false, false, false));
+    assert!(pqc_path_transition_allowed(true, true, false));
+    assert!(pqc_path_transition_allowed(false, false, true));
+    assert!(pqc_path_transition_allowed(true, true, true));
+
+    // Upgrading relay -> direct after relay admission is strictly stronger (both v2 and K2/v1).
+    assert!(pqc_path_transition_allowed(true, false, true));
+    assert!(pqc_path_transition_allowed(true, false, false));
+
+    // Migrating direct -> pinned-relay is permitted ONLY for an admitted Room v2 peer
+    // when K2 is not pinned; outside Room v2 or when K2 is pinned it fails closed.
+    assert!(pqc_path_transition_allowed(false, true, true));
+    assert!(!pqc_path_transition_allowed(false, true, false));
+}
+
+#[test]
+fn room_v2_in_band_kem_overrides_stale_default_dir_unless_explicit_override_flag_set() {
+    let fx = Fixture::new();
+    let now = unix_now();
+    let peer = SecretKey::generate().public();
+    let pqc = ingress(&fx, &fx.root, &fx.rust);
+    let roster = pqc.current_roster(now).unwrap().clone();
+
+    // Plant a stale / corrupted descriptor in the legacy default `.chinwag/pqc-peer-kems` dir
+    // (simulating an installation upgraded from manual pairing).
+    let default_dir = fx.root.join(".chinwag/pqc-peer-kems");
+    fs::create_dir_all(&default_dir).unwrap();
+    fs::write(
+        default_dir.join(format!("{peer}.json")),
+        b"{not-valid-stale-descriptor",
+    )
+    .unwrap();
+
+    // Without Room v2 cache, the corrupt default-dir file fails closed.
+    assert!(pqc.outbound_key(&fx.root, peer, now).is_err());
+
+    // Once Room v2 verifies and caches the peer's fresh in-band KEM descriptor,
+    // automatic discovery wins over the stale default directory (no `--pqc-peer-kem-dir`).
+    let fresh_desc =
+        build_signed_peer_kem_descriptor_json(&roster, peer, &fx.qa, &fx.recipient, now).unwrap();
+    pqc.verify_and_cache_room_peer_kem(peer, kid(&fx.qa), &fresh_desc, now)
+        .unwrap();
+    let (_, key) = pqc.outbound_key(&fx.root, peer, now).unwrap().unwrap();
+    assert!(key == fx.recipient);
+    drop(pqc);
+
+    // When an operator explicitly supplies `--pqc-peer-kem-dir`, the explicit directory
+    // takes precedence over the Room v2 in-band cache (and invalid files fail closed).
+    let override_dir = fx.root.join("explicit-kem-override");
+    fs::create_dir_all(&override_dir).unwrap();
+    fs::set_permissions(
+        &override_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let override_kem = ingress(&fx, &second_root(&fx), &fx.qa).recipient_public_key();
+    let override_desc =
+        build_signed_peer_kem_descriptor_json(&roster, peer, &fx.qa, &override_kem, now).unwrap();
+    let override_file = override_dir.join(format!("{peer}.json"));
+    fs::write(&override_file, override_desc).unwrap();
+    fs::set_permissions(
+        &override_file,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+
+    let (seed, kem) = (
+        fx.root.join("override-daemon.seed"),
+        fx.root.join("override-recipient.seed"),
+    );
+    fx.rust.write_new_0600_file_nofollow(&seed).unwrap();
+    MlDsa65Seed::generate()
+        .unwrap()
+        .write_new_0600_file_nofollow(&kem)
+        .unwrap();
+    let mut flags = fx.flags("strict-pqc-only");
+    flags.insert("--pqc-sign-seed".into(), seed.to_str().unwrap().into());
+    flags.insert("--pqc-kem-seed".into(), kem.to_str().unwrap().into());
+    flags.insert(
+        "--pqc-peer-kem-dir".into(),
+        override_dir.to_str().unwrap().into(),
+    );
+    let pqc_override = load_pqc_ingress(&flags, &fx.root).unwrap().unwrap();
+    pqc_override
+        .verify_and_cache_room_peer_kem(peer, kid(&fx.qa), &fresh_desc, now)
+        .unwrap();
+    let (_, selected) = pqc_override
+        .outbound_key(&fx.root, peer, now)
+        .unwrap()
+        .unwrap();
+    assert!(selected == override_kem);
+}
+
+#[test]
+fn open_relayed_from_room_peer_still_requires_k2_when_pinned() {
+    let fx = Fixture::new();
+    let relay_k2 = MlDsa65Seed::from_bytes([0x63; 32]).unwrap();
+    let k2_path = fx.root.join("room-v2-relay-k2.pub");
+    fs::write(&k2_path, relay_k2.verifying_key().to_b64url() + "\n").unwrap();
+
+    let (seed, kem) = (
+        fx.root.join("k2-daemon.seed"),
+        fx.root.join("k2-recipient.seed"),
+    );
+    fx.qa.write_new_0600_file_nofollow(&seed).unwrap();
+    let recip_seed = MlDsa65Seed::generate().unwrap();
+    recip_seed.write_new_0600_file_nofollow(&kem).unwrap();
+
+    let mut flags = fx.flags("strict-pqc-only");
+    flags.insert("--pqc-sign-seed".into(), seed.to_str().unwrap().into());
+    flags.insert("--pqc-kem-seed".into(), kem.to_str().unwrap().into());
+    flags.insert(PQC_RELAY_K2_FLAG.into(), k2_path.to_str().unwrap().into());
+    let receiver = load_pqc_ingress(&flags, &fx.root).unwrap().unwrap();
+    assert!(receiver.relay_k2_pinned());
+
+    let now = unix_now() * 1_000_000;
+    let frame = BusFrame::Federate {
+        message: fx.message("k2-pinned room relay", false, true),
+    };
+    let k1_only_wire = pqc_client::seal_frame(
+        &fx.root,
+        SecretKey::generate().public(),
+        &fx.rust,
+        &receiver.recipient_public_key(),
+        &frame,
+    )
+    .unwrap();
+
+    // K1-only frame from the admitted Room v2 peer MUST fail closed with 0 decapsulations
+    // when `--pqc-relay-k2-pub` is pinned.
+    assert!(
+        receiver
+            .open_relayed_from_room_peer(&k1_only_wire, &kid(&fx.rust), now)
+            .is_err()
+    );
+    assert_eq!(receiver.decap_count(), 0);
+
+    // Frame countersigned with the pinned K2 relay key opens cleanly.
+    let mut origins = OriginKeyRingV3::new();
+    origins.enroll(fx.rust.verifying_key());
+    let operation = ActiveOperationKind::ReviewHandoff;
+    let envelope =
+        FramedOperationEnvelopeV3::new(operation, "#eng", "k2-relayed", vec![7]).unwrap();
+    let recip_pk = receiver.recipient_public_key();
+    let mut params = fx.params(operation, &fx.rust, 11);
+    params.recipient_kem_pk = &recip_pk;
+    params.relay_k2 = Some((&origins, &relay_k2));
+    let k2_wire = seal_pqc_v3_wire(&envelope, &params).unwrap();
+    receiver
+        .open_relayed_from_room_peer(&k2_wire, &kid(&fx.rust), now)
+        .unwrap();
+    assert_eq!(receiver.decap_count(), 1);
+}
