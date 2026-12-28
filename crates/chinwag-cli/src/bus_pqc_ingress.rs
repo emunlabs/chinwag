@@ -486,6 +486,12 @@ impl PqcIngress {
             .map_err(|_| REFUSED)
     }
 
+    /// Whether an operator explicitly pinned a relay K2 countersigning key (`--pqc-relay-k2-pub`).
+    #[must_use]
+    pub fn relay_k2_pinned(&self) -> bool {
+        self.relay_k2_pinned
+    }
+
     /// Reopen on each send so a rotation takes effect without a daemon restart.
     pub fn outbound_key(
         &self,
@@ -494,19 +500,24 @@ impl PqcIngress {
         now: u64,
     ) -> Result<Option<(&MlDsa65Seed, KemPublicKey)>, &'static str> {
         let roster = self.current_roster(now)?;
-        let default = root.join(".chinwag/pqc-peer-kems");
-        let dir = self.peer_dir.as_deref().unwrap_or(&default);
-        let key = if self.peer_dir.is_none()
-            && matches!(std::fs::symlink_metadata(dir),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
-        {
-            None
+        let key = if let Some(dir) = self.peer_dir.as_deref() {
+            // An explicit `--pqc-peer-kem-dir` override wins, and an invalid file fails closed.
+            match load_optional(&dir.join(format!("{peer}.json")), roster, peer, now)? {
+                Some(key) => Some(key),
+                None => self.room_peer_kem(roster, peer, now)?,
+            }
+        } else if let Some(key) = self.room_peer_kem(roster, peer, now)? {
+            // Without `--pqc-peer-kem-dir`, freshly verified Room v2 in-band discovery wins over
+            // any stale descriptor lingering in the legacy default `.chinwag/pqc-peer-kems` dir.
+            Some(key)
         } else {
-            load_optional(&dir.join(format!("{peer}.json")), roster, peer, now)?
-        };
-        // An installed file wins, and an invalid one is an error rather than a fallback.
-        let key = match key {
-            Some(key) => Some(key),
-            None => self.room_peer_kem(roster, peer, now)?,
+            let default = root.join(".chinwag/pqc-peer-kems");
+            if matches!(std::fs::symlink_metadata(&default), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
+                None
+            } else {
+                load_optional(&default.join(format!("{peer}.json")), roster, peer, now)?
+            }
         };
         match key {
             None if self.policy == BusSecurityPolicy::DualTransition => Ok(None),
