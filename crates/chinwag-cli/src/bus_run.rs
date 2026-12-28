@@ -13,6 +13,8 @@
 //! - `CHWG-CONTINUOUS-LOOP-01` & `CHWG-DYNAMIC-TASKS-PARSER-01`: Autonomous 45s governor that
 //!   dynamically parses `[IN_PROGRESS]` and `[READY]` items from `TASKS.md`.
 
+#[path = "bus_daemon_room.rs"]
+mod daemon_room;
 #[path = "bus_pqc_client.rs"]
 mod pqc_client;
 use chinwag_cli::agent_instance::{self, ActorAddress, InstanceError};
@@ -42,6 +44,7 @@ use chinwag_swarm::transport_pqc::{
     ActiveOperationKind, BLIND_PQC_V3_ALPN, BlindPqcTransportV3, FramedOperationEnvelopeV3,
     MAX_BLIND_TRANSPORT_FRAME_BYTES, verify_iroh_connection_pq_kx,
 };
+use daemon_room::{DaemonRoom, DaemonRoomSession};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, Signature, TransportAddr, Watcher,
     address_lookup::memory::MemoryLookup, endpoint::presets,
@@ -76,6 +79,10 @@ const PQC_V3_TRANSPORT_LABEL: &str = "iroh-quic/chinwag-pqc-blind/v3";
 const PQC_RECEIPT_ONLY_SCOPE: &str = "AUTHENTICATED_RECEIPT_ONLY_NOT_APPLIED";
 const PQC_KX_REQUIRED: &str = "pqc_kx_required";
 const PQC_RELAY_K2_FLAG: &str = "--pqc-relay-k2-pub";
+const ROOM_V1_COORDINATOR_FLAG: &str = "--network-coordinator";
+const ROOM_V2_COORDINATOR_FLAG: &str = "--network-coordinator-pqc-pub";
+const ROOM_V2_PEER_FLAG: &str = "--network-peer-pqc-key-id";
+const STRICT_NEEDS_ROOM_V2: &str = "strict_pqc_requires_room_v2";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -567,7 +574,17 @@ impl PqcConnectionContext<'_> {
             .and_then(|elapsed| u64::try_from(elapsed.as_micros()).ok())
             .ok_or("clock_unavailable")?;
         let now_unix = now_micros / 1_000_000;
-        let opened = self.pqc.open(&wire, relay_carried, now_micros)?;
+        let room_peer = self
+            .network
+            .and_then(|(selection, _)| selection.room_pqc())
+            .filter(|_| relay_carried);
+        let opened = match room_peer {
+            Some(keys) => {
+                self.pqc
+                    .open_relayed_from_room_peer(&wire, &keys.peer.key_id(), now_micros)?
+            }
+            None => self.pqc.open(&wire, relay_carried, now_micros)?,
+        };
         let verified = verify_opened_pqc_operation(
             opened.envelope,
             self.pqc.current_roster(now_unix)?,
@@ -704,6 +721,15 @@ impl ForwardRoute {
         }
     }
 
+    /// Only a room v2 peer accepts a K1-only frame that an ordinary relay carried.
+    fn relay_may_carry_pqc(&self) -> bool {
+        match self {
+            Self::Room(selection, _) => selection.room_pqc().is_some(),
+            #[cfg(test)]
+            Self::Loopback(_) => false,
+        }
+    }
+
     fn configuration(&self) -> (&str, u64) {
         match self {
             Self::Room(selection, _) => (selection.configuration_id(), selection.generation()),
@@ -744,8 +770,15 @@ async fn forward_original(
         .flatten();
     let alpn = if recipient.is_some() {
         // An ordinary iroh relay cannot countersign K2 inside an encrypted QUIC stream.
-        // Only dial the selected peer's signed IP candidates for a direct K1 frame.
-        address.addrs.retain(|a| matches!(a, TransportAddr::Ip(_)));
+        // Dial the selected peer's signed IP candidates for a direct K1 frame. A room v2 peer
+        // that offers none (`--relay-only`) is dialed through the selected relay instead.
+        let has_ip = address
+            .addrs
+            .iter()
+            .any(|a| matches!(a, TransportAddr::Ip(_)));
+        if has_ip || !route.relay_may_carry_pqc() {
+            address.addrs.retain(|a| matches!(a, TransportAddr::Ip(_)));
+        }
         if address.addrs.is_empty() {
             return Err(FederationFailure::PqcRefused);
         }
@@ -778,8 +811,8 @@ async fn forward_original(
         }
         let payload = if let Some((seed, key)) = current {
             verify_iroh_connection_pq_kx(&connection).map_err(|_| ())?;
-            // Direct K1 frames cannot stand in for a relay countersignature.
-            if path.selected_transport != "direct" {
+            // Outside room v2, K1 frames cannot stand in for a relay countersignature.
+            if path.selected_transport != "direct" && !route.relay_may_carry_pqc() {
                 return Err(());
             }
             pqc_client::seal_frame(root, peer, seed, &key, &frame).map_err(|_| ())?
@@ -1686,7 +1719,29 @@ async fn exchange_local_frame(
     } else {
         BUS_ALPN
     };
-    let client = bind_bus_endpoint(actor_secret, 0, lookup).await?;
+    let client = if loopback_only {
+        let local_bind = SocketAddr::new(
+            if sock.is_ipv4() {
+                std::net::Ipv4Addr::LOCALHOST.into()
+            } else {
+                std::net::Ipv6Addr::LOCALHOST.into()
+            },
+            0,
+        );
+        Endpoint::builder(presets::Minimal)
+            .secret_key(actor_secret)
+            .clear_address_lookup()
+            .address_lookup(lookup)
+            .relay_mode(RelayMode::Disabled)
+            .clear_ip_transports()
+            .bind_addr(local_bind)
+            .map_err(|e| format!("bind_addr failed on {local_bind}: {e}"))?
+            .bind()
+            .await
+            .map_err(|e| format!("endpoint bind failed on {local_bind}: {e}"))?
+    } else {
+        bind_bus_endpoint(actor_secret, 0, lookup).await?
+    };
     let timeout = match frame {
         BusFrame::JournalChanged { timeout_secs, .. } => timeout_secs.saturating_add(8).min(3608),
         _ => 8,
@@ -2739,25 +2794,19 @@ where
 // transient network resets) and sleep/wake presence expiries reconnect with
 // bounded jittered exponential backoff (`250ms` -> `30s`), while explicit
 // coordinator/auth/signature/pin refusals fail closed immediately.
-#[allow(clippy::too_many_arguments)]
 async fn drive_daemon_room(
-    session: &mut RoomSession,
-    client: &RoomClient,
-    identity: &DaemonRoomIdentity,
-    endpoint: &Endpoint,
-    gate: DaemonPeerGate,
-    addresses: Vec<SocketAddr>,
-    lookup: MemoryLookup,
+    session: &mut DaemonRoomSession,
+    room: &DaemonRoom,
     room_events: tokio::sync::mpsc::Sender<Value>,
 ) -> RoomOwnerFailure {
     let mut reconnect_attempt: u32 = 0;
     loop {
         let mut disconnect_reason: Option<String> = None;
-        match session.daemon_renewal_wait() {
+        match session.renewal_wait() {
             Ok(wait) => {
                 tokio::select! {
                     _ = tokio::time::sleep(wait) => {
-                        match client.renew_daemon_presence(identity, session).await {
+                        match room.renew(session).await {
                             Ok(()) => {
                                 // Own presence says nothing about the peer receive path.
                                 let _ = room_events.try_send(json!({
@@ -2776,7 +2825,7 @@ async fn drive_daemon_room(
                             }
                         }
                     }
-                    update = session.receive_daemon_peer() => {
+                    update = room.receive(session) => {
                         match update {
                             Ok(peer) => {
                                 if reconnect_attempt > 0 && peer.advances_peer_revision() {
@@ -2821,15 +2870,7 @@ async fn drive_daemon_room(
                 &room_events,
                 chinwag_swarm::room::next_reconnect_backoff,
                 tokio::time::sleep,
-                |_| {
-                    client.reconnect_daemon(
-                        identity,
-                        endpoint,
-                        gate.clone(),
-                        addresses.clone(),
-                        lookup.clone(),
-                    )
-                },
+                |_| room.reconnect(),
             )
             .await
             {
@@ -3101,6 +3142,17 @@ async fn run_daemon_loop_reexecable(
     if controlled_local_driver.is_some() && network_selection.is_some() {
         return DaemonOutcome::Exit(1);
     }
+    // The CLI refuses this earlier. No other caller may reach the v1 room under strict policy.
+    if pqc
+        .as_ref()
+        .is_some_and(|pqc| pqc.policy() == BusSecurityPolicy::StrictPqcOnly)
+        && network_selection
+            .as_ref()
+            .is_some_and(|selection| selection.room_pqc().is_none())
+    {
+        let _ = writeln!(stdout, "chinwag bus daemon HELD: {STRICT_NEEDS_ROOM_V2}");
+        return DaemonOutcome::Exit(2);
+    }
     tokio::pin!(shutdown);
     let secret = match load_or_create_daemon_secret(&repo_root) {
         Ok(secret) => secret,
@@ -3182,20 +3234,6 @@ async fn run_daemon_loop_reexecable(
     }
     let mut room_credentials = None;
     let mut room_session = if let Some((selection, gate)) = &network {
-        let identity = match DaemonRoomIdentity::for_endpoint(secret, &endpoint) {
-            Ok(identity) => identity,
-            Err(_) => {
-                endpoint.close().await;
-                return DaemonOutcome::Exit(1);
-            }
-        };
-        let client = match selection.client() {
-            Ok(client) => client,
-            Err(_) => {
-                endpoint.close().await;
-                return DaemonOutcome::Exit(1);
-            }
-        };
         let addresses =
             if selection.relay_only() {
                 Vec::new()
@@ -3221,29 +3259,34 @@ async fn run_daemon_loop_reexecable(
                 }
                 addresses
             };
-        match client
-            .open_daemon(
-                &identity,
-                &endpoint,
-                gate.clone(),
-                addresses.clone(),
-                lookup.clone(),
-            )
-            .await
-        {
+        let Some(room) = DaemonRoom::new(
+            selection,
+            secret,
+            endpoint.clone(),
+            gate.clone(),
+            addresses,
+            lookup,
+            pqc.as_ref(),
+        ) else {
+            endpoint.close().await;
+            return DaemonOutcome::Exit(1);
+        };
+        match room.open().await {
             Ok(mut session) => {
-                if session.receive_daemon_peer().await.is_err()
-                    || selection.current_address(gate).is_err()
-                {
+                let received = room.receive(&mut session).await;
+                if received.is_err() || selection.current_address(gate).is_err() {
                     session.close().await;
                     endpoint.close().await;
+                    let reason = received
+                        .err()
+                        .map_or_else(|| "no selected route".to_owned(), |error| error.to_string());
                     let _ = writeln!(
                         stdout,
-                        "chinwag bus network HELD: current verified peer unavailable"
+                        "chinwag bus network HELD: current verified peer unavailable ({reason})"
                     );
                     return DaemonOutcome::Exit(1);
                 }
-                room_credentials = Some((client, identity, gate.clone(), addresses, lookup));
+                room_credentials = Some(room);
                 Some(session)
             }
             Err(error) => {
@@ -3520,24 +3563,13 @@ async fn run_daemon_loop_reexecable(
     governor_tick.tick().await;
 
     let (room_events_tx, mut room_events_rx) = tokio::sync::mpsc::channel::<Value>(8);
-    let endpoint_for_room = endpoint.clone();
     let mut room_driver: RoomOwnerFuture<'_> = match controlled_local_driver {
         Some(driver) => driver,
         None => Box::pin(async {
             let room_events_tx = room_events_tx;
             match (&mut room_session, &room_credentials) {
-                (Some(session), Some((client, identity, gate, addresses, lookup))) => {
-                    drive_daemon_room(
-                        session,
-                        client,
-                        identity,
-                        &endpoint_for_room,
-                        gate.clone(),
-                        addresses.clone(),
-                        lookup.clone(),
-                        room_events_tx,
-                    )
-                    .await
+                (Some(session), Some(room)) => {
+                    drive_daemon_room(session, room, room_events_tx).await
                 }
                 (None, None) => std::future::pending().await,
                 _ => RoomOwnerFailure::PresenceExpired,
@@ -4414,6 +4446,11 @@ fn print_bus_help(stdout: &mut dyn Write) -> u8 {
     CHINWAG_PQC_ROOT_PIN, CHINWAG_PQC_ROSTER, CHINWAG_PQC_SIGN_SEED and optional CHINWAG_PQC_PEER_KEM.
   chinwag bus daemon --network-room-origin <HTTPS> --network-coordinator <PUBLIC-ID> --network-peer <PUBLIC-ID>
     --relay-origin <HTTPS> --expected-relay-origin <HTTPS> --network-configuration <ID> --network-generation <U64> [--relay-only]
+  chinwag bus daemon <PQC options with --pqc-sign-seed> --network-room-origin <HTTPS>
+    --network-coordinator-pqc-pub <ABS_B64URL_FILE> --network-peer-pqc-key-id <64-HEX> --network-peer <PUBLIC-ID>
+    --relay-origin <HTTPS> --expected-relay-origin <HTTPS> --network-configuration <ID> --network-generation <U64> [--relay-only]
+    ML-DSA-65 room discovery, required by strict-pqc-only. The key ID is the peer's key_id_sha256_hex in the roster.
+    The peer's KEM key arrives in the room and is checked against the roster, so --pqc-peer-kem-dir is optional.
   chinwag bus send --from <SEAT#INSTANCE> [--room <ROOM>] [--to <ADDRESS,...>] [--task <TASK-ID>] [--json] --message <BODY>
   chinwag bus send --from <SEAT> --instance <INSTANCE> [options] --message <BODY>
   chinwag bus inbox --for <SEAT#INSTANCE|SEAT> [--limit <N>] [--json]
@@ -4568,6 +4605,78 @@ impl Drop for NativeWaitSubscription {
     }
 }
 
+/// Chooses the room version from the flags alone, before any file is read or request is sent.
+fn check_network_flags(args: &PqcOptions, strict: bool) -> Result<(), &'static str> {
+    let v1 = args.contains_key(ROOM_V1_COORDINATOR_FLAG);
+    let v2 = [ROOM_V2_COORDINATOR_FLAG, ROOM_V2_PEER_FLAG].map(|flag| args.contains_key(flag));
+    if v1 && v2.contains(&true) {
+        return Err("conflicting_room_coordinator_config");
+    }
+    if strict && v2 != [true, true] {
+        return Err(STRICT_NEEDS_ROOM_V2);
+    }
+    // Six shared flags, plus one v1 or two v2 flags. The parser admits no other names.
+    let expected = if v1 { 7 } else { 8 };
+    if args.len() != expected {
+        return Err("incomplete_network_selection");
+    }
+    Ok(())
+}
+
+fn select_network(
+    args: &PqcOptions,
+    relay_only: bool,
+    pqc: Option<&PqcIngress>,
+) -> Result<Option<NetworkSelection>, &'static str> {
+    const REFUSED: &str = "network_selection_refused";
+    if args.is_empty() {
+        return Ok(None);
+    }
+    let get = |flag: &str| args.get(flag).map(String::as_str).unwrap_or("");
+    let generation = get("--network-generation")
+        .parse()
+        .map_err(|_| "invalid_network_generation")?;
+    let origin = get("--network-room-origin").to_owned();
+    let configuration = get("--network-configuration").to_owned();
+    let (peer, relay, expected_relay) = (
+        get("--network-peer"),
+        get("--relay-origin"),
+        get("--expected-relay-origin"),
+    );
+    if let Some(coordinator) = args.get(ROOM_V1_COORDINATOR_FLAG) {
+        return NetworkSelection::try_new(
+            origin,
+            coordinator,
+            peer,
+            relay,
+            expected_relay,
+            configuration,
+            generation,
+            relay_only,
+        )
+        .map(Some)
+        .map_err(|_| REFUSED);
+    }
+    let pqc = pqc.ok_or("room_v2_requires_pqc_configuration")?;
+    let coordinator = Path::new(get(ROOM_V2_COORDINATOR_FLAG));
+    if !coordinator.is_absolute() {
+        return Err("pqc_paths_must_be_absolute");
+    }
+    let keys = pqc.room_pqc_config(coordinator, get(ROOM_V2_PEER_FLAG), unix_now())?;
+    NetworkSelection::try_new_v2(
+        origin,
+        keys,
+        peer,
+        relay,
+        expected_relay,
+        configuration,
+        generation,
+        relay_only,
+    )
+    .map(Some)
+    .map_err(|_| REFUSED)
+}
+
 /// No PQC flags keeps the legacy daemon. A partial set is refused, not treated as legacy.
 fn load_pqc_ingress(
     args: &std::collections::BTreeMap<String, String>,
@@ -4701,7 +4810,9 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
                 break;
             }
             "--network-room-origin"
-            | "--network-coordinator"
+            | ROOM_V1_COORDINATOR_FLAG
+            | ROOM_V2_COORDINATOR_FLAG
+            | ROOM_V2_PEER_FLAG
             | "--network-peer"
             | "--relay-origin"
             | "--expected-relay-origin"
@@ -4896,35 +5007,27 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
         }
     }
 
-    let network_selection = if network_args.is_empty() && !relay_only {
-        None
-    } else {
-        if sub != "daemon" || network_args.len() != 7 {
+    if !network_args.is_empty() || relay_only {
+        if sub != "daemon" {
             let _ = writeln!(stderr, "chinwag bus: incomplete_network_selection");
             return 2;
         }
-        let get = |key: &str| network_args.get(key).map(String::as_str).unwrap_or("");
-        let Ok(generation) = get("--network-generation").parse() else {
-            let _ = writeln!(stderr, "chinwag bus: invalid_network_generation");
-            return 2;
-        };
-        match NetworkSelection::try_new(
-            get("--network-room-origin").into(),
-            get("--network-coordinator"),
-            get("--network-peer"),
-            get("--relay-origin"),
-            get("--expected-relay-origin"),
-            get("--network-configuration").into(),
-            generation,
-            relay_only,
-        ) {
-            Ok(selection) => Some(selection),
-            Err(_) => {
-                let _ = writeln!(stderr, "chinwag bus: network_selection_refused");
+        let strict = match pqc_client::with_environment(&pqc_args, true) {
+            Ok(args) => {
+                args.get("--bus-security-policy")
+                    .and_then(|policy| parse_bus_security_policy(policy))
+                    == Some(BusSecurityPolicy::StrictPqcOnly)
+            }
+            Err(reason) => {
+                let _ = writeln!(stderr, "chinwag bus daemon HELD: {reason}");
                 return 2;
             }
+        };
+        if let Err(reason) = check_network_flags(&network_args, strict) {
+            let _ = writeln!(stderr, "chinwag bus: {reason}");
+            return 2;
         }
-    };
+    }
     if (no_governors || no_release_sync || enable_release_sync) && sub != "daemon" {
         let _ = writeln!(stderr, "chinwag bus: invalid_arguments");
         return 2;
@@ -5440,6 +5543,14 @@ pub fn run_bus_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
                 Ok(pqc) => pqc.map(Arc::new),
                 Err(reason) => {
                     let _ = writeln!(stderr, "chinwag bus daemon HELD: {reason}");
+                    return 2;
+                }
+            };
+            let network_selection = match select_network(&network_args, relay_only, pqc.as_deref())
+            {
+                Ok(selection) => selection,
+                Err(reason) => {
+                    let _ = writeln!(stderr, "chinwag bus: {reason}");
                     return 2;
                 }
             };

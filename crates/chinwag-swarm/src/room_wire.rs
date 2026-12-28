@@ -12,6 +12,8 @@ use crate::identity::Identity;
 use crate::relay_policy::RelayPolicy;
 use crate::room_binding::RoomSigner;
 
+pub mod v2;
+
 /// A room-authentication or advertisement preimage produced only after this
 /// codec's existing strict validation. No public raw-byte constructor exists.
 pub struct ValidatedRoomMessage<'a>(&'a [u8]);

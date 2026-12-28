@@ -7,7 +7,10 @@
 //! A daemon without a [`PqcIngress`] keeps refusing the PQC ALPN. There is no default policy: the
 //! operator chooses one together with the root pin, roster, and KEM seed.
 
-use crate::bus_pqc_descriptor::{active_bus_signer, load_optional, publish_peer_kem_descriptor};
+use crate::bus_pqc_descriptor::{
+    active_bus_signer, build_signed_peer_kem_descriptor_json, load_optional,
+    publish_peer_kem_descriptor, verify_descriptor_and_signer,
+};
 use crate::bus_pqc_replay::ReplayStore;
 use crate::bus_v4::BUS_SIGNING_ROLE;
 use crate::release_sync::ReleasePqcTrust;
@@ -17,10 +20,12 @@ use chinwag_pqc::mldsa::{ML_DSA_65_PK_B64URL_LEN, MlDsa65PublicKey, MlDsa65Seed}
 use chinwag_pqc::trust::{
     MAX_OFFLINE_ROSTER_BYTES, OfflineRosterBundleV2, RootTrustPinFile, VerifiedOfflineRoster,
 };
+use chinwag_swarm::room_binding::{DaemonRoomIdentityV2, RoomPqcConfig};
 use chinwag_swarm::signed_hpke::v3::{OriginKeyRingV3, RelayKeyRingV3, claimed_sender_key_id};
 use chinwag_swarm::transport_pqc::{
     BlindPqcTransportV3, TransportProfilePolicy, VerifiedOperationV3,
 };
+use iroh::EndpointId;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -41,12 +46,19 @@ pub fn parse_bus_security_policy(value: &str) -> Option<BusSecurityPolicy> {
     }
 }
 
+/// KEM key, `expires_unix` and signer key ID.
+type VerifiedRoomKem = (KemPublicKey, u64, [u8; 32]);
+
 pub struct PqcIngress {
     policy: BusSecurityPolicy,
     roster: VerifiedOfflineRoster,
     kem_seed: KemSeed,
     signer: Option<MlDsa65Seed>,
     peer_dir: Option<PathBuf>,
+    /// An operator who pins a relay K2 key keeps requiring it on every relay-carried frame.
+    relay_k2_pinned: bool,
+    /// Roster-verified KEM key, its expiry and its signer, learned from room discovery v2.
+    verified_room_peer_kems: Mutex<BTreeMap<EndpointId, VerifiedRoomKem>>,
     /// One receiver per enrolled origin. Senders number their frames independently, so a shared
     /// replay window would let one sender's high sequence shut out all the others.
     receivers: BTreeMap<[u8; 32], Mutex<BlindPqcTransportV3>>,
@@ -71,14 +83,22 @@ fn load_relay_k2(
     path: &Path,
     roster: &VerifiedOfflineRoster,
 ) -> Result<MlDsa65PublicKey, &'static str> {
-    const REFUSED: &str = "pqc_relay_k2_refused";
+    load_outside_key(path, roster, "pqc_relay_k2_refused")
+}
+
+/// Reads a pinned service key that must not also belong to a roster member.
+fn load_outside_key(
+    path: &Path,
+    roster: &VerifiedOfflineRoster,
+    refused: &'static str,
+) -> Result<MlDsa65PublicKey, &'static str> {
     let bytes = read_operator_trust_file(path, ML_DSA_65_PK_B64URL_LEN + 1)?;
-    let text = std::str::from_utf8(&bytes).map_err(|_| REFUSED)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| refused)?;
     let key = MlDsa65PublicKey::from_b64url(text.strip_suffix('\n').unwrap_or(text))
-        .map_err(|_| REFUSED)?;
+        .map_err(|_| refused)?;
     let key_id = key.key_id();
     if roster.active_keys.contains_key(&key_id) || roster.revoked_ids.contains(&key_id) {
-        return Err(REFUSED);
+        return Err(refused);
     }
     Ok(key)
 }
@@ -116,6 +136,8 @@ impl PqcIngress {
             kem_seed,
             signer: None,
             peer_dir: None,
+            relay_k2_pinned: false,
+            verified_room_peer_kems: Mutex::default(),
             receivers,
             replay: Mutex::new(replay),
         })
@@ -163,7 +185,9 @@ impl PqcIngress {
             relay_ring.enroll(load_relay_k2(path, &roster)?);
         }
         let replay = ReplayStore::open(files.repo_root, now_unix.saturating_mul(1_000_000))?;
-        Self::new(policy, roster, kem_seed, relay_ring, replay)
+        let mut ingress = Self::new(policy, roster, kem_seed, relay_ring, replay)?;
+        ingress.relay_k2_pinned = files.relay_k2_pub.is_some();
+        Ok(ingress)
     }
 
     #[must_use]
@@ -230,6 +254,23 @@ impl PqcIngress {
                 now_unix_micros,
             )?;
         Ok(opened)
+    }
+
+    /// Opens a frame that the admitted room v2 peer sent over an ordinary `iroh` relay.
+    ///
+    /// Such a relay cannot add a K2 signature inside the encrypted QUIC stream. Without a pinned
+    /// K2 key, this accepts K1 alone, and only from the room peer's own key. The K1 check still
+    /// runs before decapsulation.
+    pub fn open_relayed_from_room_peer(
+        &self,
+        wire: &[u8],
+        peer_key_id: &[u8; 32],
+        now_unix_micros: u64,
+    ) -> Result<VerifiedOperationV3, &'static str> {
+        if !self.relay_k2_pinned && claimed_sender_key_id(wire).as_ref() != Some(peer_key_id) {
+            return Err("pqc_relayed_origin_not_room_peer");
+        }
+        self.open(wire, self.relay_k2_pinned, now_unix_micros)
     }
 
     /// Total KEM decapsulations, for checking that refused frames never reach the secret key.
@@ -311,6 +352,101 @@ impl PqcIngress {
         Ok(())
     }
 
+    /// The keys for a room v2 selection. The peer must be an active bus signer in the roster.
+    pub fn room_pqc_config(
+        &self,
+        coordinator_pub: &Path,
+        peer_key_id: &str,
+        now: u64,
+    ) -> Result<RoomPqcConfig, &'static str> {
+        const NOT_ENROLLED: &str = "pqc_peer_key_not_enrolled";
+        let roster = self.current_roster(now)?;
+        let signer = self.signer.as_ref().ok_or("pqc_sign_seed_missing")?;
+        let local = active_bus_signer(roster, signer, now)?.pubkey.clone();
+        let mut key_id = [0; 32];
+        hex::decode_to_slice(peer_key_id, &mut key_id).map_err(|_| NOT_ENROLLED)?;
+        if hex::encode(key_id) != peer_key_id || !active_peer(roster, &key_id, now) {
+            return Err(NOT_ENROLLED);
+        }
+        let peer = roster.get_by_key_id(&key_id).ok_or(NOT_ENROLLED)?;
+        let config = RoomPqcConfig {
+            coordinator: load_outside_key(
+                coordinator_pub,
+                roster,
+                "pqc_room_coordinator_key_refused",
+            )?,
+            local,
+            peer: peer.pubkey.clone(),
+        };
+        if config.local == config.peer {
+            return Err("pqc_room_peer_is_local");
+        }
+        Ok(config)
+    }
+
+    /// This daemon's room v2 signer and a newly signed KEM descriptor for its next advertisement.
+    pub fn room_presence(
+        &self,
+        endpoint: EndpointId,
+        now: u64,
+    ) -> Result<(DaemonRoomIdentityV2<'_>, String), &'static str> {
+        let seed = self.signer.as_ref().ok_or("pqc_sign_seed_missing")?;
+        let descriptor = build_signed_peer_kem_descriptor_json(
+            self.current_roster(now)?,
+            endpoint,
+            seed,
+            &self.recipient_public_key(),
+            now,
+        )?;
+        Ok((DaemonRoomIdentityV2::new(seed, endpoint), descriptor))
+    }
+
+    /// Verifies an in-band descriptor against the local roster and caches its key. The room peer's
+    /// own key must have signed it; another roster member's signature is refused.
+    pub fn verify_and_cache_room_peer_kem(
+        &self,
+        peer_ep: EndpointId,
+        expected_peer_kid: [u8; 32],
+        kem_json: &str,
+        now: u64,
+    ) -> Result<KemPublicKey, &'static str> {
+        let roster = self.current_roster(now)?;
+        if !active_peer(roster, &expected_peer_kid, now) {
+            return Err("pqc_peer_key_not_enrolled");
+        }
+        let (key, expires, signer) =
+            verify_descriptor_and_signer(kem_json.as_bytes(), roster, peer_ep, now)?;
+        if signer != expected_peer_kid {
+            return Err("pqc_peer_kem_signer_mismatch");
+        }
+        self.verified_room_peer_kems
+            .lock()
+            .map_err(|_| "pqc_peer_kem_cache_unavailable")?
+            .insert(peer_ep, (key.clone(), expires, signer));
+        Ok(key)
+    }
+
+    /// `None` only if room discovery never supplied a key. A stale entry is an error, so it can
+    /// never turn into a legacy send.
+    fn room_peer_kem(
+        &self,
+        roster: &VerifiedOfflineRoster,
+        peer: EndpointId,
+        now: u64,
+    ) -> Result<Option<KemPublicKey>, &'static str> {
+        let cache = self
+            .verified_room_peer_kems
+            .lock()
+            .map_err(|_| "pqc_peer_kem_cache_unavailable")?;
+        match cache.get(&peer) {
+            None => Ok(None),
+            Some((key, expires, signer)) if now < *expires && active_peer(roster, signer, now) => {
+                Ok(Some(key.clone()))
+            }
+            Some(_) => Err("pqc_peer_kem_expired_or_revoked"),
+        }
+    }
+
     /// Add the v4 witness only to a locally generated and already authenticated
     /// installation receipt. A daemon may never sign for another seat.
     pub fn sign_local_install_receipt(
@@ -367,6 +503,11 @@ impl PqcIngress {
         } else {
             load_optional(&dir.join(format!("{peer}.json")), roster, peer, now)?
         };
+        // An installed file wins, and an invalid one is an error rather than a fallback.
+        let key = match key {
+            Some(key) => Some(key),
+            None => self.room_peer_kem(roster, peer, now)?,
+        };
         match key {
             None if self.policy == BusSecurityPolicy::DualTransition => Ok(None),
             None => Err("pqc_peer_kem_missing"),
@@ -377,6 +518,12 @@ impl PqcIngress {
             }
         }
     }
+}
+
+fn active_peer(roster: &VerifiedOfflineRoster, key_id: &[u8; 32], now: u64) -> bool {
+    roster.get_by_key_id(key_id).is_some_and(|key| {
+        key.role == BUS_SIGNING_ROLE && now >= key.not_before_unix && now < key.not_after_unix
+    })
 }
 
 pub fn load_signer(path: &Path) -> Result<MlDsa65Seed, &'static str> {

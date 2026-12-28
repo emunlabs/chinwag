@@ -7,6 +7,9 @@
 //! These use fixture keys and temporary repositories. They do not cover a relay path, a live
 //! room coordinator, or any installed daemon.
 
+#[path = "bus_pqc_room_tests.rs"]
+pub(super) mod room_tests;
+
 use super::network_tests::wait_for_owned_daemon;
 use super::*;
 use chinwag_cli::bus_v4::{BUS_SIGNING_ROLE, sign_bus_message_v4};
