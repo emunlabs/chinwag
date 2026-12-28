@@ -1,12 +1,15 @@
 # Chinwag v0.2.0 preview
 
-This candidate is under review (`chinwag` code `fbe0b1a0`, Cloudflare Workers
+This candidate is under review (`chinwag` code `4e3fe41f`, Cloudflare Workers
 `5f06c459`, `chinwag-mesh` `03d7f874`; technical gates `R1`–`R6` PASS on their
 scoped revisions, and § 4.1 #1 physical two-host `aarch64-apple-darwin` pairing
-PASSED on `fbe0b1a0`). Includes `ML-DSA-65` Room Discovery v2 (`/room/genesis/v2/*`),
+PASSED on `fbe0b1a0` prior to the `chinwag-cli`-only `4e3fe41f` hardening
+commit). Includes `ML-DSA-65` Room Discovery v2 (`/room/genesis/v2/*`),
 automatic roster-verified in-band `chinwag.pqc-peer-kem.v1` peer KEM discovery
-(zero manual file copy), `--relay-only` blind-relay and default-mode direct-P2P
-with automatic pinned blind-relay fallback, and strict-mode refusal of legacy
+(zero manual KEM descriptor copy), `--relay-only` blind-relay and default-mode
+direct-P2P delivery (with default-mode pinned-relay retention and receiver path
+migration unit-tested; live blocked-UDP fallback from default mode was not
+separately exercised on the physical hosts), and strict-mode refusal of legacy
 Ed25519 room discovery. Gate `R7` authorization is required before any release
 tag (`-rc.*` or stable); locked-screen and reboot macOS Secure Enclave
 persistence, production edge readiness, and clean-machine `v0.2.0-rc.*` package
