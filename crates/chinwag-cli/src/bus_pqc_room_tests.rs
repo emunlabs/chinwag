@@ -472,3 +472,40 @@ async fn strict_daemons_pair_through_room_v2_and_deliver_without_descriptor_file
             .all(|path| path.starts_with("/room/genesis/v2/"))
     );
 }
+
+#[test]
+fn pqc_dial_address_filter_retains_pinned_relay_fallback_for_room_v2_only() {
+    let peer = SecretKey::generate().public();
+    let ip: SocketAddr = ([198, 51, 100, 25], 44391).into();
+    let relay: iroh::RelayUrl = RELAY.parse().unwrap();
+
+    // Default-mode room v2: keep both signed direct IPs and pinned blind relay URL
+    // so iroh can prefer direct P2P and fall back to relay across NATs/firewalls.
+    let mut room_v2_default = EndpointAddr::from_parts(
+        peer,
+        [TransportAddr::Ip(ip), TransportAddr::Relay(relay.clone())],
+    );
+    filter_pqc_dial_addrs(&mut room_v2_default, true);
+    assert_eq!(room_v2_default.ip_addrs().count(), 1);
+    assert_eq!(room_v2_default.relay_urls().count(), 1);
+
+    // Relay-only room v2: keep the pinned relay URL.
+    let mut room_v2_relay_only =
+        EndpointAddr::from_parts(peer, [TransportAddr::Relay(relay.clone())]);
+    filter_pqc_dial_addrs(&mut room_v2_relay_only, true);
+    assert_eq!(room_v2_relay_only.ip_addrs().count(), 0);
+    assert_eq!(room_v2_relay_only.relay_urls().count(), 1);
+
+    // Outside room v2: strip relay unconditionally (fail closed if relay-only).
+    let mut non_room_v2 = EndpointAddr::from_parts(
+        peer,
+        [TransportAddr::Ip(ip), TransportAddr::Relay(relay.clone())],
+    );
+    filter_pqc_dial_addrs(&mut non_room_v2, false);
+    assert_eq!(non_room_v2.ip_addrs().count(), 1);
+    assert_eq!(non_room_v2.relay_urls().count(), 0);
+
+    let mut non_room_v2_relay_only = EndpointAddr::from_parts(peer, [TransportAddr::Relay(relay)]);
+    filter_pqc_dial_addrs(&mut non_room_v2_relay_only, false);
+    assert!(non_room_v2_relay_only.addrs.is_empty());
+}

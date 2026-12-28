@@ -739,6 +739,17 @@ impl ForwardRoute {
     }
 }
 
+fn filter_pqc_dial_addrs(address: &mut EndpointAddr, relay_may_carry_pqc: bool) {
+    // Outside room v2, an ordinary iroh relay cannot countersign K2 inside an encrypted
+    // QUIC stream, so dial only the peer's signed IP candidates. Room v2 peers retain
+    // both signed direct IP candidates and the pinned blind relay URL so iroh prefers
+    // direct P2P when reachable and automatically falls back to the pinned relay behind
+    // NATs or host firewalls (`--relay-only` already filtered IPs in `current_address`).
+    if !relay_may_carry_pqc {
+        address.addrs.retain(|a| matches!(a, TransportAddr::Ip(_)));
+    }
+}
+
 async fn forward_original(
     endpoint: &Endpoint,
     route: &ForwardRoute,
@@ -769,16 +780,7 @@ async fn forward_original(
         .map_err(|_| FederationFailure::PqcRefused)?
         .flatten();
     let alpn = if recipient.is_some() {
-        // An ordinary iroh relay cannot countersign K2 inside an encrypted QUIC stream.
-        // Dial the selected peer's signed IP candidates for a direct K1 frame. A room v2 peer
-        // that offers none (`--relay-only`) is dialed through the selected relay instead.
-        let has_ip = address
-            .addrs
-            .iter()
-            .any(|a| matches!(a, TransportAddr::Ip(_)));
-        if has_ip || !route.relay_may_carry_pqc() {
-            address.addrs.retain(|a| matches!(a, TransportAddr::Ip(_)));
-        }
+        filter_pqc_dial_addrs(&mut address, route.relay_may_carry_pqc());
         if address.addrs.is_empty() {
             return Err(FederationFailure::PqcRefused);
         }
@@ -824,7 +826,10 @@ async fn forward_original(
             bytes
         };
         let (mut send, mut recv) = connection.open_bi().await.map_err(|_| ())?;
-        if route.path(&connection)?.selected_transport != path.selected_transport {
+        let pre_send_path = route.path(&connection)?;
+        if !route.relay_may_carry_pqc()
+            && pre_send_path.selected_transport != path.selected_transport
+        {
             return Err(());
         }
         send.write_all(&payload).await.map_err(|_| ())?;
