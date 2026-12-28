@@ -25,6 +25,7 @@ use std::{
 pub const LOCAL_DESCRIPTOR: &str = ".chinwag/pqc-peer-kem.v1.json";
 const SCHEMA: &str = "chinwag.pqc-peer-kem.v1";
 const REFUSED: &str = "pqc_peer_kem_refused";
+const MAX_DESCRIPTOR_BYTES: usize = 8192;
 type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Serialize, Deserialize)]
@@ -52,7 +53,7 @@ impl Descriptor {
         roster: &VerifiedOfflineRoster,
         peer: EndpointId,
         now: u64,
-    ) -> Result<KemPublicKey> {
+    ) -> Result<(KemPublicKey, [u8; 32])> {
         if self.schema != SCHEMA
             || self.endpoint_id != peer.to_string()
             || self.roster_epoch != roster.roster_epoch
@@ -65,18 +66,16 @@ impl Descriptor {
         let signature =
             MlDsa65Signature::from_b64url(&self.signature_mldsa65_b64u).map_err(|_| REFUSED)?;
         let payload = self.payload()?;
-        if !roster
+        let signer = roster
             .active_keys_for(&self.seat, BUS_SIGNING_ROLE)
-            .iter()
-            .any(|key| {
+            .into_iter()
+            .find(|key| {
                 !roster.revoked_ids.contains(&key.key_id)
                     && self.issued_unix >= key.not_before_unix
                     && self.expires_unix <= key.not_after_unix
                     && key.pubkey.verify_raw(&payload, &signature).is_ok()
             })
-        {
-            return Err(REFUSED);
-        }
+            .ok_or(REFUSED)?;
         let suite = match self.kem_suite.as_str() {
             "xwing-0x647a" => HpkeKemSuite::XWing,
             "ml-kem-768" => HpkeKemSuite::MlKem768,
@@ -85,7 +84,8 @@ impl Descriptor {
         let bytes = URL_SAFE_NO_PAD
             .decode(&self.kem_pubkey_b64u)
             .map_err(|_| REFUSED)?;
-        KemPublicKey::from_bytes(suite, &bytes).map_err(|_| REFUSED)
+        let key = KemPublicKey::from_bytes(suite, &bytes).map_err(|_| REFUSED)?;
+        Ok((key, signer.key_id))
     }
 }
 
@@ -124,14 +124,14 @@ fn directory(path: &Path) -> Result<File> {
     Ok(dir)
 }
 
-pub fn publish_peer_kem_descriptor(
-    root: &Path,
+/// Signs a descriptor for this endpoint, checks it as a receiver would, and returns its JSON.
+pub fn build_signed_peer_kem_descriptor_json(
     roster: &VerifiedOfflineRoster,
     endpoint: EndpointId,
     seed: &MlDsa65Seed,
     key: &KemPublicKey,
     now: u64,
-) -> Result<()> {
+) -> Result<String> {
     let signer = active_bus_signer(roster, seed, now)?;
     let mut descriptor = Descriptor {
         schema: SCHEMA.into(),
@@ -153,6 +153,44 @@ pub fn publish_peer_kem_descriptor(
         .map_err(|_| REFUSED)?
         .to_b64url();
     descriptor.verify(roster, endpoint, now)?;
+    serde_json::to_string(&descriptor).map_err(|_| REFUSED)
+}
+
+/// Verifies descriptor bytes from any untrusted source. Returns the key and its `expires_unix`.
+pub fn verify_peer_kem_descriptor_bytes(
+    bytes: &[u8],
+    roster: &VerifiedOfflineRoster,
+    expected_endpoint_id: EndpointId,
+    now_unix: u64,
+) -> Result<(KemPublicKey, u64)> {
+    verify_descriptor_and_signer(bytes, roster, expected_endpoint_id, now_unix)
+        .map(|(key, expires, _)| (key, expires))
+}
+
+/// Also returns the roster key ID that signed the descriptor.
+pub(crate) fn verify_descriptor_and_signer(
+    bytes: &[u8],
+    roster: &VerifiedOfflineRoster,
+    peer: EndpointId,
+    now: u64,
+) -> Result<(KemPublicKey, u64, [u8; 32])> {
+    if bytes.len() > MAX_DESCRIPTOR_BYTES {
+        return Err(REFUSED);
+    }
+    let descriptor: Descriptor = serde_json::from_slice(bytes).map_err(|_| REFUSED)?;
+    let (key, signer) = descriptor.verify(roster, peer, now)?;
+    Ok((key, descriptor.expires_unix, signer))
+}
+
+pub fn publish_peer_kem_descriptor(
+    root: &Path,
+    roster: &VerifiedOfflineRoster,
+    endpoint: EndpointId,
+    seed: &MlDsa65Seed,
+    key: &KemPublicKey,
+    now: u64,
+) -> Result<()> {
+    let descriptor = build_signed_peer_kem_descriptor_json(roster, endpoint, seed, key, now)?;
     let path = root.join(LOCAL_DESCRIPTOR);
     let dir = directory(path.parent().ok_or(REFUSED)?)?;
     let name = path.file_name().and_then(|s| s.to_str()).ok_or(REFUSED)?;
@@ -163,8 +201,8 @@ pub fn publish_peer_kem_descriptor(
         .map_err(|_| REFUSED)?
         .ok_or(REFUSED)?;
     let result = (|| {
-        serde_json::to_writer(&file, &descriptor).map_err(|_| REFUSED)?;
-        file.write_all(b"\n")
+        file.write_all(descriptor.as_bytes())
+            .and_then(|_| file.write_all(b"\n"))
             .and_then(|_| file.sync_all())
             .map_err(|_| REFUSED)?;
         renameat(&dir, tmp.as_str(), &dir, name).map_err(|_| REFUSED)?;
@@ -201,14 +239,10 @@ pub(crate) fn load_optional(
         return Ok(None);
     };
     let mut bytes = Vec::new();
-    file.take(8193)
+    file.take(MAX_DESCRIPTOR_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| REFUSED)?;
-    if bytes.len() > 8192 {
-        return Err(REFUSED);
-    }
-    let descriptor: Descriptor = serde_json::from_slice(&bytes).map_err(|_| REFUSED)?;
-    descriptor.verify(roster, peer, now).map(Some)
+    verify_peer_kem_descriptor_bytes(&bytes, roster, peer, now).map(|(key, _)| Some(key))
 }
 
 /// Separate processes (including wait and send) can share the same K1. Reserve a dense

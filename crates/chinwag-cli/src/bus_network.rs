@@ -6,8 +6,9 @@ use crate::bus_pqc_ingress::BusSecurityPolicy;
 use chinwag_swarm::transport_pqc::BLIND_PQC_V3_ALPN;
 use chinwag_swarm::{
     relay_policy::RelayPolicy,
-    room::RoomClient,
-    room_binding::{DaemonPairConfig, DaemonPeerGate},
+    room::{RoomClient, v2::RoomClientV2},
+    room_binding::{DaemonPairConfig, DaemonPeerGate, RoomPqcConfig},
+    room_wire::v2::room_key_id,
 };
 use iroh::{
     EndpointAddr, EndpointId, TransportAddr,
@@ -21,10 +22,17 @@ fn same_endpoint(left: EndpointId, right: EndpointId) -> bool {
     bool::from(left.as_bytes().ct_eq(right.as_bytes()))
 }
 
+/// A selection uses one room version. The v2 keys come from the verified roster.
+#[derive(Clone)]
+enum RoomAuth {
+    V1(EndpointId),
+    V2(Box<RoomPqcConfig>),
+}
+
 #[derive(Clone)]
 pub struct NetworkSelection {
     origin: String,
-    coordinator: EndpointId,
+    room: RoomAuth,
     peer: EndpointId,
     policy: Arc<RelayPolicy>,
     relay_only: bool,
@@ -53,13 +61,65 @@ impl NetworkSelection {
         generation: u64,
         relay_only: bool,
     ) -> Result<Self, NetworkUnavailable> {
-        let coordinator = coordinator.parse().map_err(|_| NetworkUnavailable)?;
+        let coordinator: EndpointId = coordinator.parse().map_err(|_| NetworkUnavailable)?;
+        if peer
+            .parse()
+            .is_ok_and(|peer| same_endpoint(coordinator, peer))
+        {
+            return Err(NetworkUnavailable);
+        }
+        Self::with_room(
+            origin,
+            RoomAuth::V1(coordinator),
+            peer,
+            relay_origin,
+            expected_relay_origin,
+            configuration,
+            generation,
+            relay_only,
+        )
+    }
+
+    /// Room discovery v2. No Ed25519 coordinator key is involved.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new_v2(
+        origin: String,
+        keys: RoomPqcConfig,
+        peer: &str,
+        relay_origin: &str,
+        expected_relay_origin: &str,
+        configuration: String,
+        generation: u64,
+        relay_only: bool,
+    ) -> Result<Self, NetworkUnavailable> {
+        Self::with_room(
+            origin,
+            RoomAuth::V2(Box::new(keys)),
+            peer,
+            relay_origin,
+            expected_relay_origin,
+            configuration,
+            generation,
+            relay_only,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_room(
+        origin: String,
+        room: RoomAuth,
+        peer: &str,
+        relay_origin: &str,
+        expected_relay_origin: &str,
+        configuration: String,
+        generation: u64,
+        relay_only: bool,
+    ) -> Result<Self, NetworkUnavailable> {
         let peer = peer.parse().map_err(|_| NetworkUnavailable)?;
         let policy = Arc::new(
             RelayPolicy::from_local_manifest(Some(relay_origin), Some(expected_relay_origin))
                 .map_err(|_| NetworkUnavailable)?,
         );
-        RoomClient::new(&origin, coordinator, policy.clone()).map_err(|_| NetworkUnavailable)?;
         if origin.len() > 2048
             || configuration.is_empty()
             || configuration.len() > 128
@@ -68,19 +128,33 @@ impl NetworkSelection {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
             || generation == 0
             || generation > 9_007_199_254_740_991
-            || same_endpoint(coordinator, peer)
         {
             return Err(NetworkUnavailable);
         }
-        Ok(Self {
+        let selection = Self {
             origin,
-            coordinator,
+            room,
             peer,
             policy,
             relay_only,
             configuration,
             generation,
-        })
+        };
+        match selection.room {
+            RoomAuth::V1(_) => selection.client().map(|_| ())?,
+            RoomAuth::V2(_) => selection.client_v2().map(|_| ())?,
+        }
+        Ok(selection)
+    }
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+    /// `Some` only when this selection uses room discovery v2.
+    pub fn room_pqc(&self) -> Option<&RoomPqcConfig> {
+        match &self.room {
+            RoomAuth::V1(_) => None,
+            RoomAuth::V2(keys) => Some(keys),
+        }
     }
     pub fn relay_only(&self) -> bool {
         self.relay_only
@@ -95,9 +169,20 @@ impl NetworkSelection {
         self.generation
     }
     pub fn posture(&self, gate: &DaemonPeerGate) -> serde_json::Value {
+        let (version, pin, coordinator_key_id, peer_pqc_key_id) = match &self.room {
+            RoomAuth::V1(pin) => ("v1-ed25519", Some(pin.to_string()), None, None),
+            RoomAuth::V2(keys) => (
+                "v2-mldsa65",
+                None,
+                Some(room_key_id(&keys.coordinator)),
+                Some(hex::encode(keys.peer.key_id())),
+            ),
+        };
         serde_json::json!({
+            "room_auth_version": version, "coordinator_key_id": coordinator_key_id,
+            "peer_pqc_key_id": peer_pqc_key_id,
             "mode": if self.relay_only { "SELECTED_RELAY_ONLY" } else { "SELECTED_RELAY_OR_DIRECT" },
-            "coordinator_origin": self.origin, "coordinator_pin": self.coordinator.to_string(),
+            "coordinator_origin": self.origin, "coordinator_pin": pin,
             "local_endpoint_id": gate.configuration().local_endpoint_id().to_string(),
             "peer_endpoint_id": self.peer.to_string(), "relay_only": self.relay_only,
             "selected_relay_origin": self.policy.relay_url().map(ToString::to_string),
@@ -108,25 +193,44 @@ impl NetworkSelection {
             "task_deadline_renewal": false, "automatic_original_retry": false,
         })
     }
-    pub fn policy(&self) -> &RelayPolicy {
+    pub fn policy(&self) -> &Arc<RelayPolicy> {
         &self.policy
     }
     pub fn client(&self) -> Result<RoomClient, NetworkUnavailable> {
-        RoomClient::new(&self.origin, self.coordinator, self.policy.clone())
+        let RoomAuth::V1(coordinator) = self.room else {
+            return Err(NetworkUnavailable);
+        };
+        RoomClient::new(&self.origin, coordinator, self.policy.clone())
+            .map_err(|_| NetworkUnavailable)
+    }
+    pub fn client_v2(&self) -> Result<RoomClientV2, NetworkUnavailable> {
+        let keys = self.room_pqc().ok_or(NetworkUnavailable)?;
+        RoomClientV2::new(&self.origin, keys.coordinator.clone(), self.policy.clone())
             .map_err(|_| NetworkUnavailable)
     }
     pub fn pending_gate(
         &self,
         actual_local: EndpointId,
     ) -> Result<DaemonPeerGate, NetworkUnavailable> {
-        let config = DaemonPairConfig::try_new(
-            self.configuration.clone(),
-            self.generation,
-            actual_local,
-            self.peer,
-            self.coordinator,
-            self.policy.clone(),
-        )
+        let (configuration, policy) = (self.configuration.clone(), self.policy.clone());
+        let config = match &self.room {
+            RoomAuth::V1(coordinator) => DaemonPairConfig::try_new(
+                configuration,
+                self.generation,
+                actual_local,
+                self.peer,
+                *coordinator,
+                policy,
+            ),
+            RoomAuth::V2(keys) => DaemonPairConfig::try_new_v2(
+                configuration,
+                self.generation,
+                actual_local,
+                self.peer,
+                (**keys).clone(),
+                policy,
+            ),
+        }
         .map_err(|_| NetworkUnavailable)?;
         Ok(DaemonPeerGate::pending(config))
     }

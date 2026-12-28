@@ -5,14 +5,19 @@
 use crate::{
     identity::Identity,
     relay_policy::RelayPolicy,
-    room_wire::{self, Advertisement, Receipt, ValidatedRoomMessage},
+    room_wire::{
+        self, Advertisement, Receipt, ValidatedRoomMessage,
+        v2::{AdvertisementV2, ReceiptV2},
+    },
 };
+use chinwag_pqc::mldsa::{MlDsa65PublicKey, MlDsa65Seed, MlDsa65Signature};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, SecretKey, Signature,
     endpoint::{AfterHandshakeOutcome, BeforeConnectOutcome, Connection, EndpointHooks},
 };
 use std::{
     collections::BTreeMap,
+    net::SocketAddr,
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
@@ -42,6 +47,8 @@ pub enum BindingError {
     Expired,
     Revoked,
     Time,
+    #[error("the room peer KEM descriptor was refused ({0})")]
+    PeerKem(&'static str),
 }
 
 fn same_endpoint(left: EndpointId, right: EndpointId) -> bool {
@@ -96,6 +103,57 @@ impl RoomSigner for DaemonRoomIdentity {
     }
 }
 
+/// The daemon's ML-DSA-65 room actor joined to its bound carrier endpoint. Like the v1 signers,
+/// it signs only messages that the room codec has validated.
+pub struct DaemonRoomIdentityV2<'a> {
+    seed: &'a MlDsa65Seed,
+    public: MlDsa65PublicKey,
+    endpoint: EndpointId,
+}
+impl<'a> DaemonRoomIdentityV2<'a> {
+    pub fn new(seed: &'a MlDsa65Seed, endpoint: EndpointId) -> Self {
+        Self {
+            seed,
+            public: seed.verifying_key(),
+            endpoint,
+        }
+    }
+    pub fn endpoint_id(&self) -> EndpointId {
+        self.endpoint
+    }
+    pub fn public_key(&self) -> &MlDsa65PublicKey {
+        &self.public
+    }
+    pub(crate) fn sign_validated_room_message(
+        &self,
+        message: &ValidatedRoomMessage<'_>,
+    ) -> Result<MlDsa65Signature, BindingError> {
+        self.seed
+            .sign_raw(message.bytes())
+            .map_err(|_| BindingError::Configuration)
+    }
+}
+
+/// Independently selected ML-DSA-65 keys for room discovery v2.
+#[derive(Clone)]
+pub struct RoomPqcConfig {
+    pub coordinator: MlDsa65PublicKey,
+    pub local: MlDsa65PublicKey,
+    pub peer: MlDsa65PublicKey,
+}
+
+/// A gate accepts records of exactly one room version, chosen at construction.
+#[derive(Clone)]
+enum RoomPins {
+    V1(EndpointId),
+    V2(Box<RoomPqcConfig>),
+}
+
+/// Checks a peer's opaque KEM descriptor against the local roster before admission.
+/// Arguments are the peer endpoint, the exact signed JSON and the current Unix time.
+pub type PeerKemValidator<'a> =
+    dyn Fn(EndpointId, &str, u64) -> Result<(), &'static str> + Send + Sync + 'a;
+
 /// Selected configuration data only. Parsing pins or matching relay strings
 /// never installs a peer. ROOT's selected-config loader owns its provenance.
 #[derive(Clone)]
@@ -104,7 +162,7 @@ pub struct DaemonPairConfig {
     generation: u64,
     local: EndpointId,
     peer: EndpointId,
-    coordinator: EndpointId,
+    pins: RoomPins,
     policy: Arc<RelayPolicy>,
 }
 impl DaemonPairConfig {
@@ -116,6 +174,40 @@ impl DaemonPairConfig {
         coordinator: EndpointId,
         policy: Arc<RelayPolicy>,
     ) -> Result<Self, BindingError> {
+        if same_endpoint(local, coordinator) || same_endpoint(peer, coordinator) {
+            return Err(BindingError::Configuration);
+        }
+        let pins = RoomPins::V1(coordinator);
+        Self::with_pins(configuration_id, generation, local, peer, pins, policy)
+    }
+
+    /// Room discovery v2. All three ML-DSA-65 keys must differ.
+    pub fn try_new_v2(
+        configuration_id: String,
+        generation: u64,
+        local: EndpointId,
+        peer: EndpointId,
+        keys: RoomPqcConfig,
+        policy: Arc<RelayPolicy>,
+    ) -> Result<Self, BindingError> {
+        if keys.local == keys.peer
+            || keys.local == keys.coordinator
+            || keys.peer == keys.coordinator
+        {
+            return Err(BindingError::Configuration);
+        }
+        let pins = RoomPins::V2(Box::new(keys));
+        Self::with_pins(configuration_id, generation, local, peer, pins, policy)
+    }
+
+    fn with_pins(
+        configuration_id: String,
+        generation: u64,
+        local: EndpointId,
+        peer: EndpointId,
+        pins: RoomPins,
+        policy: Arc<RelayPolicy>,
+    ) -> Result<Self, BindingError> {
         if configuration_id.is_empty()
             || configuration_id.len() > 128
             || !configuration_id
@@ -124,8 +216,6 @@ impl DaemonPairConfig {
             || generation == 0
             || generation > 9_007_199_254_740_991
             || same_endpoint(local, peer)
-            || same_endpoint(local, coordinator)
-            || same_endpoint(peer, coordinator)
             || policy.relay_mode().is_err()
         {
             return Err(BindingError::Configuration);
@@ -135,7 +225,7 @@ impl DaemonPairConfig {
             generation,
             local,
             peer,
-            coordinator,
+            pins,
             policy,
         })
     }
@@ -151,8 +241,22 @@ impl DaemonPairConfig {
     pub fn peer_endpoint_id(&self) -> EndpointId {
         self.peer
     }
-    pub fn coordinator_endpoint_id(&self) -> EndpointId {
-        self.coordinator
+    /// The v1 Ed25519 coordinator pin. A v2 configuration has none.
+    pub fn coordinator_endpoint_id(&self) -> Option<EndpointId> {
+        match &self.pins {
+            RoomPins::V1(coordinator) => Some(*coordinator),
+            RoomPins::V2(_) => None,
+        }
+    }
+    pub fn room_pqc(&self) -> Option<&RoomPqcConfig> {
+        match &self.pins {
+            RoomPins::V1(_) => None,
+            RoomPins::V2(keys) => Some(keys),
+        }
+    }
+    fn coordinator_v1(&self) -> Result<EndpointId, BindingError> {
+        self.coordinator_endpoint_id()
+            .ok_or(BindingError::Configuration)
     }
     pub fn relay_policy(&self) -> &RelayPolicy {
         &self.policy
@@ -171,9 +275,55 @@ impl Clock for SystemClock {
         ))
     }
 }
+enum Evidence {
+    V1(Box<(Advertisement, Receipt)>),
+    V2 { pqc_peer_kem_json: String },
+}
+/// One advertisement whose signature and matching storage receipt were both verified.
+pub struct PresenceRecord {
+    pub actor_id: String,
+    pub node_id: String,
+    pub session_id: String,
+    pub challenge_nonce: String,
+    pub revision: u64,
+    pub expiry_unix: u64,
+    pub direct_addresses: Vec<String>,
+    /// Taken from the verified storage receipt.
+    pub advertisement_sha256: String,
+    evidence: Evidence,
+}
+impl PresenceRecord {
+    fn v1(ad: Advertisement, receipt: Receipt) -> Self {
+        Self {
+            actor_id: ad.actor_id.clone(),
+            node_id: ad.node_id.clone(),
+            session_id: ad.session_id.clone(),
+            challenge_nonce: ad.challenge_nonce.clone(),
+            revision: ad.revision,
+            expiry_unix: ad.expiry_unix,
+            direct_addresses: ad.direct_addresses.clone(),
+            advertisement_sha256: receipt.advertisement_sha256.clone(),
+            evidence: Evidence::V1(Box::new((ad, receipt))),
+        }
+    }
+    fn v2(ad: AdvertisementV2, receipt: ReceiptV2) -> Self {
+        Self {
+            actor_id: ad.actor_id,
+            node_id: ad.node_id,
+            session_id: ad.session_id,
+            challenge_nonce: ad.challenge_nonce,
+            revision: ad.revision,
+            expiry_unix: ad.expiry_unix,
+            direct_addresses: ad.direct_addresses,
+            advertisement_sha256: receipt.advertisement_sha256,
+            evidence: Evidence::V2 {
+                pqc_peer_kem_json: ad.pqc_peer_kem_json,
+            },
+        }
+    }
+}
 struct OwnJoin {
-    advertisement: Advertisement,
-    receipt: Receipt,
+    advertisement: PresenceRecord,
     session: String,
     origin: String,
     deadline: Instant,
@@ -185,7 +335,7 @@ pub(crate) struct OwnRenewal {
     previous: Arc<OwnJoin>,
 }
 impl OwnRenewal {
-    pub(crate) fn advertisement(&self) -> &Advertisement {
+    pub(crate) fn advertisement(&self) -> &PresenceRecord {
         &self.previous.advertisement
     }
     pub(crate) fn next_revision(&self) -> Result<u64, BindingError> {
@@ -199,8 +349,7 @@ impl OwnRenewal {
 }
 struct PeerJoin {
     advances_revision: bool,
-    advertisement: Advertisement,
-    receipt: Receipt,
+    advertisement: PresenceRecord,
     address: EndpointAddr,
     deadline: Instant,
     generation: u64,
@@ -342,30 +491,8 @@ impl DaemonPeerGate {
         policy: &RelayPolicy,
         origin: &str,
     ) -> Result<DaemonRoomOwner, BindingError> {
-        let config = &self.shared.config;
-        if !same_endpoint(actual, config.local)
-            || !same_endpoint(coordinator, config.coordinator)
-            || policy != &*config.policy
-            || origin.is_empty()
-        {
-            return Err(BindingError::Configuration);
-        }
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .map_err(|_| BindingError::Revoked)?;
-        if state.started || state.closed || state.active_owner {
-            return Err(BindingError::Revoked);
-        }
-        state.started = true;
-        state.active_owner = true;
-        Ok(DaemonRoomOwner {
-            gate: self.clone(),
-            origin: origin.into(),
-            suspended_for_reconnect: false,
-            first_peer_cutoff: None,
-        })
+        self.check_coordinator_v1(coordinator)?;
+        self.claim_owner(actual, policy, origin, false)
     }
     /// Reopen an already-started, non-revoked gate after a transient room
     /// transport disconnect (`code 1000` / DO hibernation / EOF) whose previous
@@ -379,12 +506,44 @@ impl DaemonPeerGate {
         policy: &RelayPolicy,
         origin: &str,
     ) -> Result<DaemonRoomOwner, BindingError> {
-        let config = &self.shared.config;
-        if !same_endpoint(actual, config.local)
-            || !same_endpoint(coordinator, config.coordinator)
-            || policy != &*config.policy
-            || origin.is_empty()
+        self.check_coordinator_v1(coordinator)?;
+        self.claim_owner(actual, policy, origin, true)
+    }
+    /// The v2 counterpart of [`Self::begin_owner`] and [`Self::reopen_owner`].
+    pub(crate) fn owner_v2(
+        &self,
+        actual: EndpointId,
+        coordinator: &MlDsa65PublicKey,
+        policy: &RelayPolicy,
+        origin: &str,
+        reopen: bool,
+    ) -> Result<DaemonRoomOwner, BindingError> {
+        if self
+            .shared
+            .config
+            .room_pqc()
+            .is_none_or(|keys| &keys.coordinator != coordinator)
         {
+            return Err(BindingError::Configuration);
+        }
+        self.claim_owner(actual, policy, origin, reopen)
+    }
+    fn check_coordinator_v1(&self, coordinator: EndpointId) -> Result<(), BindingError> {
+        if same_endpoint(coordinator, self.shared.config.coordinator_v1()?) {
+            Ok(())
+        } else {
+            Err(BindingError::Configuration)
+        }
+    }
+    fn claim_owner(
+        &self,
+        actual: EndpointId,
+        policy: &RelayPolicy,
+        origin: &str,
+        reopen: bool,
+    ) -> Result<DaemonRoomOwner, BindingError> {
+        let config = &self.shared.config;
+        if !same_endpoint(actual, config.local) || policy != &*config.policy || origin.is_empty() {
             return Err(BindingError::Configuration);
         }
         let mut state = self
@@ -392,9 +551,15 @@ impl DaemonPeerGate {
             .state
             .lock()
             .map_err(|_| BindingError::Revoked)?;
-        if !state.started || state.closed || state.active_owner || !state.reconnect_armed {
+        // Only a started gate whose last owner suspended itself may be reopened.
+        if state.closed
+            || state.active_owner
+            || state.started != reopen
+            || (reopen && !state.reconnect_armed)
+        {
             return Err(BindingError::Revoked);
         }
+        state.started = true;
         state.reconnect_armed = false;
         state.active_owner = true;
         Ok(DaemonRoomOwner {
@@ -458,11 +623,19 @@ impl VerifiedDaemonPeer {
         self.peer.advances_revision
     }
 
-    pub fn peer_advertisement(&self) -> &Advertisement {
+    pub fn peer_advertisement(&self) -> &PresenceRecord {
         &self.peer.advertisement
     }
-    pub fn peer_storage_receipt(&self) -> &Receipt {
-        &self.peer.receipt
+    /// The same record, read for its receipt-bound `advertisement_sha256`.
+    pub fn peer_storage_receipt(&self) -> &PresenceRecord {
+        &self.peer.advertisement
+    }
+    /// The KEM descriptor accepted by the validator for this update. `None` for a v1 room.
+    pub fn pqc_peer_kem_json(&self) -> Option<&str> {
+        match &self.peer.advertisement.evidence {
+            Evidence::V1(_) => None,
+            Evidence::V2 { pqc_peer_kem_json } => Some(pqc_peer_kem_json),
+        }
     }
     pub fn revalidate_for(&self, actual: EndpointId) -> Result<EndpointAddr, BindingError> {
         self.with_current(Some(actual), |_, _, peer| peer.address.clone())
@@ -501,10 +674,12 @@ impl VerifiedDaemonPeer {
     pub fn configuration_generation(&self) -> Result<u64, BindingError> {
         self.with_current(None, |shared, _, _| shared.config.generation)
     }
+    /// Original v1 records. A v2 room has no v1 evidence and returns `Configuration`.
     pub fn own_advertisement_and_receipt(&self) -> Result<(Advertisement, Receipt), BindingError> {
-        self.with_current(None, |_, own, _| {
-            (own.advertisement.clone(), own.receipt.clone())
-        })
+        self.with_current(None, |_, own, _| match &own.advertisement.evidence {
+            Evidence::V1(records) => Ok((**records).clone()),
+            Evidence::V2 { .. } => Err(BindingError::Configuration),
+        })?
     }
     pub fn control_plane_origin(&self) -> Result<String, BindingError> {
         self.with_current(None, |_, own, _| own.origin.clone())
@@ -666,12 +841,57 @@ impl DaemonRoomOwner {
         advertisement: Advertisement,
         receipt: Receipt,
     ) -> Result<(), BindingError> {
+        let record = self.verified_own_v1(advertisement, receipt)?;
+        self.install_renewal(ticket, record)
+    }
+    pub(crate) fn commit_renewal_v2(
+        &mut self,
+        ticket: OwnRenewal,
+        advertisement: AdvertisementV2,
+        receipt: ReceiptV2,
+    ) -> Result<(), BindingError> {
+        let record = self.verified_own_v2(advertisement, receipt)?;
+        self.install_renewal(ticket, record)
+    }
+    fn verified_own_v1(
+        &self,
+        advertisement: Advertisement,
+        receipt: Receipt,
+    ) -> Result<PresenceRecord, BindingError> {
         let config = &self.gate.shared.config;
-        let (now, instant) = self.gate.shared.clock.now()?;
+        let (now, _) = self.gate.shared.clock.now()?;
         room_wire::verify_daemon_advertisement(&advertisement, config.local, now, &config.policy)
             .map_err(|_| BindingError::Receipt)?;
-        room_wire::verify_receipt(&receipt, config.coordinator, &advertisement)
+        room_wire::verify_receipt(&receipt, config.coordinator_v1()?, &advertisement)
             .map_err(|_| BindingError::Receipt)?;
+        Ok(PresenceRecord::v1(advertisement, receipt))
+    }
+    fn verified_own_v2(
+        &self,
+        advertisement: AdvertisementV2,
+        receipt: ReceiptV2,
+    ) -> Result<PresenceRecord, BindingError> {
+        let config = &self.gate.shared.config;
+        let keys = config.room_pqc().ok_or(BindingError::Configuration)?;
+        let (now, _) = self.gate.shared.clock.now()?;
+        room_wire::v2::verify_advertisement(
+            &advertisement,
+            &keys.local,
+            config.local,
+            now,
+            &config.policy,
+        )
+        .map_err(|_| BindingError::Receipt)?;
+        room_wire::v2::verify_receipt(&receipt, &keys.coordinator, &advertisement, &config.policy)
+            .map_err(|_| BindingError::Receipt)?;
+        Ok(PresenceRecord::v2(advertisement, receipt))
+    }
+    fn install_renewal(
+        &mut self,
+        ticket: OwnRenewal,
+        advertisement: PresenceRecord,
+    ) -> Result<(), BindingError> {
+        let (now, instant) = self.gate.shared.clock.now()?;
         let old = ticket.advertisement();
         if advertisement.revision != ticket.next_revision()?
             || advertisement.actor_id != old.actor_id
@@ -727,7 +947,6 @@ impl DaemonRoomOwner {
         state.own_nonces.push(advertisement.challenge_nonce.clone());
         state.own = Some(Arc::new(OwnJoin {
             advertisement,
-            receipt,
             session: ticket.previous.session.clone(),
             origin: ticket.previous.origin.clone(),
             deadline: expires,
@@ -792,12 +1011,24 @@ impl DaemonRoomOwner {
         receipt: Receipt,
         session: &str,
     ) -> Result<(), BindingError> {
-        let config = &self.gate.shared.config;
+        let record = self.verified_own_v1(advertisement, receipt)?;
+        self.install_own(record, session)
+    }
+    pub(crate) fn bind_own_v2(
+        &mut self,
+        advertisement: AdvertisementV2,
+        receipt: ReceiptV2,
+        session: &str,
+    ) -> Result<(), BindingError> {
+        let record = self.verified_own_v2(advertisement, receipt)?;
+        self.install_own(record, session)
+    }
+    fn install_own(
+        &mut self,
+        advertisement: PresenceRecord,
+        session: &str,
+    ) -> Result<(), BindingError> {
         let (now, instant) = self.gate.shared.clock.now()?;
-        room_wire::verify_daemon_advertisement(&advertisement, config.local, now, &config.policy)
-            .map_err(|_| BindingError::Receipt)?;
-        room_wire::verify_receipt(&receipt, config.coordinator, &advertisement)
-            .map_err(|_| BindingError::Receipt)?;
         if advertisement.session_id != session {
             return Err(BindingError::Receipt);
         }
@@ -838,7 +1069,6 @@ impl DaemonRoomOwner {
         self.first_peer_cutoff = Some((advertisement.expiry_unix, expires));
         state.own = Some(Arc::new(OwnJoin {
             advertisement,
-            receipt,
             session: session.into(),
             origin: self.origin.clone(),
             deadline: expires,
@@ -866,12 +1096,51 @@ impl DaemonRoomOwner {
         receipt: &Receipt,
     ) -> Result<(), BindingError> {
         let config = &self.gate.shared.config;
-        let (now, instant) = self.gate.shared.clock.now()?;
+        let (now, _) = self.gate.shared.clock.now()?;
         let addresses =
             room_wire::verify_daemon_advertisement(advertisement, config.peer, now, &config.policy)
                 .map_err(|_| BindingError::Receipt)?;
-        room_wire::verify_receipt(receipt, config.coordinator, advertisement)
+        room_wire::verify_receipt(receipt, config.coordinator_v1()?, advertisement)
             .map_err(|_| BindingError::Receipt)?;
+        let record = PresenceRecord::v1(advertisement.clone(), receipt.clone());
+        self.install_peer(record, addresses, |_| Ok(())).map(|_| ())
+    }
+    /// Admits a v2 peer. The validator is the last check before admission, so it sees only a
+    /// fresh, correctly signed, non-replayed update, and its refusal leaves the gate unchanged.
+    pub(crate) fn bind_peer_v2(
+        &mut self,
+        advertisement: AdvertisementV2,
+        receipt: ReceiptV2,
+        validate_kem: &PeerKemValidator<'_>,
+    ) -> Result<EndpointAddr, BindingError> {
+        let config = &self.gate.shared.config;
+        let keys = config.room_pqc().ok_or(BindingError::Configuration)?;
+        let peer = config.peer;
+        let (now, _) = self.gate.shared.clock.now()?;
+        room_wire::v2::verify_receipt(&receipt, &keys.coordinator, &advertisement, &config.policy)
+            .map_err(|_| BindingError::Receipt)?;
+        let addresses = room_wire::v2::verify_advertisement(
+            &advertisement,
+            &keys.peer,
+            peer,
+            now,
+            &config.policy,
+        )
+        .map_err(|_| BindingError::Receipt)?;
+        let kem = advertisement.pqc_peer_kem_json.clone();
+        let record = PresenceRecord::v2(advertisement, receipt);
+        self.install_peer(record, addresses, |now| {
+            validate_kem(peer, &kem, now).map_err(BindingError::PeerKem)
+        })
+    }
+    fn install_peer(
+        &mut self,
+        advertisement: PresenceRecord,
+        addresses: Vec<SocketAddr>,
+        validate: impl FnOnce(u64) -> Result<(), BindingError>,
+    ) -> Result<EndpointAddr, BindingError> {
+        let config = &self.gate.shared.config;
+        let (now, instant) = self.gate.shared.clock.now()?;
         let address = config
             .policy
             .attach_verified_peer(
@@ -909,7 +1178,7 @@ impl DaemonRoomOwner {
                         lease
                             .advertisement_sha256
                             .as_bytes()
-                            .ct_eq(receipt.advertisement_sha256.as_bytes()),
+                            .ct_eq(advertisement.advertisement_sha256.as_bytes()),
                     );
                     if lease.session_id == advertisement.session_id
                         && lease.revision == previous
@@ -937,30 +1206,31 @@ impl DaemonRoomOwner {
         } else if state.seen_peer_sessions.len() >= MAX_OWN_PRESENCE_NONCES {
             return Err(BindingError::Replay);
         }
+        let generation = state
+            .generation
+            .checked_add(1)
+            .ok_or(BindingError::Revoked)?;
+        validate(now)?;
         state.active_peer_session = Some(advertisement.session_id.clone());
         state.last_peer_lease = Some(RetainedPeerLease {
             session_id: advertisement.session_id.clone(),
             revision: advertisement.revision,
-            advertisement_sha256: receipt.advertisement_sha256.clone(),
+            advertisement_sha256: advertisement.advertisement_sha256.clone(),
             expiry_unix: advertisement.expiry_unix,
             deadline: effective_deadline,
         });
         state
             .seen_peer_sessions
             .insert(advertisement.session_id.clone(), advertisement.revision);
-        state.generation = state
-            .generation
-            .checked_add(1)
-            .ok_or(BindingError::Revoked)?;
+        state.generation = generation;
         state.peer = Some(Arc::new(PeerJoin {
             advances_revision,
-            advertisement: advertisement.clone(),
-            receipt: receipt.clone(),
-            address,
+            advertisement,
+            address: address.clone(),
             deadline: effective_deadline,
-            generation: state.generation,
+            generation,
         }));
-        Ok(())
+        Ok(address)
     }
 }
 impl Drop for DaemonRoomOwner {

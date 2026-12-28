@@ -9,7 +9,7 @@ use crate::{
         BindingError, DaemonPeerGate, DaemonRoomIdentity, DaemonRoomOwner, RoomSigner,
         VerifiedDaemonPeer,
     },
-    room_wire::{self, Advertisement, Challenge, Receipt},
+    room_wire::{self, Advertisement, Challenge, Receipt, v2 as v2_wire},
 };
 use chinwag_claim::{
     MAX_JSON_BYTES,
@@ -32,6 +32,8 @@ use std::{
 use subtle::ConstantTimeEq;
 use tokio::{net::TcpStream, time::timeout};
 use tokio_websockets::{ClientBuilder, Connector, Limits, MaybeTlsStream, WebSocketStream};
+
+pub mod v2;
 
 const LIMIT: usize = 4096;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -94,6 +96,8 @@ pub enum Error {
     Replay,
     #[error("the peer advertisement has expired")]
     Expired,
+    #[error("the local PQC room identity was refused ({0})")]
+    LocalPqc(&'static str),
     #[error(transparent)]
     Wire(#[from] room_wire::Error),
     #[error(transparent)]
@@ -200,7 +204,11 @@ fn ray(headers: &http::HeaderMap) -> Result<String, Error> {
 }
 
 fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
-    if bytes.len() > LIMIT {
+    parse_bounded(bytes, LIMIT)
+}
+
+fn parse_bounded<T: DeserializeOwned>(bytes: &[u8], limit: usize) -> Result<T, Error> {
+    if bytes.len() > limit {
         return Err(Error::Size);
     }
     serde_json::from_slice(bytes).map_err(|_| Error::Malformed)
@@ -229,10 +237,12 @@ fn http_response_error(
     // Map only known operations to fixed labels. Never format the path or the
     // upstream error, which can carry URLs, headers or response contents.
     let phase = match (path, reading_body) {
-        ("/room/genesis/challenge", false) => "challenge_response_headers",
-        ("/room/genesis/challenge", true) => "challenge_response_body",
-        ("/room/genesis/peer", false) => "peer_store_response_headers",
-        ("/room/genesis/peer", true) => "peer_store_response_body",
+        ("/room/genesis/challenge" | v2_wire::PATH_CHALLENGE_V2, false) => {
+            "challenge_response_headers"
+        }
+        ("/room/genesis/challenge" | v2_wire::PATH_CHALLENGE_V2, true) => "challenge_response_body",
+        ("/room/genesis/peer" | v2_wire::PATH_PEER_V2, false) => "peer_store_response_headers",
+        ("/room/genesis/peer" | v2_wire::PATH_PEER_V2, true) => "peer_store_response_body",
         (_, false) => "other_response_headers",
         (_, true) => "other_response_body",
     };
@@ -421,6 +431,138 @@ pub struct RoomProof {
     pub coordinator_receipt_verified: bool,
 }
 
+fn platform_tls() -> Result<rustls::ClientConfig, Error> {
+    Ok(rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|_| Error::Tls)?
+    .with_platform_verifier()
+    .map_err(|_| Error::Tls)?
+    .with_no_client_auth())
+}
+
+/// Both the HTTP client and the WebSocket upgrade use HTTP/1.1.
+/// The provider is local to these clients, with normal platform trust.
+fn transports(mut tls: rustls::ClientConfig) -> Result<(Connector, Client), Error> {
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let websocket_tls = Connector::Rustls(Arc::new(tls.clone()).into());
+    let http = Client::builder()
+        .tls_backend_preconfigured(tls)
+        .http1_only()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .user_agent(USER_AGENT)
+        .connect_timeout(REQUEST_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .map_err(|_| Error::Network)?;
+    Ok((websocket_tls, http))
+}
+
+/// One bounded POST. `limit` caps both the request and the response body.
+async fn post_json<T: DeserializeOwned>(
+    http: &Client,
+    base: &Url,
+    path: &str,
+    body: Vec<u8>,
+    headers: Vec<(&'static str, String)>,
+    limit: usize,
+) -> Result<(T, String), Error> {
+    if body.len() > limit {
+        return Err(Error::Size);
+    }
+    let url = base.join(path).map_err(|_| Error::Url)?;
+    let mut request = http
+        .post(url)
+        .header("content-type", "application/json")
+        .body(body);
+    for (name, value) in headers {
+        request = request.header(name, value);
+    }
+    let headers_started = Instant::now();
+    let mut response = request
+        .send()
+        .await
+        .map_err(|error| http_response_error(path, false, headers_started, error))?;
+    tracing::info!(
+        room_phase = "http_response",
+        operation = path,
+        status = response.status().as_u16()
+    );
+    if !response.status().is_success() {
+        return Err(Error::Refused(response.status().as_u16()));
+    }
+    let cf_ray = ray(response.headers())?;
+    if response.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(Error::Size);
+    }
+    let mut bytes = Vec::new();
+    let body_started = Instant::now();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| http_response_error(path, true, body_started, error))?
+    {
+        if chunk.len() > limit.saturating_sub(bytes.len()) {
+            return Err(Error::Size);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok((parse_bounded(&bytes, limit)?, cf_ray))
+}
+
+/// Upgrades to the room WebSocket and returns it with its `cf-ray`.
+async fn connect_socket(
+    base: &Url,
+    path: &str,
+    tls: &Connector,
+    headers: Vec<(&'static str, String)>,
+    limit: usize,
+    reconnect: bool,
+) -> Result<(Socket, String), Error> {
+    let mut ws_url = base.join(path).map_err(|_| Error::Url)?;
+    ws_url.set_scheme("wss").map_err(|_| Error::Url)?;
+    let mut builder = ClientBuilder::new()
+        .connector(tls)
+        .uri(ws_url.as_str())
+        .map_err(|_| Error::Url)?
+        .limits(Limits::default().max_payload_len(Some(limit)))
+        .add_header(
+            http::header::USER_AGENT,
+            http::HeaderValue::from_static(USER_AGENT),
+        )
+        .map_err(|_| Error::Malformed)?;
+    for (name, value) in headers {
+        builder = builder
+            .add_header(
+                http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| Error::Malformed)?,
+                http::HeaderValue::from_str(&value).map_err(|_| Error::Malformed)?,
+            )
+            .map_err(|_| Error::Malformed)?;
+    }
+    let (socket, response) = timeout(REQUEST_TIMEOUT, builder.connect())
+        .await
+        .map_err(|_| Error::PhaseTimeout("websocket_upgrade"))?
+        .map_err(websocket_error)
+        .inspect_err(|error| {
+            // tokio-websockets exposes only a status for a rejected
+            // upgrade. Record the local phase, never the auth headers.
+            if matches!(error, Error::Upgrade(409)) {
+                tracing::warn!(
+                    room_phase = "websocket_upgrade",
+                    status = 409_u16,
+                    reconnect,
+                    attach_challenge_validated = true,
+                    cause = "unknown",
+                );
+            }
+        })?;
+    let websocket_ray = ray(response.headers())?;
+    Ok((socket, websocket_ray))
+}
+
 pub struct RoomClient {
     base: Url,
     http: Client,
@@ -435,39 +577,16 @@ impl RoomClient {
         coordinator: EndpointId,
         policy: Arc<RelayPolicy>,
     ) -> Result<Self, Error> {
-        let base = clean_origin(base)?;
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|_| Error::Tls)?
-        .with_platform_verifier()
-        .map_err(|_| Error::Tls)?
-        .with_no_client_auth();
-        Self::from_tls(base, coordinator, tls, policy)
+        Self::from_tls(clean_origin(base)?, coordinator, platform_tls()?, policy)
     }
 
     fn from_tls(
         base: Url,
         coordinator: EndpointId,
-        mut tls: rustls::ClientConfig,
+        tls: rustls::ClientConfig,
         policy: Arc<RelayPolicy>,
     ) -> Result<Self, Error> {
-        // Both this HTTP client and the WebSocket upgrade use HTTP/1.1.
-        // The provider is local to these clients, with normal platform trust.
-        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let websocket_tls = Connector::Rustls(Arc::new(tls.clone()).into());
-        let http = Client::builder()
-            .tls_backend_preconfigured(tls)
-            .http1_only()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .user_agent(USER_AGENT)
-            .connect_timeout(REQUEST_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .map_err(|_| Error::Network)?;
+        let (websocket_tls, http) = transports(tls)?;
         Ok(Self {
             base,
             http,
@@ -602,48 +721,7 @@ impl RoomClient {
         body: Vec<u8>,
         headers: Vec<(&'static str, String)>,
     ) -> Result<(T, String), Error> {
-        if body.len() > LIMIT {
-            return Err(Error::Size);
-        }
-        let url = self.base.join(path).map_err(|_| Error::Url)?;
-        let mut request = self
-            .http
-            .post(url)
-            .header("content-type", "application/json")
-            .body(body);
-        for (name, value) in headers {
-            request = request.header(name, value);
-        }
-        let headers_started = Instant::now();
-        let mut response = request
-            .send()
-            .await
-            .map_err(|error| http_response_error(path, false, headers_started, error))?;
-        tracing::info!(
-            room_phase = "http_response",
-            operation = path,
-            status = response.status().as_u16()
-        );
-        if !response.status().is_success() {
-            return Err(Error::Refused(response.status().as_u16()));
-        }
-        let cf_ray = ray(response.headers())?;
-        if response.content_length().is_some_and(|n| n > LIMIT as u64) {
-            return Err(Error::Size);
-        }
-        let mut bytes = Vec::new();
-        let body_started = Instant::now();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|error| http_response_error(path, true, body_started, error))?
-        {
-            if chunk.len() > LIMIT.saturating_sub(bytes.len()) {
-                return Err(Error::Size);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok((parse(&bytes)?, cf_ray))
+        post_json(&self.http, &self.base, path, body, headers, LIMIT).await
     }
 
     async fn challenge(
@@ -774,11 +852,8 @@ impl RoomClient {
                 .endpoint_id()
                 .as_bytes()
                 .ct_eq(config.local_endpoint_id().as_bytes()),
-        ) || !bool::from(
-            self.coordinator
-                .as_bytes()
-                .ct_eq(config.coordinator_endpoint_id().as_bytes()),
-        ) || self.policy.as_ref() != config.relay_policy()
+        ) || config.coordinator_endpoint_id() != Some(self.coordinator)
+            || self.policy.as_ref() != config.relay_policy()
             || self.base.as_str() != owner.origin()
         {
             return Err(BindingError::Configuration.into());
@@ -881,45 +956,15 @@ impl RoomClient {
             .await
             .map_err(|error| startup_http_phase("attach_challenge_http", error))?;
             tracing::info!(room_phase = "attach_challenge_verified");
-            let mut ws_url = self.base.join("/room/genesis/ws").map_err(|_| Error::Url)?;
-            ws_url.set_scheme("wss").map_err(|_| Error::Url)?;
-            let mut builder = ClientBuilder::new()
-                .connector(&self.websocket_tls)
-                .uri(ws_url.as_str())
-                .map_err(|_| Error::Url)?
-                .limits(Limits::default().max_payload_len(Some(LIMIT)))
-                .add_header(
-                    http::header::USER_AGENT,
-                    http::HeaderValue::from_static(USER_AGENT),
-                )
-                .map_err(|_| Error::Malformed)?;
-            for (name, value) in room_wire::auth_headers(identity, &attach)? {
-                builder = builder
-                    .add_header(
-                        http::HeaderName::from_bytes(name.as_bytes())
-                            .map_err(|_| Error::Malformed)?,
-                        http::HeaderValue::from_str(&value).map_err(|_| Error::Malformed)?,
-                    )
-                    .map_err(|_| Error::Malformed)?;
-            }
-            let (socket, response) = timeout(REQUEST_TIMEOUT, builder.connect())
-                .await
-                .map_err(|_| Error::PhaseTimeout("websocket_upgrade"))?
-                .map_err(websocket_error)
-                .inspect_err(|error| {
-                    // tokio-websockets exposes only a status for a rejected
-                    // upgrade. Record the local phase, never the auth headers.
-                    if matches!(error, Error::Upgrade(409)) {
-                        tracing::warn!(
-                            room_phase = "websocket_upgrade",
-                            status = 409_u16,
-                            reconnect = preserve_gate_on_transient_failure,
-                            attach_challenge_validated = true,
-                            cause = "unknown",
-                        );
-                    }
-                })?;
-            let websocket_ray = ray(response.headers())?;
+            let (socket, websocket_ray) = connect_socket(
+                &self.base,
+                "/room/genesis/ws",
+                &self.websocket_tls,
+                room_wire::auth_headers(identity, &attach)?,
+                LIMIT,
+                preserve_gate_on_transient_failure,
+            )
+            .await?;
             tracing::info!(room_phase = "websocket_open");
             Ok::<_, Error>((attach, attach_ray, socket, websocket_ray))
         }
