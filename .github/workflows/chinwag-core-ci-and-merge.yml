@@ -62,6 +62,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
       - &install-operator
@@ -81,8 +82,13 @@ jobs:
           [[ "$VERIFY_COMMIT" =~ ^[0-9a-f]{40}$ && "$TOOL_SHA256" =~ ^[0-9a-f]{64}$ && "$TOOL_URL" == https://* ]] || exit 2
           ci_root="$(mktemp -d "${RUNNER_TEMP:?}/chinwag-gates.XXXXXXXX")"
           printf '%s\n' "$OPERATOR_SIGNERS" > "$ci_root/allowed_signers"
+          test "$(git rev-parse HEAD)" = "$VERIFY_COMMIT"
           git --no-replace-objects cat-file commit "$VERIFY_COMMIT" | sed -n '1,/^$/p' | grep -Fx 'gpgsig -----BEGIN SSH SIGNATURE-----'
           git --no-replace-objects -c gpg.format=ssh -c gpg.minTrustLevel=fully -c gpg.ssh.allowedSignersFile="$ci_root/allowed_signers" verify-commit "$VERIFY_COMMIT"
+          if [[ "$TOOL_URL" == https://api.github.com/repos/*/releases/assets/* && -z "$PRIVATE_DOWNLOAD" ]]; then
+            echo "::error::Operator asset needs a protected push with a current download grant" >&2
+            exit 1
+          fi
           if [[ -n "$PRIVATE_DOWNLOAD" ]]; then
             [[ "$PRIVATE_DOWNLOAD" == https://release-assets.githubusercontent.com/* ]] || exit 2
             TOOL_URL="$PRIVATE_DOWNLOAD"
@@ -159,6 +165,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
       - *install-operator
@@ -242,12 +249,13 @@ jobs:
           PY
           minimum="$(awk '/^min_cassettes_count:/ {print $2}' "$inputs/surface-impact.yaml")"
           [[ "$minimum" =~ ^[1-9][0-9]*$ ]] || exit 2
-          age_args=()
+          set --
           if [[ -n "$PR_CREATED" ]]; then
             created="$(date -u -d "$PR_CREATED" +%s)"
-            age_args=(--pr-created-at-epoch "$created")
+            set -- --pr-created-at-epoch "$created"
           fi
-          chinwag-ci surface-gate "${age_args[@]}" --manifest "$inputs/surface-impact.yaml" --min-cassettes "$minimum" --max-pr-age-secs 3600 --surfaces all --workspace-root "$ci_root" --org "$CHINWAG_ORG" --commit "$VERIFY_COMMIT" --json
+          echo "::notice::Surface checks use declared scope and fixture counts. Verify companion repositories and live deployment separately."
+          chinwag-ci surface-gate "$@" --manifest "$inputs/surface-impact.yaml" --min-cassettes "$minimum" --max-pr-age-secs 3600 --surfaces all --workspace-root "$ci_root" --org "$CHINWAG_ORG" --commit "$VERIFY_COMMIT" --json
           chinwag-ci test-regressions --dir "$inputs/regressions" --json > "$ci_root/regressions.json"
           count="$(find "$inputs/regressions" -type f -name '*.json' | wc -l)"
           jq -e --argjson n "$count" --argjson min "$minimum" '
