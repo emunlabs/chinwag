@@ -21,11 +21,26 @@ configuration only. Missing required inputs block the corresponding job.
 - `CHINWAG_ORG`, `CHINWAG_CI_TOOL_URL` (HTTPS) and `CHINWAG_CI_TOOL_SHA256`
   select the independently pinned gate executable with signer, surface and
   regression commands. This tool is separate from the runner built here.
+  The operator must authorize a commit signed with an SSH key in the supplied
+  trust policy. Both jobs verify the signature before downloading any tool.
+- A private operator can set `CHINWAG_CI_PRIVATE_REF` to a single full push
+  ref. Restrict the `ci-operator` environment to that branch before setting
+  its `CHINWAG_CI_TOOL_DOWNLOAD` secret to a short-lived GitHub release asset
+  download URL. Keep the stable asset API URL in `CHINWAG_CI_TOOL_URL` and
+  verify the same SHA-256 in both modes. Refresh expired URLs before rerunning.
+  Never put credentials or signed URLs in repository variables. Pull requests
+  use the unprivileged environment and require a publicly accessible tool.
 - `CHINWAG_CI_ALLOWED_SIGNERS` holds the trusted multiline OpenSSH public
   signer list. Jobs materialize it in a private temporary directory.
 - `CHINWAG_CI_REGRESSIONS_JSON` contains a `manifest` YAML string with a
   positive `min_cassettes_count` and a nonempty `cassettes` map from JSON
-  filenames to their original JSON text. Both checks are required.
+  filenames to their original JSON text. Include `ui_audit`, an array of
+  measured records for each route at desktop (1440 × 900) and mobile
+  (390 × 844) sizes. Each record includes `viewport`, `path`, `status`,
+  `check` (including `width`, `height`, `pageOverflow` and `artifacts`), `console`, `pageerrors`
+  and `badRequests`. Only include public, reviewed measurements. The job
+  validates those supplied measurements and runs the UI contracts against
+  the checkout. It does not run the browser audit itself.
 - `CHINWAG_CI_REF` holds one approved full branch ref. `CHINWAG_CI_POLICY_JSON`
   binds `repository`, numeric `repository_id`, `repository_owner_id`,
   `actor_id` and `workflow_id`, `ref`, `oidc_subject`, a 64-character lowercase

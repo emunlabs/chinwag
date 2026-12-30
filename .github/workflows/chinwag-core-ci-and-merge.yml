@@ -53,12 +53,46 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' }}
     name: "Stage 1 — H2 Cleanroom Rust & chinwag-ci Dogfood Gate"
     runs-on: ubuntu-24.04
+    environment:
+      name: ${{ github.event_name == 'push' && github.ref == vars.CHINWAG_CI_PRIVATE_REF && 'ci-operator' || 'ci-unprivileged' }}
+      deployment: false
     timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
+          persist-credentials: false
+
+      - &install-operator
+        name: Authenticate source and install pinned CI tool
+        id: operator
+        shell: bash
+        env:
+          OPERATOR_SIGNERS: ${{ vars.CHINWAG_CI_ALLOWED_SIGNERS }}
+          TOOL_URL: ${{ vars.CHINWAG_CI_TOOL_URL }}
+          TOOL_SHA256: ${{ vars.CHINWAG_CI_TOOL_SHA256 }}
+          PRIVATE_DOWNLOAD: ${{ github.event_name == 'push' && github.ref == vars.CHINWAG_CI_PRIVATE_REF && secrets.CHINWAG_CI_TOOL_DOWNLOAD || '' }}
+          VERIFY_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${CHINWAG_ORG:?missing operator organization}" "${OPERATOR_SIGNERS:?missing operator signer list}"
+          [[ "$VERIFY_COMMIT" =~ ^[0-9a-f]{40}$ && "$TOOL_SHA256" =~ ^[0-9a-f]{64}$ && "$TOOL_URL" == https://* ]] || exit 2
+          ci_root="$(mktemp -d "${RUNNER_TEMP:?}/chinwag-gates.XXXXXXXX")"
+          printf '%s\n' "$OPERATOR_SIGNERS" > "$ci_root/allowed_signers"
+          git --no-replace-objects cat-file commit "$VERIFY_COMMIT" | sed -n '1,/^$/p' | grep -Fx 'gpgsig -----BEGIN SSH SIGNATURE-----'
+          git --no-replace-objects -c gpg.format=ssh -c gpg.minTrustLevel=fully -c gpg.ssh.allowedSignersFile="$ci_root/allowed_signers" verify-commit "$VERIFY_COMMIT"
+          if [[ -n "$PRIVATE_DOWNLOAD" ]]; then
+            [[ "$PRIVATE_DOWNLOAD" == https://release-assets.githubusercontent.com/* ]] || exit 2
+            TOOL_URL="$PRIVATE_DOWNLOAD"
+          fi
+          unset PRIVATE_DOWNLOAD
+          export -n TOOL_URL
+          curl --disable --proto '=https' --tlsv1.2 --max-time 120 -fsS "$TOOL_URL" -o "$ci_root/chinwag-ci"
+          (cd "$ci_root" && printf '%s  chinwag-ci\n' "$TOOL_SHA256" | sha256sum -c -)
+          chmod 700 "$ci_root/chinwag-ci"
+          printf 'root=%s\n' "$ci_root" >> "$GITHUB_OUTPUT"
 
       - name: Enforce ADR-014 before any attestation
         shell: bash
@@ -70,21 +104,12 @@ jobs:
       - name: Verify the pinned CI tool, signer and package tests
         id: h2_gate
         env:
-          OPERATOR_SIGNERS: ${{ vars.CHINWAG_CI_ALLOWED_SIGNERS }}
-          TOOL_URL: ${{ vars.CHINWAG_CI_TOOL_URL }}
-          TOOL_SHA256: ${{ vars.CHINWAG_CI_TOOL_SHA256 }}
+          CI_ROOT: ${{ steps.operator.outputs.root }}
           VERIFY_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:$PATH"
-          : "${CHINWAG_ORG:?missing operator organization}" "${OPERATOR_SIGNERS:?missing operator signer list}"
-          umask 077
-          ci_root="$(mktemp -d "${RUNNER_TEMP:?}/chinwag-gates.XXXXXXXX")"
-          printf '%s\n' "$OPERATOR_SIGNERS" > "$ci_root/allowed_signers"
-          [[ "$TOOL_SHA256" =~ ^[0-9a-f]{64}$ && "$TOOL_URL" == https://* ]] || exit 2
-          curl --fail --proto '=https' --tlsv1.2 -sSf "$TOOL_URL" -o "$ci_root/chinwag-ci"
-          (cd "$ci_root" && printf '%s  chinwag-ci\n' "$TOOL_SHA256" | sha256sum -c -)
-          chmod 700 "$ci_root/chinwag-ci"
+          ci_root="${CI_ROOT:?}"
           export PATH="$ci_root:$PATH"
           toolchains="$(rustup toolchain list)"
           if ! grep -q '^1\.97\.1' <<<"$toolchains"; then
@@ -125,12 +150,18 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' }}
     name: "Stage 2 — H_board, chinwag-ci Surface/UI Gate & Security Sentinel (INV-BOARD-ZERO-LEAK-01)"
     runs-on: ubuntu-24.04
+    environment:
+      name: ${{ github.event_name == 'push' && github.ref == vars.CHINWAG_CI_PRIVATE_REF && 'ci-operator' || 'ci-unprivileged' }}
+      deployment: false
     timeout-minutes: 10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
+          persist-credentials: false
+
+      - *install-operator
 
       - name: "Check Tombstone Guard (No New Dioxus Additions Outside Legacy Crate)"
         run: |
@@ -161,24 +192,16 @@ jobs:
           PY
           echo "OK: INV-BOARD-ZERO-LEAK-01 & INV-ENTITY-SEP-01 verified."
 
-      - name: "Execute chinwag-ci 12-Pillar Gate Suite (verify-signer, policy-gate, surface-gate, ui-gate, selftest, attest-green)"
+      - name: "Verify signer, surfaces, regression fixtures, UI and signed CI receipt"
         env:
+          PR_CREATED: ${{ github.event.pull_request.created_at }}
           REGRESSIONS_JSON: ${{ vars.CHINWAG_CI_REGRESSIONS_JSON }}
-          OPERATOR_SIGNERS: ${{ vars.CHINWAG_CI_ALLOWED_SIGNERS }}
-          TOOL_URL: ${{ vars.CHINWAG_CI_TOOL_URL }}
-          TOOL_SHA256: ${{ vars.CHINWAG_CI_TOOL_SHA256 }}
+          CI_ROOT: ${{ steps.operator.outputs.root }}
           VERIFY_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:$PATH"
-          : "${CHINWAG_ORG:?missing operator organization}" "${OPERATOR_SIGNERS:?missing operator signer list}"
-          umask 077
-          ci_root="$(mktemp -d "${RUNNER_TEMP:?}/chinwag-gates.XXXXXXXX")"
-          printf '%s\n' "$OPERATOR_SIGNERS" > "$ci_root/allowed_signers"
-          [[ "$TOOL_SHA256" =~ ^[0-9a-f]{64}$ && "$TOOL_URL" == https://* ]] || exit 2
-          curl --fail --proto '=https' --tlsv1.2 -sSf "$TOOL_URL" -o "$ci_root/chinwag-ci"
-          (cd "$ci_root" && printf '%s  chinwag-ci\n' "$TOOL_SHA256" | sha256sum -c -)
-          chmod 700 "$ci_root/chinwag-ci"
+          ci_root="${CI_ROOT:?}"
           export PATH="$ci_root:$PATH"
           chinwag-ci verify-signer --allowed-signers "$ci_root/allowed_signers" --commit "${VERIFY_COMMIT:-HEAD}"
           inputs="$ci_root/chinwag/.chinwag"
@@ -197,13 +220,46 @@ jobs:
                   raise SystemExit("Invalid cassette filename")
               json.loads(content)
               (directory / "regressions" / name).write_text(content)
+          records = data.get("ui_audit")
+          if not isinstance(records, list) or not records:
+              raise SystemExit("Missing UI measurements")
+          measured = {}
+          for r in records:
+              view, path, check = r["viewport"], r["path"], r["check"]
+              if view not in ("desktop", "mobile") or not path or r["status"] != 200:
+                  raise SystemExit("Invalid UI measurement")
+              dimensions = (1440, 900) if view == "desktop" else (390, 844)
+              if (check["width"], check["height"]) != dimensions:
+                  raise SystemExit("Viewport dimensions do not match")
+              if check["pageOverflow"] or check["artifacts"] or any(r[k] for k in ("console", "pageerrors", "badRequests")):
+                  raise SystemExit("UI audit reported errors")
+              if view in measured.setdefault(path, set()):
+                  raise SystemExit("Duplicate viewport for a measured route")
+              measured[path].add(view)
+          if not all(len(views) == 2 for views in measured.values()):
+              raise SystemExit("Missing viewport for a measured route")
+          (directory / "ui.json").write_text(json.dumps(records))
           PY
           minimum="$(awk '/^min_cassettes_count:/ {print $2}' "$inputs/surface-impact.yaml")"
           [[ "$minimum" =~ ^[1-9][0-9]*$ ]] || exit 2
-          chinwag-ci surface-gate --manifest "$inputs/surface-impact.yaml" --min-cassettes "$minimum" --max-pr-age-secs 3600 --surfaces all --workspace-root "$ci_root" --org "$CHINWAG_ORG" --commit "$VERIFY_COMMIT" --json
-          chinwag-ci test-regressions --dir "$inputs/regressions" --json
+          age_args=()
+          if [[ -n "$PR_CREATED" ]]; then
+            created="$(date -u -d "$PR_CREATED" +%s)"
+            age_args=(--pr-created-at-epoch "$created")
+          fi
+          chinwag-ci surface-gate "${age_args[@]}" --manifest "$inputs/surface-impact.yaml" --min-cassettes "$minimum" --max-pr-age-secs 3600 --surfaces all --workspace-root "$ci_root" --org "$CHINWAG_ORG" --commit "$VERIFY_COMMIT" --json
+          chinwag-ci test-regressions --dir "$inputs/regressions" --json > "$ci_root/regressions.json"
+          count="$(find "$inputs/regressions" -type f -name '*.json' | wc -l)"
+          jq -e --argjson n "$count" --argjson min "$minimum" '
+            .ok and .cassettes_executed == $n and $n >= $min and
+            (.reports | length) == $n and all(.reports[]; .passed and .served_steps > 0 and
+            (.expectation_results | length) > 0 and all(.expectation_results[]; .passed))
+          ' "$ci_root/regressions.json"
+          printf 'Verified %s regression cassettes\n' "$count"
           node ./scripts/verify-ui-v4-contracts.mjs
-          chinwag-ci ui-gate --surface all --repo . --org "$CHINWAG_ORG" --commit "${VERIFY_COMMIT:-HEAD}" --json
+          chinwag-ci ui-gate --surface all --repo . --org "$CHINWAG_ORG" --commit "$VERIFY_COMMIT" --audit-json "$inputs/ui.json" --json > "$ci_root/geometry.json"
+          jq -e '.passed and .desktop_1440x900_records > 0 and .mobile_390x844_records > 0 and .html_files_scanned > 0' "$ci_root/geometry.json"
+          cat "$ci_root/geometry.json"
           chinwag-ci selftest --json
           chinwag-ci attest-green --org "$CHINWAG_ORG" --suite "stage2-h-board-security-sentinel" --commit "${VERIFY_COMMIT:-HEAD}"
 
