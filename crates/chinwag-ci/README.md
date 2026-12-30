@@ -29,7 +29,10 @@ configuration only. Missing required inputs block the corresponding job.
   download URL. Keep the stable asset API URL in `CHINWAG_CI_TOOL_URL` and
   verify the same SHA-256 in both modes. Refresh expired URLs before rerunning.
   Never put credentials or signed URLs in repository variables. Pull requests
-  use the unprivileged environment and require a publicly accessible tool.
+  use the unprivileged environment. A private asset leaves those runs
+  blocked until a public, direct HTTPS download is available. Both jobs
+  test the signed head commit. A prospective merge tree needs a separate
+  check before promotion.
 - `CHINWAG_CI_ALLOWED_SIGNERS` holds the trusted multiline OpenSSH public
   signer list. Jobs materialize it in a private temporary directory.
 - `CHINWAG_CI_REGRESSIONS_JSON` contains a `manifest` YAML string with a
@@ -40,7 +43,9 @@ configuration only. Missing required inputs block the corresponding job.
   `check` (including `width`, `height`, `pageOverflow` and `artifacts`), `console`, `pageerrors`
   and `badRequests`. Only include public, reviewed measurements. The job
   validates those supplied measurements and runs the UI contracts against
-  the checkout. It does not run the browser audit itself.
+  the checkout. It does not run the browser audit itself. The surface
+  command checks declared scope and the fixture count. Release owners
+  still verify the companion trees and deployed content separately.
 - `CHINWAG_CI_REF` holds one approved full branch ref. `CHINWAG_CI_POLICY_JSON`
   binds `repository`, numeric `repository_id`, `repository_owner_id`,
   `actor_id` and `workflow_id`, `ref`, `oidc_subject`, a 64-character lowercase
