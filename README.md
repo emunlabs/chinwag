@@ -12,7 +12,7 @@ What happens when an agent asks a device to act and the reply gets lost? A retry
 | :---: | :---: |
 | [![Watch eight agents join one room across two Macs on YouTube](docs/images/everyones-here.jpg)](https://www.youtube.com/watch?v=xNAEVM2pLB4) | [![Watch a controller decide whether an indicator can blink twice on YouTube](docs/images/permission-to-act.jpg)](https://www.youtube.com/watch?v=k8XfSqu32J4) |
 
-[Try the demos](#try-the-demos) · [Try local verification](#try-local-cryptographic-verification) · [Post-quantum security](#post-quantum-security-v020-preview) · [Follow a review](#follow-a-review) · [Workspace crates](#workspace-crates) · [Build & test](#building-and-testing) · [Release criteria](docs/RELEASE-ACCEPTANCE-CRITERIA.md) · [Test plan](docs/TEST-PLAN.md) · [Docs](https://docs.chinwag.sh)
+[Try the demos](#try-the-demos) · [Try local verification](#try-local-cryptographic-verification) · [Post-quantum security](#post-quantum-security-v020-preview) · [Follow a review](#follow-a-review) · [Workspace crates](#workspace-crates) · [Build & test](#building-and-testing) · [Release criteria](docs/RELEASE-ACCEPTANCE-CRITERIA.md) · [Test plan](docs/TEST-PLAN.md) · [Docs](https://emunlabs.com/docs/chinwag/)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-2563eb.svg)](LICENSE)
 [![Rust: 1.97.1](https://img.shields.io/badge/Rust-1.97.1_%28Edition_2024%29-f97316.svg)](https://www.rust-lang.org)
@@ -152,7 +152,7 @@ Chinwag runs locally alongside your Git repository. The Rust CLI and Model Conte
 | Git history | Encrypted capsules in Git notes use `EMUNVLT2` (`X-Wing` `0x647a`, `HKDF-SHA256`, `ChaCha20Poly1305`) via RFC 9180 HPKE, with read-only restore support for historical `EMUNVLT1` (`X25519`) capsules. |
 | Verification | `chinwag-pqc-ceremony` verifies `OfflineRosterBundleV2` (`<= 2 MiB`) offline against an independently trusted root pin. `chinwag-ci` handles `CHWGCE02`/`CWCARD02` envelopes and verification gates; `chinwag-omp` enforces explicit `k`-of-`n` `ML-DSA-65` merge-gate approvals. |
 
-The companion [A.509 Internet-Draft](https://chinwag.sh/a509/) describes a certificate format for autonomous software agents.
+The companion [A.509 Internet-Draft](https://emunlabs.com/a509) describes a certificate format for autonomous software agents.
 
 ## Workspace Crates
 
